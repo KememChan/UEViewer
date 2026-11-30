@@ -86,6 +86,7 @@ public:
 
 	// The thread is created suspended to ensure VMT etc are properly set. Use "Start" call to initiate execution.
 	void Start();
+	void Join();
 
 	virtual void Run() = 0;
 
@@ -433,6 +434,22 @@ FORCEINLINE void ParallelFor(int Count, F&& Func)
 #else // THREADING
 
 // Non-threaded versions of functions
+
+class CMutex
+{
+public:
+	CMutex() {}
+	~CMutex() {}
+	void Lock() {}
+	bool TryLock() { return true; }
+	void Unlock() {}
+	class ScopedLock
+	{
+	public:
+		ScopedLock(CMutex&) {}
+		~ScopedLock() {}
+	};
+};
 
 template<typename T>
 FORCEINLINE T InterlockedIncrement(T* Value)

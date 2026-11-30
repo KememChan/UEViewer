@@ -7,15 +7,16 @@
 // Core external functions
 void appPrintf(const char*, ...);
 void appError(const char*, ...);
+void* appLoadLibraryFromExecutableDir(const char* relativePath);
 
 static const char* DllPaths[] =
 {
 #ifndef _WIN64
 	"SDL2.dll",
-	"libs\\SDL2\\x86\\SDL2.dll"
+	"libs/SDL2/x86/SDL2.dll"
 #else
 	"SDL2_64.dll",
-	"libs\\SDL2\\x64\\SDL2.dll"
+	"libs/SDL2/x64/SDL2.dll"
 #endif
 };
 
@@ -28,7 +29,7 @@ static FARPROC WINAPI delayHook(unsigned dliNotify, PDelayLoadInfo pdli)
 			// Find SDL2.dll in local folder, then in libs. Use a different file name for Win64 builds.
 			for (const char* DllName : DllPaths)
 			{
-				HANDLE hDll = LoadLibrary(DllName);
+				HANDLE hDll = (HANDLE)appLoadLibraryFromExecutableDir(DllName);
 				if (hDll)
 					return (FARPROC) hDll;
 			}

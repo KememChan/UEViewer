@@ -4,6 +4,19 @@
 # Parse the command line
 ExeName=
 
+# "--tests" builds the first-party test executable (Tests/tests.exe) instead of
+# the viewer; every other option is forwarded to Tests/build.sh.
+if [ "$1" = "--tests" ]; then
+	shift
+	exec "$PWD/Tests/build.sh" "$@"
+fi
+
+# "--fuzz" builds the mutation-based fuzz harness (Tests/fuzz.exe).
+if [ "$1" = "--fuzz" ]; then
+	shift
+	exec "$PWD/Tests/build.sh" --fuzz "$@"
+fi
+
 while [ "$1" ]; do
 	case "$1" in
 		--debug)
@@ -40,8 +53,13 @@ while [ "$1" ]; do
 			dist_dir=$2
 			shift 2
 			;;
+		--sanitize)
+			# non-distribution ASan/UBSan build (Linux): GENMAKE_OPTIONS is passed to genmake
+			GENMAKE_OPTIONS+=" SANITIZE=1"
+			shift
+			;;
 		*)
-			echo "Usage: build.sh [--debug] [--profile] [--vc <version>] [--64] [--exe <file.exe>] [--file <cpp file>] [--dist-dir <dir>]"
+			echo "Usage: build.sh [--debug] [--profile] [--vc <version>] [--64] [--exe <file.exe>] [--file <cpp file>] [--dist-dir <dir>] [--tests] [--fuzz] [--sanitize]"
 			exit
 			;;
 	esac
@@ -277,8 +295,12 @@ esac
 if [ -z "$single_file" ] && [ "$is_default_project" ]; then
 	mkdir -p "$dist_dir"
 	if [ -f "$ExeName.exe" ]; then
-		cp -f "$ExeName.exe" "$dist_dir/"
-		echo "Copied $ExeName.exe -> $dist_dir/"
+		if cp -f "$ExeName.exe" "$dist_dir/"; then
+			echo "Copied $ExeName.exe -> $dist_dir/"
+		else
+			echo "ERROR: Failed to copy $ExeName.exe to $dist_dir/! Is $dist_dir/$ExeName.exe currently running?"
+			exit 1
+		fi
 	fi
 	if [ "$PLATFORM" == "vc-win64" ]; then
 		[ -f libs/SDL2/x64/SDL2.dll ] && cp -f libs/SDL2/x64/SDL2.dll "$dist_dir/SDL2_64.dll"

@@ -7,16 +7,6 @@
 
 #include "Viewers/ObjectViewer.h"
 
-class UIMenu;
-class UIMenuItem;
-
-//?? remove this define - we have 3 defines here!
-#if _WIN32 && HAS_UI && RENDERING
-#define HAS_MENU		1
-#else
-#define HAS_MENU		0
-#endif
-
 //!! TODO: verify: perhaps RENDERING=0 would keep some SDL stuff now (too much things has been changed)
 class CUmodelApp : public CApplication
 {
@@ -40,6 +30,13 @@ public:
 	// will be safe for viewer
 	void ReleaseViewerAndObjects();
 
+	bool AppendMesh(UObject* Obj);
+	bool AppendPackage(const CGameFileInfo* file);
+	void ClearAppendedMeshes();
+	static bool Is3DModel(const UObject* Obj);
+	static CSkeletalMesh* GetSkelMeshFromObject(UObject* Obj);
+	static CStaticMesh* GetStatMeshFromObject(UObject* Obj);
+
 #if RENDERING
 	// Create visualizer for object. If 'test' is true, then visualizer will not be created, but
 	// possibility of creation will be validated, and result of the function will be 'true' if
@@ -50,6 +47,10 @@ public:
 	bool FindObjectAndCreateVisualizer(int dir, bool forceVisualizer = false, bool newPackage = false);
 	// Jump to selected object without checking for view filters.
 	void VisualizeObject(int newIndex);
+	// Cycle to next/previous model (dir = 1 forward, dir = -1 backward).
+	// Searches inside the currently loaded package first, then seamlessly across packages
+	// in the active folder tree location respecting current sorting and view filters.
+	bool CycleModel(int dir);
 
 	FORCEINLINE bool ObjectSupported(UObject *Obj)
 	{
@@ -65,7 +66,7 @@ public:
 
 #if HAS_UI
 	bool ShowStartupDialog(CStartupSettings& settings);
-	bool ShowPackageUI();
+	bool ShowPackageUI(bool bAppendMode = false);
 	void SetPackage(UnPackage* package);
 	void ShowErrorDialog();
 	void ShowOptionsDialog();
@@ -76,14 +77,6 @@ public:
 #endif // HAS_UI
 
 protected:
-#if HAS_MENU
-	UIMenu*		MainMenu;
-	UIMenuItem*	ObjectMenu;
-	void CreateMenu();
-	void UpdateObjectMenu();
-	virtual void WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
-#endif
-
 	void GoBack();
 	void GoForward();
 
@@ -99,6 +92,10 @@ public:
 	CObjectViewer *Viewer;			// used from GlWindow callbacks
 	bool		ShowMeshes;
 	bool		ShowMaterials;
+	virtual bool HasTopMenuBar() const override
+	{
+		return Viewer != NULL;
+	}
 #endif
 };
 

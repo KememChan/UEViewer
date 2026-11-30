@@ -780,11 +780,27 @@ void GL_NormalmapShader(CShader &shader, CMaterialParams &Params)
 		if (Params.Opacity->Bind())
 			opacityExpr = va("texture2D(opacTex, TexCoord).%s", !Params.OpacityFromAlpha ? "r" : "a");
 	}
+#if UNREAL4
+	else if (Params.Diffuse && Params.OpacityFromAlpha)
+	{
+		// In UE4+, diffuse/albedo texture alpha is used for roughness, metallic, cavity, or layer masks,
+		// never opacity unless explicitly designated by OpacityFromAlpha.
+		DBG("Opacity from diffuse");
+		opacityExpr = va("texture2D(diffTex, TexCoord).a");
+	}
+	else
+	{
+		// No opacity texture: disable OpenGL alpha test so opaque meshes with BLEND_Masked parent
+		// materials are not clipped by arbitrary texture alpha channels.
+		glDisable(GL_ALPHA_TEST);
+	}
+#else
 	else if (Params.Diffuse)
 	{
 		DBG("Opacity from diffuse");
 		opacityExpr = va("texture2D(diffTex, TexCoord).a");
 	}
+#endif
 
 	// emission
 	const char *emissExpr = "vec3(0.0)";
@@ -2062,12 +2078,23 @@ void UMaterial3::GetParams(CMaterialParams &Params) const
 		//!! - catch normalmap, specular and emissive textures
 		if (strstr(Name, "noise")) continue;
 		if (strstr(Name, "detail")) continue;
+		if (strstr(Name, "id_tex") || strstr(Name, "_id")) continue;
+		if (strstr(Name, "blend")) continue;
+		if (strstr(Name, "flow")) continue;
+		if (strstr(Name, "ramp")) continue;
+		if (strstr(Name, "lut")) continue;
+		if (strstr(Name, "_het") || strstr(Name, "_ftm") || strstr(Name, "_rgid") || strstr(Name, "_hm") || strstr(Name, "_hn")) continue;
+		if (len > 3 && (!strcmp(Name + len - 3, "_fx") || strstr(Name, "_fx_"))) continue;
 
-		DIFFUSE(strstr(Name, "diff"), 100);
-		NORMAL (strstr(Name, "norm"), 100);
-		DIFFUSE(!strcmp(Name + len - 4, "_tex"), 80);
-		DIFFUSE(strstr(Name, "_tex"), 60);
-		DIFFUSE(!strcmp(Name + len - 2, "_d"), 20);
+		DIFFUSE(strstr(Name, "basecol") || strstr(Name, "base_col"), 100);
+		DIFFUSE(strstr(Name, "diff") && !strstr(Name, "default"), 100);
+		DIFFUSE(strstr(Name, "albedo"), 100);
+		NORMAL (strstr(Name, "norm") && !strstr(Name, "default"), 100);
+		DIFFUSE(!strcmp(Name + len - 2, "_d"), 90);
+		DIFFUSE(strstr(Name, "_d_"), 85);
+		DIFFUSE(!strcmp(Name + len - 4, "_tex"), 25);
+		DIFFUSE(strstr(Name, "_tex"), 15);
+		DIFFUSE(strstr(Name, "default"), 2);
 		OPACITY(strstr(Name, "_om"), 20);
 //		CUBEMAP(strstr(Name, "cubemap"), 100); -- bad
 #if 0
@@ -2084,8 +2111,9 @@ void UMaterial3::GetParams(CMaterialParams &Params) const
 		DIFFUSE (strstr(Name, "albedo"), 19);
 		DIFFUSE (!strcmp(Name + len - 2, "_c"), 10);
 		DIFFUSE (!strcmp(Name + len - 3, "_cm"), 12);
-		NORMAL  (!strcmp(Name + len - 2, "_n"), 20);
-		NORMAL  (!strcmp(Name + len - 3, "_nm"), 20);
+		NORMAL  (!strcmp(Name + len - 2, "_n"), 90);
+		NORMAL  (!strcmp(Name + len - 3, "_nm"), 90);
+		NORMAL  (strstr(Name, "_n_"), 85);
 		NORMAL  (strstr(Name, "_n"), 9);
 #if BULLETSTORM
 		if (ArGame == GAME_Bulletstorm)
@@ -2448,24 +2476,54 @@ void UMaterialInstanceConstant::GetParams(CMaterialParams &Params) const
 		UTexture3  *Tex  = P.ParameterValue;
 		if (!Tex) continue;
 
+		char TexName[256];
+		appStrncpylwr(TexName, Tex->Name, ARRAY_COUNT(TexName));
+		int texLen = strlen(TexName);
+
 		if (strstr(Name, "detail")) continue;	// details normal etc
 		if (strstr(Name, "gradient")) continue; // emissive gradient etc
+		if (strstr(Name, "noise")) continue;
+		if (strstr(Name, "id_tex") || !strcmp(Name, "id") || strstr(Name, "_id")) continue; // ID color mask texture
+		if (strstr(Name, "blend")) continue;	// blend masks (e.g. Heart_ColorBlend, LayerBlend)
+		if (strstr(Name, "flow")) continue;		// flow maps / flow light
+		if (strstr(Name, "ramp")) continue;		// toon ramp textures
+		if (strstr(Name, "matcap")) continue;	// matcap reflections
+		if (strstr(Name, "lut")) continue;		// LUT tables
 
-		DIFFUSE (strstr(Name, "dif"), 100);
+		DIFFUSE (strstr(Name, "basecol") || strstr(Name, "base_col"), 100);
+		DIFFUSE (strstr(Name, "maintex") || strstr(Name, "main_tex"), 100);
+		DIFFUSE (strstr(Name, "dif") && !strstr(Name, "default"), 100);
 		DIFFUSE (strstr(Name, "albedo"), 100);
-		DIFFUSE (strstr(Name, "color"), 80);
-		DIFFUSE (!strcmp(Name, "maintex"), 100);		// Kuro Games (Wuthering Waves)
-		DIFFUSE (strstr(Name, "basemap"), 90);
-		NORMAL  (strstr(Name, "norm") && !strstr(Name, "fx"), 100);
+		DIFFUSE (strstr(Name, "basemap") || strstr(Name, "base_map"), 90);
+		DIFFUSE (strstr(Name, "color") && !strstr(Name, "mask") && !strstr(Name, "blend") && !strstr(Name, "tint") && !strstr(Name, "shadow"), 80);
+
+		// Check texture object name as well
+		DIFFUSE (!strstr(Name, "mask") && !strstr(Name, "blend") && (
+			(texLen > 2 && !strcmp(TexName + texLen - 2, "_d")) ||
+			(texLen > 5 && !strcmp(TexName + texLen - 5, "_diff")) ||
+			(texLen > 7 && !strcmp(TexName + texLen - 7, "_albedo"))
+		), 95);
+		DIFFUSE (!strstr(Name, "mask") && !strstr(Name, "blend") && strstr(TexName, "_d_"), 85);
+
+		NORMAL  (strstr(Name, "norm") && !strstr(Name, "fx") && !strstr(Name, "flow"), 100);
+		NORMAL  (!strstr(Name, "fx") && !strstr(Name, "flow") && (
+			(texLen > 2 && !strcmp(TexName + texLen - 2, "_n")) ||
+			(texLen > 3 && !strcmp(TexName + texLen - 3, "_nm"))
+		), 95);
+
 		SPECPOW (strstr(Name, "specpow"), 100);
 		SPECULAR(strstr(Name, "spec"), 100);
+		SPECULAR(texLen > 2 && !strcmp(TexName + texLen - 2, "_s"), 90);
+
 		EMISSIVE(strstr(Name, "emiss"), 100);
+		EMISSIVE((texLen > 2 && !strcmp(TexName + texLen - 2, "_e")) || (texLen > 3 && !strcmp(TexName + texLen - 3, "_em")), 90);
+
 		CUBEMAP (strstr(Name, "cube"), 100);
 		CUBEMAP (strstr(Name, "refl"), 90);
 		OPACITY (strstr(Name, "opac"), 90);
 		OPACITY (strstr(Name, "trans") && !strstr(Name, "transm"), 80);
 		OPACITY (strstr(Name, "opacity"), 100);
-		OPACITY (strstr(Name, "alpha"), 100);
+		OPACITY (strstr(Name, "alpha") && !strstr(Name, "flow"), 100);
 //??		OPACITY (strstr(Name, "mask"), 100);
 //??		Params.OpacityFromAlpha = true;
 #if TRON

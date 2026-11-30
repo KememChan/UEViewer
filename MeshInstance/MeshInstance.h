@@ -165,6 +165,9 @@ public:
 
 	// skeleton configuration
 	void SetBoneScale(const char *BoneName, float scale = 1.0f);
+	int FindBone(const char *BoneName) const;
+	bool GetSocketCoords(int SocketIndex, CCoords& OutCoords) const;
+	bool GetBoneCoords(int BoneIndex, CCoords& OutCoords) const;
 
 	// animation control
 	void PlayAnim(const char *AnimName, float Rate = 1, float TweenTime = 0, int Channel = 0)
@@ -275,7 +278,6 @@ protected:
 		return Channels[StageIndex];
 	}
 	void SkinMeshVerts();
-	int FindBone(const char *BoneName) const;
 	const CAnimSequence *FindAnim(const char *AnimName) const;
 	void PlayAnimInternal(const char *AnimName, float Rate, float TweenTime, int Channel, bool Looped);
 	void UpdateSkeleton();
@@ -302,6 +304,7 @@ public:
 
 	// not 'const *mesh' because can call BuildTangents()
 	void SetMesh(CStaticMesh *Mesh);
+	CStaticMesh* GetMesh() const { return pMesh; }
 
 	virtual void Draw(unsigned flags = 0);
 
@@ -309,7 +312,6 @@ public:
 	int			LodNum;
 	int			UVIndex;
 
-protected:
 	CStaticMesh *pMesh;
 };
 

@@ -53,7 +53,12 @@ void appPrintf(const char *fmt, ...)
 #endif
 
 	fwrite(buf, len, 1, stdout);
-	if (GLogFile) fwrite(buf, len, 1, GLogFile);
+	fflush(stdout);
+	if (GLogFile)
+	{
+		fwrite(buf, len, 1, GLogFile);
+		fflush(GLogFile);
+	}
 
 #if VSTUDIO_INTEGRATION
 	if (IsDebuggerPresent())
@@ -68,7 +73,7 @@ void appPrintf(const char *fmt, ...)
 	Simple error/notification functions
 -----------------------------------------------------------------------------*/
 
-CErrorContext GError;
+thread_local CErrorContext GError;
 
 void appError(const char *fmt, ...)
 {
@@ -95,7 +100,7 @@ void appError(const char *fmt, ...)
 
 #if DO_GUARD
 //	appNotify("ERROR: %s\n", buf);
-	strcpy(GError.History, buf);
+	appStrncpyz(GError.History, buf, ARRAY_COUNT(GError.History));
 	appStrcatn(ARRAY_ARG(GError.History), "\n");
 	THROW;
 #else
@@ -328,8 +333,16 @@ int appSprintf(char *dest, int size, const char *fmt, ...)
 	va_start(argptr, fmt);
 	int len = vsnprintf(dest, size, fmt, argptr);
 	va_end(argptr);
-	if (len < 0 || len >= size - 1)
-		appPrintf("appSprintf: overflow of size %d (fmt=%s)\n", size, fmt);
+	if (size > 0)
+	{
+		// Guarantee termination: MSVC's legacy vsnprintf returns -1 and does not
+		// terminate the buffer when the output does not fit.
+		if (len < 0 || len >= size - 1)
+		{
+			dest[size - 1] = 0;
+			appPrintf("appSprintf: overflow of size %d (fmt=%s)\n", size, fmt);
+		}
+	}
 
 	return len;
 }
@@ -425,6 +438,24 @@ void appNormalizeFilename(char *filename)
 		if (*dst == '/') *dst = 0;
 	}
 }
+
+bool appPathContainsParent(const char *filename)
+{
+	if (!filename) return false;
+	const char *s = filename;
+	while (*s)
+	{
+		while (*s == '/' || *s == '\\')
+			s++;
+		const char *start = s;
+		while (*s && *s != '/' && *s != '\\')
+			s++;
+		if (s - start == 2 && start[0] == '.' && start[1] == '.')
+			return true;
+	}
+	return false;
+}
+
 
 /*-----------------------------------------------------------------------------
 	Simple wildcard matching

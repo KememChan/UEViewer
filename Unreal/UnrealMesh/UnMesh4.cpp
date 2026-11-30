@@ -1654,9 +1654,16 @@ struct FStaticLODModel4
 					// perform SerializeStreamedData on bulk array
 					Bulk.SerializeData(UObject::GLoadingObj);
 
-					FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
-					Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
-					Lod.SerializeStreamedData(Reader);
+					if (Bulk.BulkData != NULL)
+					{
+						FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
+						Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
+						Lod.SerializeStreamedData(Reader);
+					}
+					else
+					{
+						appPrintf("WARNING: SkeletalMesh LOD bulk data unavailable\n");
+					}
 
 					// FSkeletalMeshLODRenderData::SerializeAvailabilityInfo
 					/* ... SerializeMetaData() for all buffers
@@ -2170,6 +2177,9 @@ void USkeletalMesh4::ConvertMesh()
 UStaticMesh4::UStaticMesh4()
 :	ConvertedMesh(NULL)
 ,	bUseHighPrecisionTangentBasis(false)
+#if WUTHERING_WAVES
+,	bUseStandaloneBodySetup(false)
+#endif
 {}
 
 UStaticMesh4::~UStaticMesh4()
@@ -2216,6 +2226,52 @@ struct FDistanceFieldVolumeData
 	}
 };
 
+#if WUTHERING_WAVES
+struct FSparseDistanceFieldMip
+{
+	FIntVector	IndirectionDimensions;
+	int32		NumDistanceFieldBricks;
+	FVector		VolumeToVirtualUVScale;
+	FVector		VolumeToVirtualUVAdd;
+	FVector2D	DistanceFieldToVolumeScaleBias;
+	uint32		BulkOffset;
+	uint32		BulkSize;
+
+	friend FArchive& operator<<(FArchive& Ar, FSparseDistanceFieldMip& M)
+	{
+		return Ar << M.IndirectionDimensions << M.NumDistanceFieldBricks
+				  << M.VolumeToVirtualUVScale << M.VolumeToVirtualUVAdd
+				  << M.DistanceFieldToVolumeScaleBias
+				  << M.BulkOffset << M.BulkSize;
+	}
+};
+
+struct FDistanceFieldVolumeData5
+{
+	FBox					LocalSpaceMeshBounds;
+	bool					bMostlyTwoSided;
+	FSparseDistanceFieldMip	Mips[3];
+	TArray<byte>			AlwaysLoadedMip;
+	FByteBulkData			StreamableMips;
+
+	friend FArchive& operator<<(FArchive& Ar, FDistanceFieldVolumeData5& V)
+	{
+		guard(FDistanceFieldVolumeData5<<);
+		Ar << V.LocalSpaceMeshBounds;
+		Ar << V.bMostlyTwoSided;
+		for (int i = 0; i < 3; i++)
+		{
+			Ar << V.Mips[i];
+		}
+		Ar << V.AlwaysLoadedMip;
+		V.StreamableMips.Skip(Ar);
+		return Ar;
+		unguard;
+	}
+};
+#endif // WUTHERING_WAVES
+
+
 
 struct FStaticMeshSection4
 {
@@ -2239,6 +2295,12 @@ struct FStaticMeshSection4
 		{
 			Ar << S.bForceOpaque;
 		}
+#if WUTHERING_WAVES
+		if (Ar.Game == GAME_WutheringWaves)
+		{
+			SkipFixedArray(Ar, sizeof(int32));
+		}
+#endif
 		if (Ar.Game >= GAME_UE4(26))
 		{
 			Ar << S.bVisibleInRayTracing; //todo: check: StaticMesh always had a custom version for that
@@ -2439,9 +2501,16 @@ struct FStaticMeshLODModel4
 					// perform SerializeBuffers on bulk array
 					Bulk.SerializeData(UObject::GLoadingObj);
 
-					FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
-					Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
-					SerializeBuffers(Reader, Lod);
+					if (Bulk.BulkData != NULL)
+					{
+						FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
+						Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
+						SerializeBuffers(Reader, Lod);
+					}
+					else
+					{
+						appPrintf("WARNING: StaticMesh LOD bulk data unavailable\n");
+					}
 				}
 
 				// FStaticMeshLODResources::SerializeAvailabilityInfo()
@@ -2657,7 +2726,16 @@ void UStaticMesh4::Serialize(FArchive &Ar)
 	Ar << bCooked;
 	DBG_STAT("Serializing %s StaticMesh\n", bCooked ? "cooked" : "source");
 
-	Ar << BodySetup;
+#if WUTHERING_WAVES
+	if (Ar.Game == GAME_WutheringWaves && bUseStandaloneBodySetup)
+	{
+		// In Wuthering Waves, BodySetup is stored in external StandaloneBodySetup package and not serialized inline.
+	}
+	else
+#endif
+	{
+		Ar << BodySetup;
+	}
 
 #if TEKKEN7 || HIT || GEARS4
 	if (Ar.Game == GAME_Tekken7 || Ar.Game == GAME_HIT || Ar.Game == GAME_Gears4) goto no_nav_collision;
@@ -2808,8 +2886,18 @@ no_nav_collision:
 						Ar << HasDistanceDataField;
 						if (HasDistanceDataField)
 						{
-							FDistanceFieldVolumeData VolumeData;
-							Ar << VolumeData;
+#if WUTHERING_WAVES
+							if (Ar.Game == GAME_WutheringWaves)
+							{
+								FDistanceFieldVolumeData5 VolumeData;
+								Ar << VolumeData;
+							}
+							else
+#endif
+							{
+								FDistanceFieldVolumeData VolumeData;
+								Ar << VolumeData;
+							}
 						}
 					}
 				}
@@ -2988,10 +3076,9 @@ void UStaticMesh4::ConvertMesh()
 		int NumTexCoords = SrcLod.VertexBuffer.NumTexCoords;
 		int NumVerts     = SrcLod.PositionVertexBuffer.Verts.Num();
 
-		if (NumVerts == 0 && NumTexCoords == 0 && lodIndex < Lods.Num()-1)
+		if (NumVerts == 0)
 		{
-			// UE4.20+, see CDSF_MinLodData
-			appPrintf("Lod #%d is stripped, skipping ...\n", lodIndex);
+			appPrintf("Lod #%d has no vertices, skipping ...\n", lodIndex);
 			continue;
 		}
 
@@ -3044,7 +3131,15 @@ void UStaticMesh4::ConvertMesh()
 
 		// indices
 		Lod->Indices.Initialize(&SrcLod.IndexBuffer.Indices16, &SrcLod.IndexBuffer.Indices32);
-		if (Lod->Indices.Num() == 0) appError("This StaticMesh doesn't have an index buffer");
+		if (Lod->Indices.Num() == 0)
+		{
+			appPrintf("Lod #%d has no index buffer, skipping ...\n", lodIndex);
+			// NOTE: Lod was allocated with placement new inside Mesh->Lods. RemoveAt()
+			// destroys and removes it; deleting it here would destroy it twice and
+			// pass an interior pointer to the allocator.
+			Mesh->Lods.RemoveAt(Mesh->Lods.Num() - 1);
+			continue;
+		}
 
 		unguardf("lod=%d", lodIndex);
 	}
@@ -3116,7 +3211,7 @@ void UStaticMesh4::ConvertSourceModels()
 
 		const FStaticMeshSourceModel& SrcModel = SourceModels[LODIndex];
 		const FByteBulkData& Bulk = SrcModel.BulkData;
-		if (Bulk.ElementCount == 0) continue;	// this SourceModel has generated LOD, not imported one
+		if (Bulk.ElementCount == 0 || Bulk.BulkData == NULL) continue;	// this SourceModel has generated LOD or bulk data unavailable
 
 		CStaticMeshLod *Lod = new (Mesh->Lods) CStaticMeshLod;
 

@@ -104,6 +104,11 @@ directory. Please note: there's .sln file somewhere in *Tools* folder, don't use
 
 Please note that you should use Visual Studio 2019 or newer, otherwise [some features will not work](https://www.gildor.org/smf/index.php/topic,7419.0.html).
 
+`Tools/UITest` is a legacy Win32 UI harness that still references the removed
+`UI/BaseDialog`, `UI/UIMenu` and `UmodelTool/*Dialog` sources. It is not part
+of `build.sh`, does not build, and is not a supported test for the current
+Dear ImGui UI. The first-party tests live in `Tests/` (see `Tests/README.md`).
+
 ### Visual Studio Code
 UE Viewer contains project files needed for opening and running it from [Visual Studio Code](https://code.visualstudio.com/).
 Just open viewer's folder in VSCode, and you'll get everything. Project already has a build task and launch actions set up.
@@ -206,11 +211,13 @@ Below is the list of major folders which exists in this repository or which are 
 ├── Libs                  # third-party libraries used for building
 ├── MeshInstance          # mesh renderers
 ├── obj                   # all compiled object files goes there
+├── Tests                 # first-party unit, fixture and fuzz tests
 ├── Tools
 │   ├── CompatTable       # source of compatibility table
 │   ├── MaxActorXImport   # ActorX Importer script for 3ds Max
 │   ├── PackageExtract    # Unreal package extractor source
-│   └── PackageUnpack     # unreal package decompressor source
+│   ├── PackageUnpack     # unreal package decompressor source
+│   └── UITest            # legacy Win32 UI harness, not built (see above)
 ├── UI                    # library used to show UI on Windows
 ├── UmodelTool            # source code of umodel itself
 ├── Unreal                # source code of Unreal Engine framework

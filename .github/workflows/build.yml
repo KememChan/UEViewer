@@ -1,4 +1,4 @@
-name: Build UModel (Win64)
+name: Build and test UModel
 
 on:
   push:
@@ -7,8 +7,14 @@ on:
     branches: [ "**" ]
   workflow_dispatch:
 
+env:
+  # Sanitizer findings must fail the job immediately.
+  ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+  UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
 jobs:
   build:
+    name: Windows x64
     runs-on: windows-latest
 
     steps:
@@ -26,11 +32,111 @@ jobs:
         shell: bash
         run: ./Tools/ci_build.sh
 
+      - name: Build and run first-party tests
+        shell: bash
+        run: |
+          export PATH="/c/BuildTools/bin:$PATH"
+          ./build.sh --tests --64
+          ./Tests/tests.exe
+
+      - name: Fuzz smoke test
+        shell: bash
+        run: |
+          export PATH="/c/BuildTools/bin:$PATH"
+          ./build.sh --fuzz --64
+          ./Tests/fuzz.exe --iterations=2000
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./umodel_64.exe -version
+          ./umodel_64.exe -help
+
       - name: Upload umodel_64 Binary
         uses: actions/upload-artifact@v4
         with:
-          name: umodel_64-wuwa-fixed
-          path: |
-            umodel_64.exe
-            umodel.exe
+          name: umodel_64
+          path: umodel_64.exe
           if-no-files-found: error
+
+  windows-asan:
+    name: Windows x64 ASan
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSVC Compiler Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build and run first-party tests with AddressSanitizer
+        shell: bash
+        run: |
+          export PATH="/c/BuildTools/bin:$PATH"
+          ./build.sh --tests --sanitize --64
+          ./Tests/tests.exe
+
+      - name: Fuzz smoke test with AddressSanitizer
+        shell: bash
+        run: |
+          export PATH="/c/BuildTools/bin:$PATH"
+          ./build.sh --fuzz --sanitize --64
+          ./Tests/fuzz.exe --iterations=1000
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl libgl1-mesa-dev zlib1g-dev libpng-dev libsdl2-dev
+
+      - name: Compile UModel
+        run: ./build.sh
+
+      - name: Build and run first-party tests
+        run: |
+          ./build.sh --tests
+          ./Tests/tests
+
+      - name: Fuzz smoke test
+        run: |
+          ./build.sh --fuzz
+          ./Tests/fuzz --iterations=2000
+
+  linux-asan:
+    name: Linux x64 ASan/UBSan
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl libgl1-mesa-dev zlib1g-dev libpng-dev libsdl2-dev
+
+      - name: Build and run tests with sanitizers
+        run: |
+          ./build.sh --tests --sanitize
+          ./Tests/tests
+
+      - name: Fuzz smoke test with sanitizers
+        run: |
+          ./build.sh --fuzz --sanitize
+          ./Tests/fuzz --iterations=1000

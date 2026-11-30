@@ -13,15 +13,13 @@
 #include "UnrealMesh/UnMesh3.h"		// for UAnimSet
 #include "UnrealMesh/UnMesh4.h"
 #include "Mesh/SkeletalMesh.h"
-
-#if HAS_UI
-#include "BaseDialog.h"
-#include "../UmodelTool/ProgressDialog.h"
-#endif
+#include "UI/UIProgress.h"
 
 #include "Exporters/Exporters.h"
 #include "UnrealPackage/UnPackage.h"
 #include "UnrealPackage/PackageUtils.h"
+#include "UmodelTool/UmodelApp.h"
+#include "RelevantModelFinder.h"
 
 
 #define TEST_ANIMS			1
@@ -271,10 +269,6 @@ void CSkelMeshViewer::Export()
 	Mesh->Anim = Anim;
 	CMeshViewer::Export();
 	Mesh->Anim = NULL;
-
-	// Export all tagged meshes
-	for (CSkelMeshInstance* MeshInst : TaggedMeshes)
-		ExportObject(MeshInst->pMesh->OriginalMesh);
 }
 
 
@@ -285,17 +279,21 @@ void CSkelMeshViewer::TagMesh(CSkelMeshInstance *Inst)
 		if (TaggedMeshes[i]->pMesh == Inst->pMesh)
 		{
 			// already tagged, remove
+			TaggedMeshes[i]->SetAnim(NULL);
+			FRelevantModelDetector::RemoveAttachment(TaggedMeshes[i]);
 			delete TaggedMeshes[i];
 			TaggedMeshes.RemoveAt(i);
+			CMeshViewer::UpdateAppendedMeshTransforms();
 			return;
 		}
 	}
-	// not tagget yet, create a copy of the mesh
+	// not tagged yet, create a copy of the mesh
 	CSkelMeshInstance* NewInst = new CSkelMeshInstance();
 	NewInst->SetMesh(Inst->pMesh);
 	// remember animation which is linked to the object (UE2, UE4)
 	NewInst->SetAnim(Anim);
 	TaggedMeshes.Add(NewInst);
+	CMeshViewer::UpdateAppendedMeshTransforms();
 }
 
 
@@ -307,6 +305,47 @@ void CSkelMeshViewer::UntagAllMeshes()
 		delete MeshInst;
 	}
 	TaggedMeshes.Empty();
+	FRelevantModelDetector::ClearAllAttachments();
+	CMeshViewer::UpdateAppendedMeshTransforms();
+}
+
+bool CSkelMeshViewer::AddTaggedMesh(CSkeletalMesh* Mesh)
+{
+	if (!Mesh) return false;
+
+	for (int i = 0; i < TaggedMeshes.Num(); i++)
+	{
+		if (TaggedMeshes[i]->pMesh == Mesh)
+			return false;
+	}
+
+	CSkelMeshInstance* NewInst = new CSkelMeshInstance();
+	NewInst->SetMesh(Mesh);
+
+	if (GApplication.Viewer)
+	{
+		CSkelMeshViewer* skelViewer = GApplication.Viewer->AsSkelMeshViewer();
+		if (skelViewer && skelViewer->Anim)
+		{
+			NewInst->SetAnim(skelViewer->Anim);
+		}
+	}
+
+	TaggedMeshes.Add(NewInst);
+	CMeshViewer::UpdateAppendedMeshTransforms();
+	return true;
+}
+
+void CSkelMeshViewer::RemoveTaggedMesh(int index)
+{
+	if (index >= 0 && index < TaggedMeshes.Num())
+	{
+		TaggedMeshes[index]->SetAnim(NULL);
+		FRelevantModelDetector::RemoveAttachment(TaggedMeshes[index]);
+		delete TaggedMeshes[index];
+		TaggedMeshes.RemoveAt(index);
+		CMeshViewer::UpdateAppendedMeshTransforms();
+	}
 }
 
 
@@ -484,6 +523,8 @@ void CSkelMeshViewer::PreDraw3D(float TimeDelta)
 	CSkelMeshInstance *MeshInst = static_cast<CSkelMeshInstance*>(Inst);
 	MeshInst->UpdateAnimation(TimeDelta);
 
+	FRelevantModelDetector::SyncAnimations(this);
+
 	for (CSkelMeshInstance* mesh : TaggedMeshes)
 	{
 		if (mesh->pMesh == MeshInst->pMesh) continue;
@@ -583,9 +624,51 @@ void CSkelMeshViewer::Draw3D(float TimeDelta)
 	glColor3f(1, 1, 1);
 #endif // SHOW_BOUNDS
 
+	int currentSlot = 1;
 	for (CSkelMeshInstance* mesh : TaggedMeshes)
 	{
 		if (mesh->pMesh == MeshInst->pMesh) continue;	// avoid duplicates
+
+		FMeshAttachment* att = FRelevantModelDetector::GetAttachment(mesh);
+		if (att && att->bAttached)
+		{
+			CCoords socketCoords;
+			if (FRelevantModelDetector::ComputeAttachmentCoords(MeshInst, *att, socketCoords))
+			{
+				float mat[16] = {
+					socketCoords.axis[0][0], socketCoords.axis[0][1], socketCoords.axis[0][2], 0.0f,
+					socketCoords.axis[1][0], socketCoords.axis[1][1], socketCoords.axis[1][2], 0.0f,
+					socketCoords.axis[2][0], socketCoords.axis[2][1], socketCoords.axis[2][2], 0.0f,
+					socketCoords.origin[0],  socketCoords.origin[1],  socketCoords.origin[2],  1.0f
+				};
+				glPushMatrix();
+				glMultMatrixf(mat);
+
+				if (att->OffsetRot[2] != 0.0f) glRotatef(att->OffsetRot[2], 0, 0, 1);
+				if (att->OffsetRot[0] != 0.0f) glRotatef(att->OffsetRot[0], 1, 0, 0);
+				if (att->OffsetRot[1] != 0.0f) glRotatef(att->OffsetRot[1], 0, 1, 0);
+
+				if (att->OffsetPos[0] != 0.0f || att->OffsetPos[1] != 0.0f || att->OffsetPos[2] != 0.0f)
+					glTranslatef(att->OffsetPos[0], att->OffsetPos[1], att->OffsetPos[2]);
+
+				glEnable(GL_NORMALIZE);
+				DrawMesh(mesh);
+				glDisable(GL_NORMALIZE);
+
+				glPopMatrix();
+				continue;
+			}
+		}
+
+		CVec3 offset;
+		if (LayoutMode == 1) offset.Set(currentSlot * ModelSpacing, 0.0f, 0.0f);
+		else offset.Zero();
+		bool bOffset = (offset[0] != 0.0f || offset[1] != 0.0f || offset[2] != 0.0f);
+		if (bOffset)
+		{
+			glPushMatrix();
+			glTranslatef(offset[0], offset[1], offset[2]);
+		}
 
 		if (HighlightInstance != mesh && HighlightInstance != NULL)
 		{
@@ -606,6 +689,67 @@ void CSkelMeshViewer::Draw3D(float TimeDelta)
 		{
 			DrawMesh(mesh);
 		}
+
+		if (bOffset)
+		{
+			glPopMatrix();
+		}
+		currentSlot++;
+	}
+
+	// Draw tagged static meshes
+	for (CStatMeshInstance* statMesh : CMeshViewer::TaggedStaticMeshes)
+	{
+		FMeshAttachment* att = FRelevantModelDetector::GetAttachment(statMesh);
+		if (att && att->bAttached)
+		{
+			CCoords socketCoords;
+			if (FRelevantModelDetector::ComputeAttachmentCoords(MeshInst, *att, socketCoords))
+			{
+				float mat[16] = {
+					socketCoords.axis[0][0], socketCoords.axis[0][1], socketCoords.axis[0][2], 0.0f,
+					socketCoords.axis[1][0], socketCoords.axis[1][1], socketCoords.axis[1][2], 0.0f,
+					socketCoords.axis[2][0], socketCoords.axis[2][1], socketCoords.axis[2][2], 0.0f,
+					socketCoords.origin[0],  socketCoords.origin[1],  socketCoords.origin[2],  1.0f
+				};
+				glPushMatrix();
+				glMultMatrixf(mat);
+
+				if (att->OffsetRot[2] != 0.0f) glRotatef(att->OffsetRot[2], 0, 0, 1);
+				if (att->OffsetRot[0] != 0.0f) glRotatef(att->OffsetRot[0], 1, 0, 0);
+				if (att->OffsetRot[1] != 0.0f) glRotatef(att->OffsetRot[1], 0, 1, 0);
+
+				if (att->OffsetPos[0] != 0.0f || att->OffsetPos[1] != 0.0f || att->OffsetPos[2] != 0.0f)
+					glTranslatef(att->OffsetPos[0], att->OffsetPos[1], att->OffsetPos[2]);
+
+				glEnable(GL_NORMALIZE);
+				CMeshViewer::DrawMesh(statMesh);
+				glDisable(GL_NORMALIZE);
+
+				glPopMatrix();
+				statMesh->HighlightMaterialIndex = -1;
+				continue;
+			}
+		}
+
+		CVec3 offset;
+		if (LayoutMode == 1) offset.Set(currentSlot * ModelSpacing, 0.0f, 0.0f);
+		else offset.Zero();
+		bool bOffset = (offset[0] != 0.0f || offset[1] != 0.0f || offset[2] != 0.0f);
+		if (bOffset)
+		{
+			glPushMatrix();
+			glTranslatef(offset[0], offset[1], offset[2]);
+		}
+
+		CMeshViewer::DrawMesh(statMesh);
+		statMesh->HighlightMaterialIndex = -1;
+
+		if (bOffset)
+		{
+			glPopMatrix();
+		}
+		currentSlot++;
 	}
 
 	//?? make this common - place into DrawMesh() ?
@@ -654,37 +798,6 @@ void CSkelMeshViewer::ShowHelp()
 	DrawKeyHelp("Ctrl+T", "tag/untag mesh");
 	DrawKeyHelp("Ctrl+U", "display UV");
 }
-
-
-#if HAS_UI
-
-UIMenuItem* CSkelMeshViewer::GetObjectMenu(UIMenuItem* menu)
-{
-	assert(!menu);
-	menu = &NewSubmenu("SkeletalMesh");
-
-	(*menu)
-	[
-		NewMenuCheckbox("Show bone names\tB", &ShowLabels)
-		+NewMenuCheckbox("Show sockets\tA", &ShowAttach)
-		+NewMenuCheckbox("Show influences\tI", &DrawFlags, DF_SHOW_INFLUENCES)
-		+NewMenuCheckbox("Show mesh UVs\tCtrl+U", &ShowUV)
-		+NewMenuSeparator()
-		+NewMenuItem(bIsUE4Mesh ? "Find animations ...\tCtrl+A" : "Cycle AnimSets\tCtrl+A")
-		.SetCallback(BIND_MEMBER(&CSkelMeshViewer::AttachAnimSet, this))
-		+NewMenuItem("Cycle skeleton display\tS")
-		.SetCallback(BIND_LAMBDA([this]() { ProcessKey('s'); })) // simulate keypress
-		+NewMenuItem("Tag mesh\tCtrl+T")
-		.SetCallback(BIND_LAMBDA([this]() { ProcessKey(KEY_CTRL|'t'); })) // simulate keypress
-		+NewMenuItem("Untag all meshes")
-		.SetCallback(BIND_LAMBDA([this]() { UntagAllMeshes(); }))
-	];
-
-	return CMeshViewer::GetObjectMenu(menu);
-}
-
-#endif // HAS_UI
-
 
 void CSkelMeshViewer::ProcessKey(unsigned key)
 {
@@ -943,47 +1056,6 @@ void CSkelMeshViewer::AttachAnimSet()
 	unguard;
 }
 
-#if !HAS_UI
-
-class ConsoleProgress : public IProgressCallback
-{
-public:
-	ConsoleProgress()
-	: desc("")
-	{}
-	void Show(const char* title)
-	{
-		lastTick = 0;
-		printf("%s:\n", title);
-	}
-	void SetDescription(const char* text)
-	{
-		desc = text;
-	}
-	~ConsoleProgress()
-	{
-		printf("\r%s: done %20s\n", desc, "");
-	}
-	virtual bool Progress(const char* package, int index, int total)
-	{
-		// do not update UI too often
-		int tick = appMilliseconds();
-		if (tick - lastTick < 100)
-			return true;
-		lastTick = tick;
-
-		printf("\r%s: %d/%d %20s\r", desc, index+1, total, "");
-		return true;
-	}
-
-protected:
-	const char* desc;
-	int lastTick;
-};
-
-#define UIProgressDialog ConsoleProgress
-
-#endif // HAS_UI
 
 
 // Session cache for animations per skeleton: SkeletonName -> list of CGameFileInfo
@@ -1702,14 +1774,31 @@ void CSkelMeshViewer::PlayCurrentAnim(bool bLoop, float speed)
 	if (bLoop)
 	{
 		MeshInst->LoopAnim(AnimName, speed);
-		for (CSkelMeshInstance* mesh : TaggedMeshes)
-			mesh->LoopAnim(AnimName, speed);
 	}
 	else
 	{
 		MeshInst->PlayAnim(AnimName, speed);
-		for (CSkelMeshInstance* mesh : TaggedMeshes)
-			mesh->PlayAnim(AnimName, speed);
+	}
+
+	for (CSkelMeshInstance* mesh : TaggedMeshes)
+	{
+		if (mesh == MeshInst) continue;
+
+		FMeshAttachment* att = FRelevantModelDetector::GetAttachment(mesh);
+		if (att && att->bAttached && att->bSyncAnim)
+		{
+			const char* matched = FRelevantModelDetector::FindMatchingAnim(AnimName, mesh);
+			if (matched)
+			{
+				att->MatchedAnim = matched;
+				if (bLoop) mesh->LoopAnim(matched, speed);
+				else mesh->PlayAnim(matched, speed);
+				continue;
+			}
+		}
+
+		if (bLoop) mesh->LoopAnim(AnimName, speed);
+		else mesh->PlayAnim(AnimName, speed);
 	}
 	unguard;
 }
@@ -1732,8 +1821,30 @@ void CSkelMeshViewer::PauseCurrentAnim()
 	if (!MeshInst) return;
 	float Frame = MeshInst->GetAnimFrame(0);
 	MeshInst->FreezeAnimAt(Frame);
+
+	float charNumFrames = 1.0f;
+	const CAnimSequence* charSeq = MeshInst->GetAnim(0);
+	if (charSeq) charNumFrames = charSeq->NumFrames;
+
 	for (CSkelMeshInstance* mesh : TaggedMeshes)
+	{
+		if (mesh == MeshInst) continue;
+
+		FMeshAttachment* att = FRelevantModelDetector::GetAttachment(mesh);
+		if (att && att->bAttached && att->bSyncAnim)
+		{
+			const CAnimSequence* wSeq = mesh->GetAnim(0);
+			if (wSeq && wSeq->NumFrames > 1 && charNumFrames > 1.0f)
+			{
+				float progress = Frame / (charNumFrames - 1.0f);
+				float wFrame = progress * (float)(wSeq->NumFrames - 1);
+				mesh->FreezeAnimAt(wFrame);
+				continue;
+			}
+		}
+
 		mesh->FreezeAnimAt(Frame);
+	}
 	unguard;
 }
 
@@ -1760,8 +1871,30 @@ void CSkelMeshViewer::SetAnimFrame(float Frame)
 	CSkelMeshInstance *MeshInst = static_cast<CSkelMeshInstance*>(Inst);
 	if (!MeshInst) return;
 	MeshInst->FreezeAnimAt(Frame);
+
+	float charNumFrames = 1.0f;
+	const CAnimSequence* charSeq = MeshInst->GetAnim(0);
+	if (charSeq) charNumFrames = charSeq->NumFrames;
+
 	for (CSkelMeshInstance* mesh : TaggedMeshes)
+	{
+		if (mesh == MeshInst) continue;
+
+		FMeshAttachment* att = FRelevantModelDetector::GetAttachment(mesh);
+		if (att && att->bAttached && att->bSyncAnim)
+		{
+			const CAnimSequence* wSeq = mesh->GetAnim(0);
+			if (wSeq && wSeq->NumFrames > 1 && charNumFrames > 1.0f)
+			{
+				float progress = Frame / (charNumFrames - 1.0f);
+				float wFrame = progress * (float)(wSeq->NumFrames - 1);
+				mesh->FreezeAnimAt(wFrame);
+				continue;
+			}
+		}
+
 		mesh->FreezeAnimAt(Frame);
+	}
 	unguard;
 }
 

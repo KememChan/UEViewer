@@ -475,6 +475,9 @@ public:
 	UObject*				NavCollision;		// UNavCollision
 	FGuid					LightingGuid;
 	bool					bUseHighPrecisionTangentBasis;
+#if WUTHERING_WAVES
+	bool					bUseStandaloneBodySetup;
+#endif
 
 	TArray<UStaticMeshSocket*> Sockets;
 	TArray<UMaterialInterface*> Materials;		// pre-UE4.14
@@ -498,6 +501,16 @@ public:
 		PROP_DROP(LightmapUVDensity)
 		PROP_DROP(LightMapResolution)
 		PROP_DROP(LightMapCoordinateIndex)
+#if WUTHERING_WAVES
+		PROP_BOOL(bUseStandaloneBodySetup)
+		PROP_DROP(StandaloneBodySetup)
+		PROP_DROP(bGenerateMeshDistanceField)
+		PROP_DROP(MinLOD)
+		PROP_DROP(Tags)
+		PROP_DROP(KuroRuntimeLODBias_PackedData2)
+		PROP_DROP(KuroStreamingGroup)
+		PROP_DROP(KuroMobileStreamingGroup)
+#endif
 	END_PROP_TABLE
 
 	UStaticMesh4();

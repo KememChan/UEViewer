@@ -52,43 +52,56 @@ FArchive& operator<<(FArchive &Ar, FCompactIndex &I)
 		Ar << b;
 		int sign  = b & 0x80;	// sign bit
 		int shift = 6;
-		int r     = b & 0x3F;
+		uint32 r  = b & 0x3F;
 		if (b & 0x40)			// has 2nd byte
 		{
 			do
 			{
 				Ar << b;
-				r |= (b & 0x7F) << shift;
+				uint32 bits = b & 0x7F;
+				// Validate before shifting: a malformed index can have an
+				// arbitrary number of continuation bytes.
+				if (shift >= 32 || (bits >> (32 - shift)) != 0)
+					appError("FCompactIndex: value overflow");
+				r |= bits << shift;
 				shift += 7;
 			} while (b & 0x80);	// has more bytes
 		}
-		I.Value = sign ? -r : r;
+		int64 value = sign ? -(int64)r : (int64)r;
+		if (value < INT_MIN || value > INT_MAX)
+			appError("FCompactIndex: value overflow");
+		I.Value = (int)value;
 	}
 	else
 	{
 		int v = I.Value;
 		byte b = 0;
+		uint32 mag;
 		if (v < 0)
 		{
-			v = -v;
+			mag = (uint32)(-(int64)v);
 			b |= 0x80;			// sign
 		}
-		b |= v & 0x3F;
-		if (v <= 0x3F)
+		else
+		{
+			mag = (uint32)v;
+		}
+		b |= mag & 0x3F;
+		if (mag <= 0x3F)
 		{
 			Ar << b;
 		}
 		else
 		{
 			b |= 0x40;			// has 2nd byte
-			v >>= 6;
+			mag >>= 6;
 			Ar << b;
-			assert(v);
-			while (v)
+			assert(mag);
+			while (mag)
 			{
-				b = v & 0x7F;
-				v >>= 7;
-				if (v)
+				b = mag & 0x7F;
+				mag >>= 7;
+				if (mag)
 					b |= 0x80;	// has more bytes
 				Ar << b;
 			}
@@ -102,7 +115,44 @@ FArchive& operator<<(FArchive &Ar, FCompactIndex &I)
 	TArray
 -----------------------------------------------------------------------------*/
 
-FArchive& FArray::Serialize(FArchive &Ar, void (*Serializer)(FArchive&, void*), int elementSize)
+// Validate an item count read from the archive before it reaches allocation,
+// indexing or per-item serialization. Rejection happens on the raw count:
+// negative values, count * elementSize overflow/allocation-limit violations and
+// counts that cannot possibly fit in the remaining archive bytes.
+static void ValidateArrayCount(FArchive& Ar, int Count, int elementSize, bool fixedElementSize)
+{
+	if (Count < 0)
+		appError("TArray: negative item count %d", Count);
+	if (elementSize <= 0)
+		return;
+
+	const int64 byteLimit = (int64)MAX_ALLOCATION_SIZE - 1;
+	int64 bytes;
+	if (!CheckedArrayBytes(Count, elementSize, byteLimit, bytes))
+		appError("TArray: item count %d x %d exceeds the allocation limit", Count, elementSize);
+
+	// The remaining-byte bound is only valid when every element occupies
+	// exactly sizeof(T) on disk. Generic serializers (e.g. FString) use a
+	// variable on-disk size, so only their allocation limit is checked here.
+	if (!fixedElementSize)
+		return;
+
+	// GetStopper() is the reliable bound for memory readers and for archives
+	// with an explicit region. Fall back to the file size for whole files.
+	int64 end = Ar.GetStopper();
+	if (end <= 0)
+		end = Ar.GetFileSize();
+	if (end > 0)
+	{
+		int64 pos = Ar.Tell();
+		if (pos < 0 || pos > end)
+			appError("TArray: invalid archive position %lld for a %lld byte archive", (long long)pos, (long long)end);
+		if (bytes > end - pos)
+			appError("TArray: item count %d x %d exceeds the remaining %lld archive bytes", Count, elementSize, (long long)(end - pos));
+	}
+}
+
+FArchive& FArray::Serialize(FArchive &Ar, void (*Serializer)(FArchive&, void*), int elementSize, bool nonPodItems)
 {
 	int i = 0;
 
@@ -123,14 +173,23 @@ FArchive& FArray::Serialize(FArchive &Ar, void (*Serializer)(FArchive&, void*), 
 
 	if (Ar.IsLoading)
 	{
-		// loading array items - should prepare array
+		ValidateArrayCount(Ar, Count, elementSize, false);
+		// Loading array items - prepare the storage. For non-POD items the
+		// serializer placement-constructs each element; DataCount is advanced
+		// only after an element was constructed successfully. If a malformed
+		// item throws, the array destructor then sees exactly the constructed
+		// prefix instead of destroying uninitialized memory.
 		Empty(Count, elementSize);
-		DataCount = Count;
+		DataCount = nonPodItems ? 0 : Count;
 	}
 	// perform serialization itself
 	void *ptr;
 	for (i = 0, ptr = DataPtr; i < Count; i++, ptr = OffsetPointer(ptr, elementSize))
+	{
 		Serializer(Ar, ptr);
+		if (Ar.IsLoading && nonPodItems)
+			DataCount = i + 1;
+	}
 	return Ar;
 
 	unguardf("%d/%d", i, DataCount);
@@ -219,13 +278,14 @@ FArchive& FArray::SerializeRaw(FArchive &Ar, void (*Serializer)(FArchive&, void*
 
 	if (Ar.IsLoading)
 	{
+		ValidateArrayCount(Ar, Count, elementSize, true);
 		// loading array items - should prepare array
 		Empty(Count, elementSize);
 		DataCount = Count;
 	}
 	if (!Count) return Ar;
 
-	// perform serialization itself
+	// perform serialization itself; the validated product fits in int
 	Ar.Serialize(DataPtr, elementSize * Count);
 	return Ar;
 
@@ -248,16 +308,26 @@ FArchive& FArray::SerializeSimple(FArchive &Ar, int NumFields, int FieldSize)
 	else
 		Ar << Count;
 
-	int elementSize = NumFields * FieldSize;
+	// Compute the item size in 64-bit: NumFields * FieldSize comes from type
+	// info (and, for some callers, from the archive) and must not wrap.
+	int64 elementSize64 = (int64)NumFields * FieldSize;
+	if (elementSize64 <= 0 || elementSize64 > 0x7FFFFFFF)
+	{
+		if (Ar.IsLoading && Count > 0)
+			appError("TArray: invalid element size %d x %d", NumFields, FieldSize);
+		elementSize64 = 0;
+	}
+	const int elementSize = (int)elementSize64;
 	if (Ar.IsLoading)
 	{
+		ValidateArrayCount(Ar, Count, elementSize, true);
 		// loading array items - should prepare array
 		Empty(Count, elementSize);
 		DataCount = Count;
 	}
 	if (!Count) return Ar;
 
-	// perform serialization itself
+	// perform serialization itself; the validated product fits in int
 	Ar.Serialize(DataPtr, elementSize * Count);
 	// reverse bytes when needed
 	if (FieldSize > 1 && Ar.ReverseBytes)
@@ -418,6 +488,36 @@ FArchive& operator<<(FArchive &Ar, FString &S)
 		Ar << len;
 	}
 
+	// Validate the length before it reaches allocation and indexing code.
+	// INT_MIN cannot be negated; reject it without relying on abs().
+	if (len == (int32)(-2147483647 - 1))
+		appError("FString: invalid character count");
+	const int32 absLen = (len < 0) ? -len : len;
+	if (absLen >= MAX_ALLOCATION_SIZE)
+		appError("FString: character count %d exceeds the allocation limit", absLen);
+
+	// Reject lengths that cannot fit in the remaining archive bytes before the
+	// storage is allocated. ANSI strings use one byte per character, Unicode
+	// (negative length) uses two.
+	if (absLen > 0)
+	{
+		int64 end = Ar.GetStopper();
+		if (end <= 0)
+			end = Ar.GetFileSize();
+		if (end > 0)
+		{
+			int64 pos = Ar.Tell64();
+			if (pos < 0 || pos > end)
+				appError("FString: invalid archive position %lld for a %lld byte archive", (long long)pos, (long long)end);
+			const int64 charSize = (len > 0) ? 1 : 2;
+			int64 required;
+			if (!CheckedMul((int64)absLen, charSize, required))
+				appError("FString: character count %d overflows the archive size", absLen);
+			if (required > end - pos)
+				appError("FString: character count %d exceeds the remaining %lld archive bytes", absLen, (long long)(end - pos));
+		}
+	}
+
 	// serialize the string
 	if (!len)
 	{
@@ -454,7 +554,7 @@ FArchive& operator<<(FArchive &Ar, FString &S)
 			appReverseBytes(S.Data.GetData(), len, 2);
 #endif
 	}
-	if (S[abs(len)-1] != 0)
+	if (S[absLen-1] != 0)
 		appError("Serialized FString is not null-terminated");
 	return Ar;
 
@@ -647,9 +747,11 @@ void FFileReader::Serialize(void *data, int size)
 	PROFILE_IF(size >= 1024);
 	guard(FFileReader::Serialize);
 
-	assert(data);
-
-	if (ArStopper > 0 && LocalReadPos + size > ArStopper - BufferPos)
+	if (size < 0)
+		appError("FFileReader: negative serialize size %d", size);
+	if (!data && size > 0)
+		appError("FFileReader: NULL data with non-zero size %d", size);
+	if (ArStopper > 0 && (int64)LocalReadPos + size > (int64)ArStopper - BufferPos)
 		appError("Serializing behind stopper (%llX+%X > %X)", BufferPos + LocalReadPos, size, ArStopper);
 
 	// The function is optimized for calling frequently with reading data from buffer
@@ -667,10 +769,13 @@ void FFileReader::Serialize(void *data, int size)
 				*(byte*)data = *(BufferPtr);
 				break;
 			case 2:
-				*(uint16*)data = *(uint16*)BufferPtr;
+				// BufferPtr is not guaranteed to be aligned: it points into the
+				// read buffer at an arbitrary LocalReadPos. Use memcpy so the load
+				// has defined behavior (it still compiles to a single load).
+				memcpy(data, BufferPtr, 2);
 				break;
 			case 4:
-				*(uint32*)data = *(uint32*)BufferPtr;
+				memcpy(data, BufferPtr, 4);
 				break;
 			default:
 				memcpy(data, BufferPtr, CanCopy);
@@ -1035,12 +1140,21 @@ void FMemWriter::Serialize(void *data, int size)
 {
 	PROFILE_IF(size >= 1024);
 	guard(FMemWriter::Serialize);
-	if (ArPos + size > Data->Num())
+	if (size < 0)
+		appError("FMemWriter: negative serialize size %d", size);
+	if (!data && size > 0)
+		appError("FMemWriter: NULL data with non-zero size %d", size);
+	if (ArPos < 0)
+		appError("FMemWriter: negative archive position %d", ArPos);
+	int64 endPos;
+	if (!CheckedAdd((int64)ArPos, (int64)size, endPos) || endPos > 0x7FFFFFFF)
+		appError("FMemWriter: write of %d bytes at %d overflows", size, ArPos);
+	if (endPos > Data->Num())
 	{
-		Data->AddUninitialized(ArPos + size - Data->Num());
+		Data->AddUninitialized((int)(endPos - Data->Num()));
 	}
 	memcpy(Data->GetData() + ArPos, data, size);
-	ArPos += size;
+	ArPos = (int)endPos;
 	unguard;
 }
 int FMemWriter::GetFileSize() const
@@ -1517,6 +1631,12 @@ void FByteBulkData::SerializeData(FArchive &Ar)
 		}
 		loader->Game = Ar.Game;
 
+		if (BulkDataOffsetInFile < 0 || BulkDataOffsetInFile >= loader->GetFileSize64())
+		{
+			appPrintf("Serialize bulk data: offset %llX is outside file bounds (%llX)\n", BulkDataOffsetInFile, loader->GetFileSize64());
+			delete loader;
+			return;
+		}
 		loader->Seek64(BulkDataOffsetInFile);
 		SerializeDataChunk(*loader);
 		delete loader;
@@ -1527,6 +1647,11 @@ void FByteBulkData::SerializeData(FArchive &Ar)
 		if (BulkDataFlags & (BULKDATA_SeparateData | BULKDATA_StoreInSeparateFile))
 		{
 		serialize_separate_data:
+			if (BulkDataOffsetInFile < 0 || BulkDataOffsetInFile >= Ar.GetFileSize64())
+			{
+				appPrintf("Serialize bulk data: offset %llX is outside file bounds (%llX)\n", BulkDataOffsetInFile, Ar.GetFileSize64());
+				return;
+			}
 			Ar.Seek64(BulkDataOffsetInFile);
 			SerializeDataChunk(Ar);
 			if (BulkDataOffsetInFile + BulkDataSizeOnDisk != Ar.Tell64())
@@ -1603,12 +1728,14 @@ bool FByteBulkData::SerializeData(const UObject* MainObj) const
 
 	assert(CanReloadBulk() == true);
 
-	char bulkFileName[256];
+	char bulkFileName[MAX_PACKAGE_PATH];
 	bulkFileName[0] = 0;
 
 	const UnPackage* Package = MainObj->Package;
+	if (!Package)
+		return false;
 
-	strcpy(bulkFileName, *Package->GetFilename());
+	appStrncpyz(bulkFileName, *Package->GetFilename(), ARRAY_COUNT(bulkFileName));
 	//!! check for presence of BULKDATA_PayloadAtEndOfFile flag
 	if (BulkDataFlags & (BULKDATA_OptionalPayload|BULKDATA_PayloadInSeperateFile))
 	{
@@ -1616,8 +1743,13 @@ bool FByteBulkData::SerializeData(const UObject* MainObj) const
 		// UE4.20+ store bulk payload in .uptnl file (BULKDATA_OptionalPayload)
 		// It seems UE4 may store both flags, but priority is to BULKDATA_OptionalPayload.
 		char* s = strrchr(bulkFileName, '.');
-		assert(s);
-		strcpy(s, (BulkDataFlags & BULKDATA_OptionalPayload) ? ".uptnl" : ".ubulk");
+		if (!s)
+		{
+			appPrintf("FByteBulkData: package %s has no file extension\n", bulkFileName);
+			return false;
+		}
+		const char* BulkExt = (BulkDataFlags & BULKDATA_OptionalPayload) ? ".uptnl" : ".ubulk";
+		appStrncpyz(s, BulkExt, MAX_PACKAGE_PATH - (s - bulkFileName));
 	}
 
 	const CGameFileInfo* bulkFile = CGameFileInfo::Find(bulkFileName);

@@ -51,6 +51,8 @@ if "%HAS_VS%"=="0" (
 
 :: 3. Run build.sh with BuildTools in PATH
 echo [3/3] Compiling umodel_64.exe...
+taskkill /F /IM umodel_64.exe >nul 2>&1
+taskkill /F /IM umodel.exe >nul 2>&1
 set PATH=%BUILDTOOLS_DIR%\bin;%PATH%
 bash build.sh --64
 

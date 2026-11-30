@@ -29,7 +29,6 @@ void appSetBaseExportDirectory(const char* Dir);
 const char* GetExportPath(const UObject* Obj);
 
 const char* GetExportFileName(const UObject* Obj, const char* fmt, ...);
-bool CheckExportFilePresence(const UObject* Obj, const char* fmt, ...);
 
 // Create file for saving UObject.
 // File will be placed in directory selected by GetExportPath(), name is computed from fmt+varargs.
@@ -46,6 +45,7 @@ extern bool GUncook;
 extern bool GUseGroups;
 extern bool GDontOverwriteFiles;
 extern bool GDummyExport;
+extern bool GExportMaterials;
 
 // forwards
 class UObject;

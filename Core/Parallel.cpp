@@ -114,15 +114,29 @@ CThread::CThread()
 	thread = _beginthreadex(NULL, 0, ThreadFunc, this, CREATE_SUSPENDED, NULL);
 }
 
-//todo: not called automatically when thread function completed
 CThread::~CThread()
 {
+	if (thread)
+	{
+		CloseHandle((HANDLE)thread);
+		thread = 0;
+	}
 	InterlockedDecrement(&NumThreads);
 }
 
 void CThread::Start()
 {
 	ResumeThread((HANDLE)thread);
+}
+
+void CThread::Join()
+{
+	if (thread)
+	{
+		WaitForSingleObject((HANDLE)thread, INFINITE);
+		CloseHandle((HANDLE)thread);
+		thread = 0;
+	}
 }
 
 /*static*/ int CThread::CurrentId()
@@ -227,6 +241,15 @@ CThread::~CThread()
 void CThread::Start()
 {
 	bStarted = true;
+}
+
+void CThread::Join()
+{
+	if (bStarted)
+	{
+		pthread_join(*(pthread_t*)&thread, NULL);
+		bStarted = false;
+	}
 }
 
 /*static*/ int CThread::CurrentId()
@@ -434,14 +457,22 @@ protected:
 
 			// Execute task
 			bBusy = true;
-			task(taskData);
+			TRY {
+				task(taskData);
+			} CATCH {
+				GError.Reset();
+			}
 			if (fence) fence->Signal();
 
 			// See if there's something in the queue to execute
-			Queue::CTask task;
-			while (Queue::GetFromQueue(task))
+			Queue::CTask qTask;
+			while (Queue::GetFromQueue(qTask))
 			{
-				task.Exec();
+				TRY {
+					qTask.Exec();
+				} CATCH {
+					GError.Reset();
+				}
 			}
 
 			// Return thread to pool

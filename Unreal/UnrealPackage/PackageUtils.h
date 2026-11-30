@@ -5,6 +5,8 @@
 class UnPackage;
 extern TArray<UnPackage*> GFullyLoadedPackages;
 
+#ifndef __IPROGRESSCALLBACK_DEFINED__
+#define __IPROGRESSCALLBACK_DEFINED__
 // Virtual interface which could be used for progress indication.
 class IProgressCallback
 {
@@ -19,6 +21,7 @@ public:
 		return true;
 	}
 };
+#endif
 
 
 bool LoadWholePackage(UnPackage* Package, IProgressCallback* progress = NULL);
@@ -37,7 +40,19 @@ struct FileInfo
 
 bool ScanPackageVersions(TArray<FileInfo>& info, IProgressCallback* progress = NULL);
 
-bool ScanContent(const TArray<const CGameFileInfo*>& Packages, IProgressCallback* Progress = NULL);
+bool ScanContent(const TArray<const CGameFileInfo*>& Packages, IProgressCallback* Progress = NULL, bool bForceRescan = false);
+
+// Package content cache persistence
+#define PKG_CACHE_MAGIC   0x43504750 // "PGPC"
+#define PKG_CACHE_VERSION 2
+
+bool LoadPackageScanCache();
+// Load a cache from an explicit file. Used by the tests to exercise corruption
+// and stale-entry handling without touching the real cache.
+bool LoadPackageScanCacheFile(const char* CachePath);
+uint32 GetPackageScanCacheRootHash();
+bool SavePackageScanCache();
+bool ClearPackageScanCache();
 
 
 // Class statistics

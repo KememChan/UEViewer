@@ -254,7 +254,7 @@ static bool LoadGlslang()
 	if (glslangDll || glslangMissing)
 		return glslangDll != NULL;
 
-	glslangDll = LoadLibrary(GLSLANG_DLL);
+	glslangDll = (HMODULE)appLoadLibraryFromExecutableDir(GLSLANG_DLL);
 	if (!glslangDll)
 	{
 		appPrintf("%s is not found\n", GLSLANG_DLL);

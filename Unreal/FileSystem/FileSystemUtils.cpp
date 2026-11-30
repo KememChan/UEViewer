@@ -7,8 +7,37 @@ void ValidateMountPoint(FString& MountPoint, const FString& ContextFilename)
 	bool badMountPoint = false;
 	if (!MountPoint.RemoveFromStart("../../.."))
 		badMountPoint = true;
-	if (MountPoint[0] != '/' || ( (MountPoint.Len() > 1) && (MountPoint[1] == '.') ))
+	if (!badMountPoint &&
+		(MountPoint.IsEmpty() || MountPoint[0] != '/' || ((MountPoint.Len() > 1) && (MountPoint[1] == '.'))))
 		badMountPoint = true;
+	// After removing the expected prefix, no parent-directory component is allowed.
+	if (!badMountPoint && appPathContainsParent(*MountPoint))
+		badMountPoint = true;
+
+	// Normalize the remaining path (slashes, ".", repeated separators). Entry
+	// names are appended to the mount point by plain concatenation, so make
+	// sure it ends with exactly one separator.
+	char normalized[APP_PATH_MAX];
+	if (!badMountPoint && !appNormalizePath(*MountPoint, normalized, sizeof(normalized)))
+		badMountPoint = true;
+	if (!badMountPoint)
+	{
+		int len = (int)strlen(normalized);
+		if (len > 0 && normalized[len - 1] != '/')
+		{
+			if (len + 2 > (int)sizeof(normalized))
+				badMountPoint = true;
+			else
+			{
+				normalized[len] = '/';
+				normalized[len + 1] = 0;
+			}
+		}
+		if (!badMountPoint && normalized[0] != '/')
+			badMountPoint = true;
+		if (!badMountPoint)
+			MountPoint = normalized;
+	}
 
 	if (badMountPoint)
 	{

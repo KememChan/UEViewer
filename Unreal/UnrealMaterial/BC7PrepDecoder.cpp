@@ -554,18 +554,26 @@ bool DecodeBC7Prep(const byte* payload, int payloadSize, const int32 modes[10], 
 {
 	guard(DecodeBC7Prep);
 
-	int numBlocks = 0;
-	int expectedPayloadSize = 0;
+	// The mode counts come from the package, so they are untrusted: reject
+	// negative or oversized values before the sums and the output size are used
+	// for allocation/indexing decisions.
+	int64 numBlocks64 = 0;
+	int64 expectedPayloadSize64 = 0;
 	for (int i = 0; i < MODE_COUNT; i++)
 	{
-		numBlocks += modes[i];
-		expectedPayloadSize += modes[i] * ModeSizes[i];
+		if (modes[i] < 0) return false;
+		numBlocks64 += modes[i];
+		if (numBlocks64 > outputSize / 16) return false;
+		expectedPayloadSize64 += (int64)modes[i] * ModeSizes[i];
+		if (expectedPayloadSize64 > payloadSize) return false;
 	}
-	expectedPayloadSize += (numBlocks + 1) / 2;
+	expectedPayloadSize64 += (numBlocks64 + 1) / 2;
 
+	int numBlocks = (int)numBlocks64;
 	if (numBlocks == 0) return true;
-	if (outputSize < numBlocks * 16) return false;
-	if (payloadSize < expectedPayloadSize) return false;
+	if ((int64)outputSize < numBlocks64 * 16) return false;
+	if ((int64)payloadSize < expectedPayloadSize64) return false;
+	int expectedPayloadSize = (int)expectedPayloadSize64;
 
 	int modePos[MODE_COUNT + 1];
 	modePos[0] = 0;

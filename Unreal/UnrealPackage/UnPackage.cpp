@@ -5,8 +5,11 @@
 #include "UnPackage.h"
 #include "UnPackageUE3Reader.h"
 #include "UE4Version.h"			// for VER_UE4_NON_OUTER_PACKAGE_IMPORT
+#include "Parallel.h"
 
 #include "GameDatabase.h"		// for GetGameTag()
+
+static CMutex GPackageMapMutex;
 
 //#define PROFILE_PACKAGE_TABLES	1
 
@@ -304,11 +307,20 @@ UnPackage::UnPackage(const char *filename, const CGameFileInfo* fileInfo, bool s
 		OverrideVersion();
 		// Register package before loading, because it is possible that during
 		// loading of import table we'll load other packages to resolve dependencies,
-		// and circular dependencies are possible
+		// and circular dependencies are possible.
 		RegisterPackage(filename);
-		LoadPackageIoStore();
-		// Release package file handle
-		CloseReader();
+		TRY {
+			LoadPackageIoStore();
+			// Release package file handle
+			CloseReader();
+		} CATCH {
+			// The constructor will not complete, so the new-expression will free
+			// this object's memory. Remove it from the package map first; otherwise
+			// PackageMap and FileInfo->Package would point at freed memory.
+			CloseReader();
+			UnregisterPackage();
+			THROW_AGAIN;
+		}
 		if (!IsValid())
 		{
 			UnregisterPackage();
@@ -386,6 +398,8 @@ UnPackage::UnPackage(const char *filename, const CGameFileInfo* fileInfo, bool s
 	}
 #endif // UNREAL3
 
+	ValidateSummaryTables();
+
 	LoadNameTable();
 	LoadImportTable();
 	LoadExportTable();
@@ -404,7 +418,7 @@ UnPackage::UnPackage(const char *filename, const CGameFileInfo* fileInfo, bool s
 		{
 			s = strchr(buf, 0);
 		}
-		strcpy(s, ".uexp");
+		appStrncpyz(s, ".uexp", ARRAY_COUNT(buf) - (s - buf));
 		// When finding, explicitly tell to use the same folder where .uasset file exists
 		const CGameFileInfo *expInfo = CGameFileInfo::Find(buf, FileInfo ? FileInfo->FolderIndex : -1);
 		if (expInfo)
@@ -448,7 +462,10 @@ void UnPackage::RegisterPackage(const char* filename)
 	if (s2) *s2 = 0;
 	Name = appStrdupPool(buf);
 	// ... then add 'this'
-	PackageMap.Add(this);
+	{
+		CMutex::ScopedLock Lock(GPackageMapMutex);
+		PackageMap.Add(this);
+	}
 
 	// Cache pointer in CGameFileInfo so next time it will be found quickly.
 	if (FileInfo)
@@ -460,11 +477,14 @@ void UnPackage::RegisterPackage(const char* filename)
 void UnPackage::UnregisterPackage()
 {
 	// Remove self from package table (it will be there even if package is not "valid")
-	int i = PackageMap.FindItem(this);
-	if (i != INDEX_NONE)
 	{
-		// Could be INDEX_NONE in a case of bad package
-		PackageMap.RemoveAt(i);
+		CMutex::ScopedLock Lock(GPackageMapMutex);
+		int i = PackageMap.FindItem(this);
+		if (i != INDEX_NONE)
+		{
+			// Could be INDEX_NONE in a case of bad package
+			PackageMap.RemoveAt(i);
+		}
 	}
 	// unlink package from CGameFileInfo
 	if (FileInfo)
@@ -505,6 +525,54 @@ bool UnPackage::VerifyName(FString& nameStr, int nameIndex)
 		nameStr = buf;
 	}
 	return goodName;
+}
+
+void UnPackage::ValidateSummaryTables()
+{
+	guard(UnPackage::ValidateSummaryTables);
+
+	// Validate the summary tables against the real archive size before any of
+	// them is allocated. This turns corrupted counts/offsets into a clear error
+	// instead of an enormous allocation or a read outside the package.
+	if (!Loader)
+		return;
+	int64 fileSize = Loader->GetFileSize();
+	if (fileSize <= 0)
+		return;
+
+	const struct
+	{
+		const char* Name;
+		int Count;
+		int Offset;
+		int64 ElementSize;
+	} tables[] = {
+		{ "name",   Summary.NameCount,   Summary.NameOffset,   (int64)sizeof(const char*) },
+		{ "import", Summary.ImportCount, Summary.ImportOffset, (int64)sizeof(FObjectImport) },
+		{ "export", Summary.ExportCount, Summary.ExportOffset, (int64)sizeof(FObjectExport) },
+	};
+
+	for (const auto& table : tables)
+	{
+		if (table.Count < 0)
+			appError("Package %s table has a negative entry count %d", table.Name, table.Count);
+		if (table.Count == 0)
+			continue;
+		if (table.Offset < 0 || table.Offset >= fileSize)
+			appError("Package %s table offset %d is outside the %lld byte file", table.Name, table.Offset, (long long)fileSize);
+
+		// Even the smallest possible record needs at least one byte, so a count
+		// bigger than the remaining file bytes cannot be valid.
+		int64 remaining = fileSize - table.Offset;
+		if ((int64)table.Count > remaining)
+			appError("Package %s table count %d exceeds the remaining %lld file bytes", table.Name, table.Count, (long long)remaining);
+
+		int64 bytes;
+		if (!CheckedArrayBytes(table.Count, table.ElementSize, (int64)MAX_ALLOCATION_SIZE - 1, bytes))
+			appError("Package %s table count %d exceeds the allocation limit", table.Name, table.Count);
+	}
+
+	unguard;
 }
 
 void UnPackage::LoadNameTable()
@@ -1135,6 +1203,7 @@ UObject* UnPackage::CreateImport(int index)
 		{
 			//?? speedup this search when many packages are loaded (not tested, perhaps works well enough)
 			UnPackage *SkipPackage = Package;	// Package = either startup package or NULL
+			CMutex::ScopedLock Lock(GPackageMapMutex);
 			for (int i = 0; i < PackageMap.Num(); i++)
 			{
 				Package = PackageMap[i];
@@ -1332,9 +1401,12 @@ TArray<char*>		MissingPackages;
 		// Check in loaded packages list. This is done to prevent loading the same package
 		// twice when this function is called with a different filename qualifiers:
 		// "path/package.ext", "package.ext", "package"
-		for (i = 0; i < PackageMap.Num(); i++)
-			if (!stricmp(LocalName, *PackageMap[i]->GetFilename()))
-				return PackageMap[i];
+		{
+			CMutex::ScopedLock Lock(GPackageMapMutex);
+			for (i = 0; i < PackageMap.Num(); i++)
+				if (!stricmp(LocalName, *PackageMap[i]->GetFilename()))
+					return PackageMap[i];
+		}
 
 		// Try to load package using file name.
 		if (appFileExists(Name))

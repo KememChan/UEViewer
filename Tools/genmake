@@ -65,7 +65,7 @@ platform specification:
 		"linux32" or "linux64" = cross-compile for different platform
 
 global:
-	CPP_EXCEPT	= 1 == undef | 0		0 = disable C++ exceptions
+	CPP_EXCEPT	= 1 == undef | 0 | 2	0 = disable C++ exceptions; 2 = /EHa (VC: catch SEH)
 	MAPFILES	= 1 | 0 == undef
 	PDB			= 1 | 2 | 0 == undef	1 = link-level, 2 = compile-level, 0 = off (VisualC only)
 	WINXP       = 1 | 0 == undef		explicitly support Windows XP platform
@@ -677,7 +677,11 @@ sub AddObjectList {
 			# C++ exceptions
 			if ($src =~ /\.cpp$/) {
 				$opt = GetSrcOption ("CPP_EXCEPT");
-				if ($opt eq "1" || $opt eq "") {
+				if ($opt eq "2") {
+					# /EHa: C++ exceptions plus SEH, so catch(...) sees the software
+					# exception raised by appError(). Used by the test executable.
+					$options .= " -EHa";
+				} elsif ($opt eq "1" || $opt eq "") {
 					$options .= " -EHsc";	# old compilers: "-GX"
 				} elsif ($opt eq "0") {
 					$options .= " -EHs-";	# old compilers: "-GX-"
@@ -729,8 +733,8 @@ sub AddObjectList {
 			# C++ exceptions
 			if ($src =~ /\.cpp$/) {
 				$opt = GetSrcOption ("CPP_EXCEPT");
-				if ($opt eq "1" || $opt eq "") {
-					# use compiler defaults
+				if ($opt eq "1" || $opt eq "" || $opt eq "2") {
+					# use compiler defaults ("2" is the Visual C++ SEH variant)
 				} elsif ($opt eq "0") {
 					$options .= " -fno-rtti -fno-exceptions";
 				} else {
@@ -1292,6 +1296,9 @@ sub FlushTargetText {
 			# https://blogs.msdn.microsoft.com/vcblog/2012/10/08/windows-xp-targeting-with-c-in-visual-studio-2012/
 			# append OS version to "subsystem" option
 			$line .= ($PLATFORM eq "win64") ? ",5.02" : ",5.01";
+		}
+		if (GetTargetOption ($n, "CONSOLE") ne "1") {
+			$line .= " -entry:mainCRTStartup";
 		}
 		if ($target eq "executable") {
 			return $prefix.$line;

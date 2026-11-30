@@ -23,12 +23,19 @@ public:
 
 	// Main application function
 	void VisualizerLoop(const char *caption);
+	bool InitWindow(const char* caption = "UE Viewer");
+	bool IsWindowCreated() const;
 
 	struct SDL_Window* GetWindow() const;
 	void ResizeWindow();
 	void GetWindowSize(int &x, int &y);
 	void ToggleFullscreen();
+	void MinimizeWindow();
+	void ToggleMaximize();
+	bool IsWindowMaximized() const;
+	void ProcessDeferredWindowActions();
 	void Exit();
+	void ShutdownWindow();
 
 	virtual void WindowCreated()
 	{}
@@ -50,34 +57,50 @@ public:
 	virtual void BeforeSwap()
 	{}
 	virtual void ProcessKey(unsigned key, bool isDown);
+	virtual bool HasTopMenuBar() const
+	{
+		return false;
+	}
 	virtual CVec3 GetTrackedObjectOrigin() const
 	{
 		return nullVec3;
 	}
 #if _WIN32
 	// Win32 message hook
-	virtual void WndProc(UINT msg, WPARAM wParam, LPARAM lParam)
+	virtual void WndProc(unsigned msg, unsigned long long wParam, long long lParam)
 	{}
 #endif
 
-protected:
+public:
 	static int OnEvent(void *userdata, SDL_Event *evt);
+
+protected:
 	void Display();
 	void HandleKeyDown(unsigned key, unsigned mod);
 
 	bool		RequestingQuit;
 	bool		IsHelpVisible;
 	bool		IsFullscreen;
+	bool		bDeferToggleMaximize;
+	bool		bDeferMinimize;
 
 	int			SavedWinWidth;			// saved window size before switching to fullscreen mode
 	int			SavedWinHeight;
 };
+
+extern CApplication* GCurrentApp;
+
+typedef void (*FModalRedrawFunc)(void* userData);
+void SetActiveModalRedraw(FModalRedrawFunc func, void* userData);
+
+void ResizeWindow(int w, int h);
 
 void MoveCamera(float YawDelta, float PitchDelta, float DistDelta = 0, float PanX = 0, float PanY = 0);
 void FocusCameraOnPoint(const CVec3 &center);
 void SetDistScale(float scale);
 void SetViewOffset(const CVec3 &offset);
 void ResetView();
+void SetCameraAngles(float yaw, float pitch, float roll = 0.0f);
 float GetCameraFOV();
 void SetCameraFOV(float fov);
 float GetCameraDistance();

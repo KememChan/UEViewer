@@ -13,6 +13,8 @@
 #include <ctype.h>
 #include <math.h>
 
+#include "PathUtils.h"
+
 #if _MSC_VER
 #	include <intrin.h>
 #	include <excpt.h>
@@ -323,6 +325,8 @@ bool appMatchWildcard(const char *name, const char *mask, bool ignoreCase = fals
 bool appContainsWildcard(const char *string);
 
 void appNormalizeFilename(char *filename);
+// Returns true if the path contains a '..' component (path traversal).
+bool appPathContainsParent(const char *filename);
 void appMakeDirectory(const char *dirname);
 void appMakeDirectoryForFile(const char *filename);
 
@@ -339,15 +343,119 @@ unsigned appGetFileType(const char *filename);
 
 // Memory management
 
-void* appMalloc(int size, int alignment = 8, bool noInit = false);
-void* appRealloc(void *ptr, int newSize);
+#define MAX_ALLOCATION_SIZE		(513<<20)		// upper limit for a single allocation
 
-FORCEINLINE void* appMallocNoInit(int size, int alignment = 8)
+// Sizes are 64-bit so a hostile or corrupt count cannot wrap through a
+// narrowing int conversion. Values at or above MAX_ALLOCATION_SIZE are
+// rejected before any internal int cast or allocation happens.
+void* appMalloc(size_t size, int alignment = 8, bool noInit = false);
+void* appRealloc(void *ptr, size_t newSize);
+
+FORCEINLINE void* appMallocNoInit(size_t size, int alignment = 8)
 {
 	return appMalloc(size, alignment, true);
 }
 
 void appFree(void *ptr);
+
+
+// Checked arithmetic helpers. These return false instead of producing a wrapped
+// value, so parser code can reject a malformed count/offset before it reaches
+// an allocation, a loop bound or pointer arithmetic.
+//
+// The signed and unsigned variants have distinct names to avoid overload
+// ambiguity on platforms where size_t and int64 are both 64-bit types.
+
+// Local constants: MSVC does not include <stdint.h> here, and older compilers
+// do not provide INT64_MAX/SIZE_MAX in C++ mode.
+static const int64  APP_INT64_MAX = (int64)0x7FFFFFFFFFFFFFFFLL;
+static const int64  APP_INT64_MIN = (int64)(-0x7FFFFFFFFFFFFFFFLL - 1);
+static const size_t APP_SIZE_MAX  = (size_t)-1;
+
+FORCEINLINE bool CheckedAdd(int64 a, int64 b, int64& out)
+{
+	if ((b > 0 && a > APP_INT64_MAX - b) || (b < 0 && a < APP_INT64_MIN - b))
+		return false;
+	out = a + b;
+	return true;
+}
+
+FORCEINLINE bool CheckedSub(int64 a, int64 b, int64& out)
+{
+	if ((b > 0 && a < APP_INT64_MIN + b) || (b < 0 && a > APP_INT64_MAX + b))
+		return false;
+	out = a - b;
+	return true;
+}
+
+FORCEINLINE bool CheckedMul(int64 a, int64 b, int64& out)
+{
+	if (a == 0 || b == 0)
+	{
+		out = 0;
+		return true;
+	}
+	if (a > 0)
+	{
+		if (b > 0)
+		{
+			if (a > APP_INT64_MAX / b) return false;
+		}
+		else
+		{
+			if (b < APP_INT64_MIN / a) return false;
+		}
+	}
+	else
+	{
+		if (b > 0)
+		{
+			if (a < APP_INT64_MIN / b) return false;
+		}
+		else
+		{
+			if (b < APP_INT64_MAX / a) return false;
+		}
+	}
+	out = a * b;
+	return true;
+}
+
+FORCEINLINE bool CheckedAddSize(size_t a, size_t b, size_t& out)
+{
+	if (a > APP_SIZE_MAX - b) return false;
+	out = a + b;
+	return true;
+}
+
+FORCEINLINE bool CheckedSubSize(size_t a, size_t b, size_t& out)
+{
+	if (b > a) return false;
+	out = a - b;
+	return true;
+}
+
+FORCEINLINE bool CheckedMulSize(size_t a, size_t b, size_t& out)
+{
+	if (a != 0 && b > APP_SIZE_MAX / a) return false;
+	out = a * b;
+	return true;
+}
+
+// Validates count * elementSize against a byte limit. Rejects negative counts,
+// non-positive element sizes and any product that would overflow int64.
+FORCEINLINE bool CheckedArrayBytes(int64 count, int64 elementSize, int64 byteLimit, int64& outBytes)
+{
+	if (count < 0 || elementSize <= 0 || byteLimit < 0)
+		return false;
+	int64 bytes;
+	if (!CheckedMul(count, elementSize, bytes))
+		return false;
+	if (bytes > byteLimit)
+		return false;
+	outBytes = bytes;
+	return true;
+}
 
 #ifndef __APPLE__
 
@@ -509,8 +617,14 @@ long win32ExceptFilter(struct _EXCEPTION_POINTERS *info);
 #define TRY				__try
 #define CATCH			__except(1)			// 1==EXCEPTION_EXECUTE_HANDLER
 #define CATCH_CRASH		__except(EXCEPT_FILTER)
+#if _WIN32
+NORETURN void appRaiseSwError();
+#define THROW_AGAIN		appRaiseSwError()
+#define THROW			appRaiseSwError()
+#else
 #define THROW_AGAIN		throw
-#define THROW			throw
+#define THROW			throw 1
+#endif
 
 #endif
 
@@ -576,7 +690,7 @@ public:
 	void LogHistory(const char *part);
 };
 
-extern CErrorContext GError;
+extern thread_local CErrorContext GError;
 
 #else  // DO_GUARD
 
@@ -588,8 +702,14 @@ extern CErrorContext GError;
 #define TRY				if (1)
 #define CATCH			else
 #define CATCH_CRASH		else
+#if _WIN32
+NORETURN void appRaiseSwError();
+#define THROW_AGAIN		appRaiseSwError()
+#define THROW			appRaiseSwError()
+#else
 #define THROW_AGAIN		throw
 #define THROW			throw
+#endif
 
 #endif // DO_GUARD
 
@@ -670,7 +790,23 @@ constexpr bool EnumHasAnyFlags(Enum Flags, Enum Contains)
 
 void appInitPlatform();
 
+// DLL loading helpers (T38). These resolve names relative to the directory
+// containing the executable instead of the process working directory, and
+// verify that the loaded module really came from there.
+bool appGetExecutablePath(char* OutPath, int MaxSize);
+bool appGetExecutableDir(char* OutDir, int MaxSize);
+bool appBuildExecutableRelativePath(const char* RelativePath, char* OutPath, int MaxSize);
+// Pass NULL to validate the main executable. Returns false when the module
+// could not be resolved or lies outside the executable directory.
+bool appIsModuleInExecutableDir(void* Module);
+// Returns NULL (and leaves the last error set) if the file is missing, cannot
+// be loaded, or resolves to a module outside the executable directory.
+void* appLoadLibraryFromExecutableDir(const char* RelativePath);
+
 void appCopyTextToClipboard(const char* text);
+void appOpenURL(const char* url);
+void appInitDPIAwareness();
+float appGetWindowDpiScale(void* hWnd = NULL);
 
 int appCaptureStackTrace(address_t* buffer, int maxDepth, int framesToSkip);
 void appDumpStackTrace(const address_t* buffer, int depth);
@@ -678,6 +814,10 @@ void appDumpStackTrace(const address_t* buffer, int depth);
 #else
 
 inline void appInitPlatform() {}
+
+inline void appOpenURL(const char* url) {}
+inline void appInitDPIAwareness() {}
+inline float appGetWindowDpiScale(void* hWnd = NULL) { return 1.0f; }
 
 inline int appCaptureStackTrace(address_t* buffer, int maxDepth, int framesToSkip) { return 0; }
 inline void appDumpStackTrace(const address_t* buffer, int depth) {}

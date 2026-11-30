@@ -51,7 +51,7 @@ static void SetPathOption(FString& where, const char* value, bool bUseCwd = fals
 		}
 		else if (const char* s = getenv("HOME"))
 		{
-			strcpy(path, s);
+			appStrncpyz(path, s, ARRAY_COUNT(path));
 		}
 		else
 		{
@@ -131,6 +131,7 @@ void CExportSettings::Reset()
 	SaveUncooked = false;
 	SaveGroups = false;
 	DontOverwriteFiles = false;
+	ExportMaterials = true;
 }
 
 void CExportSettings::Apply()
@@ -149,6 +150,7 @@ void CExportSettings::Apply()
 	GUncook = SaveUncooked;
 	GUseGroups = SaveGroups;
 	GDontOverwriteFiles = DontOverwriteFiles;
+	GExportMaterials = ExportMaterials;
 }
 
 void CSavePackagesSettings::SetPath(const char* path)

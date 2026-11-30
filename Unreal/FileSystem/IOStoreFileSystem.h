@@ -3,6 +3,8 @@
 
 #if UNREAL4
 
+#include "Parallel.h"
+
 class FIOStoreFileSystem;
 enum class EIoChunkType : uint8;
 struct FIoChunkId;
@@ -57,6 +59,7 @@ protected:
 	// Data for decompression
 	byte*		UncompressedBuffer;
 	int			UncompressedBufferPos;	// buffer's position inside the chunk
+	int			UncompressedBufferSize;	// valid bytes in UncompressedBuffer
 
 	bool		IsFileOpen;
 };
@@ -78,6 +81,11 @@ public:
 	int FindChunkByType(EIoChunkType ChunkType);
 	FArchive* CreateReaderForChunk(EIoChunkType ChunkType);
 
+	int NumChunks() const
+	{
+		return ChunkLocations.Num();
+	}
+
 	static bool LoadGlobalContainer(const char* Filename);
 
 	FString PakEncryptionKey;
@@ -91,6 +99,7 @@ protected:
 
 	FString Filename;
 	FArchive* Reader;
+	CMutex Mutex;
 
 	// utoc/ucas information
 	bool bIsGlobalContainer;

@@ -122,8 +122,8 @@ struct FTexturePlatformData
 			Ar << bIsVirtual;
 			if (bIsVirtual)
 			{
-				// Requires extra serializing
-				appError("VirtualTextures are not supported");
+				// Virtual textures are not unpacked, skip remaining platform data to SkipOffset
+				return Ar;
 			}
 		}
 

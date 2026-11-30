@@ -17,6 +17,7 @@ INCLUDES += $UMODEL UI
 # Allow GUI for Windows platform
 !if "$IS_WINDOWS" eq "1"
 	DEFINES += HAS_UI=1
+	CONSOLE = 0
 !endif
 
 sources(MAIN) = {

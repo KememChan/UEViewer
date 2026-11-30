@@ -3,6 +3,8 @@
 
 #if UNREAL4
 
+#include "Parallel.h"
+
 // Pak file versions
 enum
 {
@@ -135,7 +137,10 @@ public:
 	virtual void Seek(int Pos)
 	{
 		guard(FPakFile::Seek);
-		assert(Pos >= 0 && Pos < Info->UncompressedSize);
+		if (Pos < 0 || Pos > Info->UncompressedSize)
+		{
+			appError("FPakFile::Seek: position %d is out of range [0..%lld]", Pos, Info->UncompressedSize);
+		}
 		ArPos = Pos;
 		unguardf("file=%s", *Info->FileInfo->GetRelativeName());
 	}
@@ -177,21 +182,30 @@ public:
 	,	NumOpenFiles(0)
 	{}
 
-	virtual ~FPakVFS()
-	{
-		delete Reader;
-//		if (HashTable) delete[] HashTable;
-	}
+	virtual ~FPakVFS();
 
 	virtual bool AttachReader(FArchive* reader, FString& error);
 
 	virtual FArchive* CreateReader(int index);
 
+	FORCEINLINE int NumFiles() const
+	{
+		return FileInfos.Num();
+	}
+
 	const FString& GetPakEncryptionKey() const;
+
+	// Normalized mount point after ValidateMountPoint(). Exposed for tests and
+	// diagnostics; entry names are always appended to this value.
+	const FString& GetMountPoint() const
+	{
+		return MountPoint;
+	}
 
 protected:
 	FString				Filename;
 	FArchive*			Reader;
+	CMutex				Mutex;
 	TArray<FPakEntry>	FileInfos;
 	FStaticString<MAX_PACKAGE_PATH> MountPoint;
 	int					NumEncryptedFiles;

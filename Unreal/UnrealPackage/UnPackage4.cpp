@@ -589,8 +589,34 @@ void UnPackage::LoadPackageIoStore()
 
 	Summary.PackageFlags = Sum.PackageFlags;
 
+	// Validate the summary ranges before using them as sizes or offsets. A
+	// malformed .uasset could otherwise ask for an arbitrary allocation or
+	// make the code below read outside HeaderData.
+	int64 fileSize = Loader->GetFileSize();
+	int64 headerSize64;
+	if (!CheckedAdd((int64)Sum.GraphDataOffset, (int64)Sum.GraphDataSize, headerSize64) ||
+	    headerSize64 < (int64)sizeof(Sum) || headerSize64 > fileSize ||
+	    headerSize64 > 0x7FFFFFFF)
+	{
+		appError("IOStore: invalid header size %d + %d (file %lld bytes)", Sum.GraphDataOffset, Sum.GraphDataSize, (long long)fileSize);
+	}
+	const int HeaderSize = (int)headerSize64;
+
+	// Every sub-range must lie inside the header buffer.
+	auto CheckRange = [HeaderSize](int offset, int size, const char* what)
+	{
+		if (offset < 0 || size < 0 || offset > HeaderSize || size > HeaderSize - offset)
+			appError("IOStore: invalid %s offset/size %d/%d (header %d bytes)", what, offset, size, HeaderSize);
+	};
+	CheckRange(Sum.NameMapNamesOffset, Sum.NameMapNamesSize, "name map names");
+	CheckRange(Sum.NameMapHashesOffset, Sum.NameMapHashesSize, "name map hashes");
+	CheckRange(Sum.ImportMapOffset, 0, "import map");
+	CheckRange(Sum.ExportMapOffset, 0, "export map");
+	CheckRange(Sum.ExportBundlesOffset, 0, "export bundles");
+	CheckRange(Sum.GraphDataOffset, Sum.GraphDataSize, "graph data");
+	if (Sum.NameMapHashesSize < (int)sizeof(uint64))
+		appError("IOStore: name map hash data is too small (%d bytes)", Sum.NameMapHashesSize);
 	// Rewind Loader to zero and load whole header (including summary)
-	int HeaderSize = Sum.GraphDataOffset + Sum.GraphDataSize;
 	byte* HeaderData = new byte[HeaderSize];
 	Loader->Seek(0);
 	Loader->Serialize(HeaderData, HeaderSize);
@@ -602,6 +628,8 @@ void UnPackage::LoadPackageIoStore()
 	// Sum.NameMapHashesOffset points to 'uint64 HashVersion' followed by hashes.
 	// Current HashVersion = 0xC1640000.
 	int NameCount = Sum.NameMapHashesSize / sizeof(uint64) - 1;
+	if (NameCount < 0)
+		appError("IOStore: invalid name count %d", NameCount);
 	LoadNameTableIoStore(HeaderData + Sum.NameMapNamesOffset, NameCount, Sum.NameMapNamesSize);
 
 	// Process export bundles
@@ -632,7 +660,8 @@ void UnPackage::LoadPackageIoStore()
 	// Load export table
 	// UE4 doesn't compute export count, it uses it from global package store
 	int ExportTableSize = Sum.ExportBundlesOffset - Sum.ExportMapOffset;
-	assert(ExportTableSize % sizeof(FExportMapEntry) == 0);
+	if (ExportTableSize < 0 || (ExportTableSize % (int)sizeof(FExportMapEntry)) != 0)
+		appError("IOStore: invalid export table size %d", ExportTableSize);
 	int ExportCount = ExportTableSize / sizeof(FExportMapEntry);
 	LoadExportTableIoStore(HeaderData + Sum.ExportMapOffset, ExportCount, ExportTableSize, HeaderSize, BundleHeadersArray, BundleEntriesArray);
 
@@ -642,6 +671,8 @@ void UnPackage::LoadPackageIoStore()
 	CImportTableErrorStats ErrorStats;
 	LoadGraphData(HeaderData + Sum.GraphDataOffset, Sum.GraphDataSize, ImportPackages, ErrorStats);
 	int ImportMapSize = Sum.ExportMapOffset - Sum.ImportMapOffset;
+	if (ImportMapSize < 0 || (ImportMapSize % (int)sizeof(FPackageObjectIndex)) != 0)
+		appError("IOStore: invalid import table size %d", ImportMapSize);
 	int ImportCount = ImportMapSize / sizeof(FPackageObjectIndex);
 	LoadImportTableIoStore(HeaderData + Sum.ImportMapOffset, ImportCount, ImportPackages, ErrorStats);
 
@@ -663,13 +694,18 @@ void UnPackage::LoadPackageIoStore()
 	unguard;
 }
 
-static void SerializeFNameSerializedView(const byte*& Data, FString& Str)
+static void SerializeFNameSerializedView(const byte*& Data, FString& Str, const byte* End = NULL)
 {
+	if (End && End - Data < 2)
+		appError("IOStore: truncated name header");
 	// FSerializedNameHeader
 	int Len = ((Data[0] & 0x7F) << 8) | Data[1];
 	bool isUnicode = (Data[0] & 0x80) != 0;
 	assert(!isUnicode);
 	Data += 2;
+
+	if (End && (Len > End - Data))
+		appError("IOStore: name of %d bytes exceeds the %d remaining table bytes", Len, (int)(End - Data));
 
 	Str.GetDataArray().SetNumUninitialized(Len + 1);
 	memcpy(&Str[0], Data, Len);
@@ -682,6 +718,11 @@ void UnPackage::LoadNameTableIoStore(const byte* Data, int NameCount, int TableS
 {
 	guard(UnPackage::LoadNameTableIoStore);
 
+	if (NameCount < 0)
+		appError("IOStore: negative name count %d", NameCount);
+	if (TableSize < 0 || (NameCount > 0 && (TableSize < 2 || NameCount > TableSize / 2)))
+		appError("IOStore: name table of %d entries cannot fit in %d bytes", NameCount, TableSize);
+
 	Summary.NameCount = NameCount;
 	NameTable = new const char* [NameCount];
 
@@ -689,7 +730,7 @@ void UnPackage::LoadNameTableIoStore(const byte* Data, int NameCount, int TableS
 	for (int i = 0; i < NameCount; i++)
 	{
 		FStaticString<MAX_FNAME_LEN> NameStr;
-		SerializeFNameSerializedView(Data, NameStr);
+		SerializeFNameSerializedView(Data, NameStr, EndPosition);
 		NameTable[i] = appStrdupPool(*NameStr);
 	}
 	assert(Data == EndPosition);
@@ -704,6 +745,12 @@ void UnPackage::LoadExportTableIoStore(const byte* Data, int ExportCount, int Ta
 	const TArray<FExportBundleHeader>& BundleHeaders, const TArray<FExportBundleEntry>& BundleEntries)
 {
 	guard(UnPackage::LoadExportTableIoStore);
+
+	if (ExportCount < 0)
+		appError("IOStore: negative export count %d", ExportCount);
+	int64 exportBytes;
+	if (!CheckedArrayBytes(ExportCount, (int64)(sizeof(FObjectExport) + sizeof(FPackageObjectIndex)), (int64)MAX_ALLOCATION_SIZE - 1, exportBytes))
+		appError("IOStore: export count %d exceeds the allocation limit", ExportCount);
 
 	Summary.ExportCount = ExportCount;
 	ExportTable = new FObjectExport[ExportCount];
@@ -853,6 +900,12 @@ void UnPackage::LoadImportTableIoStore(const byte* Data, int ImportCount, const 
 {
 	guard(UnPackage::LoadImportTableIoStore);
 
+	if (ImportCount < 0)
+		appError("IOStore: negative import count %d", ImportCount);
+	int64 importBytes;
+	if (!CheckedArrayBytes(ImportCount, (int64)sizeof(FObjectImport), (int64)MAX_ALLOCATION_SIZE - 1, importBytes))
+		appError("IOStore: import count %d exceeds the allocation limit", ImportCount);
+
 	// Import table is filled with object Ids, we should scan all dependencies to resolve them
 	ImportTable = new FObjectImport[ImportCount];
 	Summary.ImportCount = ImportCount;
@@ -940,6 +993,8 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 	// Load EIoChunkType::LoaderGlobalNames chunk
 	// Similar to UnPackage::LoadNameTableIoStore
 	int NameTableSize = NameAr->GetFileSize();
+	if (NameTableSize < 0 || (NameCount > 0 && (NameTableSize < 2 || NameCount > NameTableSize / 2)))
+		appError("IOStore: global name table of %d entries does not fit in %d bytes", NameCount, NameTableSize);
 	byte* NameBuffer = new byte[NameTableSize];
 	NameAr->Serialize(NameBuffer, NameTableSize);
 	const char** GlobalNameTable = new const char* [NameCount];
@@ -949,7 +1004,7 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 	for (int i = 0; i < NameCount; i++)
 	{
 		FStaticString<MAX_FNAME_LEN> NameStr;
-		SerializeFNameSerializedView(Data, NameStr);
+		SerializeFNameSerializedView(Data, NameStr, EndPosition);
 		GlobalNameTable[i] = appStrdupPool(*NameStr);
 	}
 	assert(Data == EndPosition);
@@ -958,12 +1013,17 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 	// Load EIoChunkType::LoaderInitialLoadMeta chunk, it contains "script" objects,
 	// what means to us - names of built-in engine classes.
 	int MetaBufferSize = MetaAr->GetFileSize();
+	if (MetaBufferSize < (int)sizeof(uint32))
+		appError("IOStore: global meta buffer is too small (%d bytes)", MetaBufferSize);
 	byte* MetaBuffer = new byte[MetaBufferSize];
 	MetaAr->Serialize(MetaBuffer, MetaBufferSize);
 
 	TArray<FScriptObjectEntry> ScriptObjects;
 	// First 4 bytes are object count
 	uint32 NumObjects = *(uint32*)MetaBuffer;
+	const uint32 MaxObjects = (uint32)((MetaBufferSize - 4) / sizeof(FScriptObjectEntry));
+	if (NumObjects > MaxObjects)
+		appError("IOStore: global meta buffer declares %u objects, only %u fit", NumObjects, MaxObjects);
 	CopyArrayView(ScriptObjects, MetaBuffer + 4, (MetaBufferSize - 4) / sizeof(FScriptObjectEntry));
 	assert(NumObjects == ScriptObjects.Num());
 	delete MetaBuffer;
@@ -979,6 +1039,8 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 		// Didn't find the code which maps FMinimalName to name table index, but the following
 		// trick works fine:
 		int NameIndex = (E.ObjectName.NameIndex) & 0x7fffffff;
+		if (NameIndex >= NameCount)
+			appError("IOStore: script object %d references name %d (name count %d)", i, NameIndex, NameCount);
 		const char* ScriptName = GlobalNameTable[NameIndex];
 	#if DEBUG_PACKAGE && 0
 		appPrintf("Script: %s - [%X %X] [%X %X]\n", ScriptName,

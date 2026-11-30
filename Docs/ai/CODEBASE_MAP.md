@@ -55,7 +55,7 @@ c:\Users\Kem\Documents\Coding\UEViewer\
 ├── Exporters/              # Asset exporters (PSK/PSA, MD5, glTF, TGA, PNG, DDS, WAV, GFX)
 ├── MeshInstance/           # Runtime mesh evaluation, CPU skinning, LOD dispatch, GL drawing
 ├── Viewers/                # 3D interactive viewports (Mesh, Skeletal, Static, Material, Vertex)
-├── UI/                     # Custom declarative Win32 UI framework (BaseDialog, widgets, menus)
+├── UI/                     # Dear ImGui (SDL2 + OpenGL2) UI: menus, dialogs, package browser, startup
 ├── UmodelTool/             # Application entry point, CLI parser, dialogs, application state
 │   └── res/                # Windows resources (umodel.rc, icons, application manifests)
 ├── Tools/                  # Standalone CLI utilities and build generation scripts
@@ -66,7 +66,8 @@ c:\Users\Kem\Documents\Coding\UEViewer\
 │   ├── TypeInfo/           # Reflection inspector
 │   ├── UITest/             # Standalone test runner for the UI subsystem
 │   ├── UmdExtract/         # Ubisoft UMD unpacker
-│   └── MaxActorXImport/    # 3ds Max ActorX (PSK/PSA) import scripts
+│   ├── MaxActorXImport/    # 3ds Max ActorX (PSK/PSA) import scripts
+│   └── Blender/            # Blender add-on (io_import_scene_ueviewer) for ActorX import & auto material/shader setup
 ├── libs/                   # Bundled third-party libraries (source + prebuilts)
 ├── Docs/                   # Technical documents, format notes, FAQ
 ├── build.sh                # Main POSIX/Bash build orchestration script
@@ -100,7 +101,8 @@ Foundational runtime primitives, OS abstraction, math, memory, threading, and Op
 
 - [`Core.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.h): Primary project-wide include. Fixed-width integer types (`byte`, `int32`, `uint64`), SEH/C++ exception macros (`guard`/`unguard`), string formatting macros, memory allocator exports, Tracy profiler hooks, includes [`Math3D.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h).
 - [`Core.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.cpp): Error dispatch ([`appError`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.cpp#L73), [`appNotify`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.cpp#L125), [`appPrintf`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.cpp#L39)), callstack unwind recording ([`CErrorContext`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.h#L518)), string manipulation (`va()`, `appStrncpyz()`, `appStristr()`), wildcard matching (`appMatchWildcard()`), response file (`@args.txt`) parser.
-- [`CoreWin32.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/CoreWin32.cpp): Win32 Structured Exception Handling (`win32ExceptFilter()`), DbgHelp symbol extraction, callstack capture (`RtlCaptureStackBackTrace`), Windows clipboard interfacing, UCRT compatibility thunks.
+- [`PathUtils.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/PathUtils.h) / [`PathUtils.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/PathUtils.cpp): Shared path sanitizer used by export, save, screenshot, pak and IOStore paths: separator/dot normalization, lexical containment against a base directory, relative-path validation and filename-safe component sanitization.
+- [`CoreWin32.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/CoreWin32.cpp): Win32 Structured Exception Handling (`win32ExceptFilter()`), DbgHelp symbol extraction, callstack capture (`RtlCaptureStackBackTrace`), Windows clipboard interfacing, UCRT compatibility thunks, Per-Monitor V2 DPI awareness initialization (`appInitDPIAwareness()`), window DPI scale querying (`appGetWindowDpiScale()`), and native shell execution URL opener (`appOpenURL()`).
 - [`Math3D.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h) / [`Math3D.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.cpp): 3D math types ([`CVec3`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h#L33), [`CAxis`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h#L185), [`CCoords`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h#L212), [`CQuat`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Math3D.h#L260)), spherical linear interpolation (`Slerp()`), Euler rotators.
 - [`MathSSE.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/MathSSE.h): SSE SIMD acceleration vector types ([`CVec4`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/MathSSE.h#L6), [`CCoords4`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/MathSSE.h#L172)), fast packed byte weight unpacking.
 - [`Memory.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Memory.cpp): Custom aligned heap allocator ([`appMalloc`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Memory.cpp#L130), [`appRealloc`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Memory.cpp#L223), [`appFree`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Memory.cpp#L284)), global C++ operator `new`/`delete` overloads, chunked arena allocator ([`CMemoryChain`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/Core.h#L396)), debug leak tracker with callstack hashing.
@@ -138,9 +140,9 @@ Package deserialization, type reflection, virtual file systems, and engine asset
 
 #### `FileSystem/` Subdirectory
 - [`GameFileSystem.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/GameFileSystem.h) / [`GameFileSystem.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/GameFileSystem.cpp): Disk scanning, directory traversal, VFS container discovery, hash index creation for instant asset lookup.
-- [`FileSystemUtils.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/FileSystemUtils.h) / [`FileSystemUtils.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/FileSystemUtils.cpp): Path normalization, mount point verification.
+- [`FileSystemUtils.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/FileSystemUtils.h) / [`FileSystemUtils.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/FileSystemUtils.cpp): Path helpers, mount-point verification (prefix removal, normalization through `appNormalizePath`, trailing-separator repair, parent-component rejection).
 - [`UnArchivePak.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/UnArchivePak.h) / [`UnArchivePak.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/UnArchivePak.cpp): UE4 `.pak` archive deserializer supporting format versions 1 through 11, index AES decryption, chunk decompression.
-- [`IOStoreFileSystem.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/IOStoreFileSystem.h) / [`IOStoreFileSystem.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/IOStoreFileSystem.cpp): UE4.26+ / UE5 Zen IO Store container reader (`.utoc` / `.ucas`), container headers, directory index reader.
+- [`IOStoreFileSystem.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/IOStoreFileSystem.h) / [`IOStoreFileSystem.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/IOStoreFileSystem.cpp): UE4.26+ / UE5 Zen IO Store container reader (`.utoc` / `.ucas`), container headers, directory index reader. TOC tables, chunk/block offsets and block sizes are validated against the real container before use; failed reads raise through `appError`.
 - [`UnArchiveObb.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/UnArchiveObb.h): Android `.obb` (ZIP format) virtual file system reader.
 - [`GameFileSystemGears4.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/GameFileSystemGears4.cpp): Custom container bundle loader for *Gears of War 4*.
 
@@ -204,12 +206,13 @@ Formats game assets into standard DCC/interchange file formats:
 Interactive 3D rendering and runtime geometry evaluation:
 
 - [`ObjectViewer.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h) / [`ObjectViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.cpp): Base visualizer class [`CObjectViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L34). Object property display, hyperlinked HUD navigation.
-- [`MeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MeshViewer.cpp): Intermediate base [`CMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L108). Auto-bounding-box camera placement, coordinate axes, wireframe mode, UV layout overlay ([`DisplayUV`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MeshViewer.cpp#L83)), material hover highlighting.
-- [`SkelMeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp): Skeletal mesh viewer [`CSkelMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L190). Animation sequence playback, additive animation status display (`[additive: local]` / `[additive: mesh]`), single sequence export API ([`ExportAnimation`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp#L1742)), bone visualization, bone labels, attachment points, bone weight coloring, multipart mesh tagging.
+- [`MeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MeshViewer.cpp): Intermediate base [`CMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L108). Unified multi-model scene management (`TaggedStaticMeshes`), layout modes (`LayoutMode` 0 = Multipart/Origin, 1 = Side-by-Side; `ModelSpacing` slider), multi-model aggregate bounding box camera framing ([`RecalculateBounds`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MeshViewer.cpp#L105)), auto-bounding-box camera placement, coordinate axes, wireframe mode, UV layout overlay ([`DisplayUV`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MeshViewer.cpp#L83)), material hover highlighting.
+- [`SkelMeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp): Skeletal mesh viewer [`CSkelMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L190). Animation sequence playback, additive animation status display (`[additive: local]` / `[additive: mesh]`), single sequence export API ([`ExportAnimation`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp#L1742)), bone visualization, bone labels, attachment points, bone weight coloring, multi-model skeletal mesh tagging ([`AddTaggedMesh`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp#L305), [`RemoveTaggedMesh`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp#L334), [`UntagAllMeshes`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/SkelMeshViewer.cpp#L295)), synchronized animation playback across appended skeletal meshes sharing bone names.
 - [`StatMeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/StatMeshViewer.cpp): Static mesh viewer [`CStatMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L224). LOD cycling, UV channel inspection, vertex color preview.
 - [`MaterialViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/MaterialViewer.cpp): Material viewer [`CMaterialViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L79). Preview on planar/cylinder test primitives, channel isolation (RGBA), normal vector display, material expression graph trees.
 - [`VertMeshViewer.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/VertMeshViewer.cpp): Vertex-morphed mesh viewer [`CVertMeshViewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ObjectViewer.h#L148) for UE1/UE2 assets.
-- [`ViewerUI.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ViewerUI.h) / [`ViewerUI.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ViewerUI.cpp): Modern Dear ImGui 3D viewport overlay system. Provides menu bar with status, camera/lighting mode switching, FPS counters, floating toggle button (`[ Open UI (F1) ]` / `` ` ``), Model & Viewport Inspector panel (FOV slider, distance slider, lighting presets, mesh wireframe/LOD/UV controls, bone hierarchy inspection, material slots table), and dedicated **Animation Studio** panel with interactive sequence table, real-time search filter, category filter tabs (**All**, **Standard**, **Additive Only** with `[Additive: Local]` / `[Additive: Mesh]` / `[Standard]` badges), interactive row selection, single animation export column (`[Export]`), row context menu (`Export this Animation`, `Play Animation`, `Copy Name`), transport controls (Play/Pause, Step ±0.2s, First/Last frame, Looping toggle), interactive timeline scrubber, dedicated `[ Export Selected Animation ]` button, and on-screen export confirmation banner (`[OK] Exported: <Name>`).
+- [`ViewerUI.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ViewerUI.h) / [`ViewerUI.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/ViewerUI.cpp): Modern Dear ImGui 3D viewport overlay system. Provides menu bar with status, camera/lighting mode switching, FPS counters, floating toggle button (`[ Open UI (F1) ]` / `` ` ``), Model & Viewport Inspector panel (FOV slider, distance slider, lighting presets, mesh wireframe/LOD/UV controls, bone hierarchy inspection, material slots table, dedicated **Scene Models** section with multi-model list, individual `[Remove]` buttons, `[+ Append Model...]` launcher, `[Clear All]` action, dynamic `Multipart (Origin)` vs `Side-by-Side` layout toggles, model spacing slider, and instant 1-click `+ <Name>` quick-add pills for unappended models in memory), dedicated **Weapons / Props** companion detection tab (`Ctrl+Shift+A`, auto-detects character weapons, 1-click `[Attach]` with socket picker and transform fine-tuning), and dedicated **Animation Studio** panel with interactive sequence table, real-time search filter, category filter tabs (**All**, **Standard**, **Additive Only** with `[Additive: Local]` / `[Additive: Mesh]` / `[Standard]` badges), interactive row selection, single animation export column (`[Export]`), row context menu (`Export this Animation`, `Play Animation`, `Copy Name`), transport controls (Play/Pause, Step ±0.2s, First/Last frame, Looping toggle), interactive timeline scrubber, dedicated `[ Export Selected Animation ]` button, and on-screen export confirmation banner (`[OK] Exported: <Name>`).
+- [`RelevantModelFinder.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/RelevantModelFinder.h) / [`RelevantModelFinder.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Viewers/RelevantModelFinder.cpp): Smart companion model detector and attachment manager (`FRelevantModelDetector`, `FCompanionModelInfo`, `FMeshAttachment`, `ECompanionCategory`). Automatically identifies character companion assets across game package directories via multi-tier categorized heuristics (Tier 1: dedicated character props & signature weapons; Tier 2: multipart clothing/hair parts; Tier 3: compatible weapons matching character weapon class [Broadblade, Sword, Pistols, Gauntlets, Rectifier]; Tier 4: general armory weapons), strictly isolates character roles to prevent cross-character false positives, wraps package loading and attachment in SEH/CRT exception handling (`TRY/CATCH`) with mesh LOD validation to prevent `abort()` termination, resolves character sockets (`Weapon_R`, `weapon_r_hand`, etc.) and root bone coordinates, mounts attached skeletal/static meshes dynamically via OpenGL matrix transforms, synchronizes multi-model animation timelines in lockstep, and auto-pairs weapon animations with character actions via semantic token matching.
 - [`MeshInstance.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/MeshInstance.h) / [`MeshInstance.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/MeshInstance.cpp): Abstract base [`CMeshInstance`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/MeshInstance.h#L21) for runtime geometry instances, material binding, debug color tables.
 - [`SkelMeshInstance.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/SkelMeshInstance.cpp): [`CSkelMeshInstance`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/MeshInstance.h#L121) (1811 lines). Multi-channel animation evaluation, additive animation delta accumulation (local and mesh space), tweening, CPU SIMD software vertex skinning ([`SkinMeshVerts`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/SkelMeshInstance.cpp#L858)), bone hierarchy drawing, morph target interpolation.
 - [`StatMeshInstance.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/StatMeshInstance.cpp): [`CStatMeshInstance`](file:///c:/Users/Kem/Documents/Coding/UEViewer/MeshInstance/MeshInstance.h#L280). LOD selection, tangent generation, OpenGL vertex buffer submission.
@@ -218,14 +221,18 @@ Interactive 3D rendering and runtime geometry evaluation:
 ---
 
 ### 2.5 UI Module (`UI/`)
-Custom declarative Win32 user interface toolkit (zero MFC / WTL / Qt / ImGui dependencies):
+Modern GPU-accelerated user interface framework built 100% on native Dear ImGui (rendered over SDL2 and OpenGL, completely replacing legacy Win32 GDI/USER32 controls and menus):
 
-- [`BaseDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/BaseDialog.h) / [`BaseDialog.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/BaseDialog.cpp) (~135 KB): Declares layout rectangles, creation contexts, base [`UIElement`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/BaseDialog.h#L77), 30+ native Win32 controls (`UIButton`, `UICheckbox`, `UITextEdit`, `UICombobox`, `UIListbox`, `UIMulticolumnListbox`, `UITreeView`, `UIProgressBar`), dialog base [`UIBaseDialog`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/BaseDialog.h#L1192), custom message pump, `uxtheme.dll` Visual Styles integration.
-- [`UILayout.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UILayout.cpp): Declarative layout engine implementing recursive sizing, alignment, padding, auto-wrapping, and proportional distribution.
-- [`UIMenu.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIMenu.cpp): Win32 native menu bars, submenus, context popup menus, accelerators.
-- [`FileControls.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/FileControls.h) / [`FileControls.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/FileControls.cpp): Composite file/folder path editors with browse dialog integration.
+- [`UITheme.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UITheme.h) / [`UITheme.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UITheme.cpp): Comprehensive design system featuring modern dark slate styling (`SetupTheme()`), crisp high-DPI Segoe UI font loading (`segoeui.ttf` with 2x oversampling), DPI-scaled frame dimensions, custom components (badges, status pills, search bars, section headers, styled buttons), vector-rendered caption controls (`DrawCaptionButtons` for minimize/maximize/close), custom titlebars with double-click maximize/restore (`DrawWindowTitleBar`), and non-intrusive toast notifications.
+- [`UIManager.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIManager.h) / [`UIManager.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIManager.cpp): UI lifecycle coordinator managing SDL2 event dispatch, ImGui new frame/render phases, global keyboard accelerators (e.g. `Ctrl+O` for package browser, `Ctrl+Shift+O` / `Alt+O` for append package), deferred modal triggers (`DeferShowPackageUI(bool bAppendMode)`), viewport overlay coordination, and modal dialog rendering.
+- [`UIMenuBar.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIMenuBar.h) / [`UIMenuBar.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIMenuBar.cpp): Native ImGui main menu bar replacing the Win32 window menu, offering File (including `Open Package...`, `Append Package...`, `Next/Previous Model`), View, Tools (`Tag / Append Current Mesh`, `Clear Appended Meshes`), and Help menus with keyboard accelerators, FPS performance counter, double-click empty space maximize toggle, and vector caption buttons.
+- [`UIFileDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIFileDialog.h) / [`UIFileDialog.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIFileDialog.cpp): OS folder and file pickers (using COM `IFileOpenDialog` and `GetOpenFileNameA` parented to the main SDL HWND so dialogs never drop behind the window) and inline ImGui path picker widgets with breadcrumb editing.
+- [`UIProgress.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIProgress.h) / [`UIProgress.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIProgress.cpp): Non-blocking Dear ImGui progress dialog implementing `IProgressCallback`, with animated progress bars, real-time memory usage statistics, item counts, and responsive cancellation via event pump polling.
+- [`UIModals.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIModals.h) / [`UIModals.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIModals.cpp): Unified modal dialogs: About (with clickable links via native `appOpenURL` and build metadata), Fatal Error (with callstack viewer and clipboard copy), UE4 Unversioned Package Version Selector, UE4 AES Encryption Key entry with multi-key parsing, and Package Scan report table. All modals use power-efficient `SDL_WaitEventTimeout` event loops to prevent CPU spinning while maintaining zero input latency.
+- [`UISettings.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UISettings.h) / [`UISettings.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UISettings.cpp): Tabbed options dialog ("Export Options", "Save Packages", "Preferences") configuring 3D mesh formats (ActorX, md5, glTF), texture formats (TGA, PNG, DDS), LODs, and target export directories, running an efficient modal wait loop.
+- [`UIStartup.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIStartup.h) / [`UIStartup.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIStartup.cpp): Game launcher & startup dashboard for path selection, game engine/title override tags, asset class filter toggles, platform selection, and UE3 compression options, utilizing responsive modal event handling.
+- [`UIPackageBrowser.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIPackageBrowser.h) / [`UIPackageBrowser.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIPackageBrowser.cpp): High-performance dual-pane package browser with directory tree navigation, real-time keyword search, flat/hierarchical view toggling, sortable multi-column package statistics table using `ImGuiListClipper` virtualization, multi-selection, context action popup menus, responsive idle loop processing, folder tree path/index resolution (`FindFolderNode`, `SelectFolder`), current view package query APIs for model cycling, and dedicated Append mode (`Show(bool inAppendMode)`) with double-click appending and primary "Append to Scene" button styling.
 - [`callback.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/callback.h): Modern C++11 type-safe delegate library (`Callback<Signature>`) binding member functions (`BIND_MEMBER`) and lambdas (`BIND_LAMBDA`) without STL overhead.
-- [`UIPrivate.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIPrivate.h): Layout metric constants and Win32 control ID ranges.
 
 ---
 
@@ -233,17 +240,25 @@ Custom declarative Win32 user interface toolkit (zero MFC / WTL / Qt / ImGui dep
 Application entry point, CLI parser, dialogs, application state:
 
 - [`Main.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Main.cpp) (1662 lines): Entry point [`main()`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Main.cpp#L942). CLI parsing, class registration dispatch ([`RegisterClasses`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Main.cpp#L60)), exporter registration ([`RegisterExporters`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Main.cpp#L296)), command router (`-view`, `-export`, `-save`, `-dump`, `-list`, `-pkginfo`, `-check`, `-testanim`), main loop execution.
-- [`UmodelApp.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.h) / [`UmodelApp.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp): Singleton [`CUmodelApp GApplication`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.h#L99) (derived from `CApplication`). Visualizer factory ([`CreateVisualizer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L344)), object history, Win32 main menu setup, screenshots, dialog triggers.
+- [`UmodelApp.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.h) / [`UmodelApp.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp): Singleton [`CUmodelApp GApplication`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.h#L99) (derived from `CApplication`). Visualizer factory ([`CreateVisualizer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L344)), multi-model scene append APIs ([`AppendMesh`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L425), [`AppendPackage`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L465), [`ClearAppendedMeshes`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L487), [`Is3DModel`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.h#L36)), package browser append mode integration ([`ShowPackageUI(bool bAppendMode)`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L177)), continuous model cycling ([`CycleModel`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L328)) across packages respecting folder tree navigation and table sorting, object history, screenshots, ImGui UI integration, dialog triggers.
 - [`UmodelCommands.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.h) / [`UmodelCommands.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.cpp): Batch operations: [`ExportObjects`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.cpp#L12), [`ExportPackages`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.cpp#L54), [`SavePackages`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.cpp#L131), [`ScanContent`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelCommands.cpp#L104).
 - [`UmodelSettings.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelSettings.h) / [`UmodelSettings.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelSettings.cpp): Configuration records ([`CStartupSettings`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelSettings.h#L24), [`CExportSettings`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelSettings.h#L70), [`CUmodelSettings GSettings`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelSettings.h#L162)), persistence in `umodel.cfg`.
 - [`Build.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Build.h): Master compilation configuration (`RENDERING`, `THREADING`, `PROFILE`, `DO_GUARD`).
 - [`Version.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/Version.h): Git commit count revision macro.
-- Application Dialogs:
-  - [`StartupDialog.h/.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/StartupDialog.h): Initial startup configuration (game folder, game override, platform, asset class filters).
-  - [`PackageDialog.h/.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/PackageDialog.h): Package browser with tree navigation and search filter.
-  - [`SettingsDialog.h/.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/SettingsDialog.h): Options dialog for export formats (PSK, MD5, glTF, DDS, PNG).
-  - [`ProgressDialog.h/.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/ProgressDialog.h): Progress bar with cancel support for long-running batch operations.
-  - [`ErrorDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/ErrorDialog.h), [`AboutDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/AboutDialog.h), [`PackageScanDialog.h/.cpp`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/PackageScanDialog.h), [`UE4VersionDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UE4VersionDialog.h), [`UE4AesKeyDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UE4AesKeyDialog.h).
+
+---
+
+### 2.7 Tools & External Integrations (`Tools/`)
+Auxiliary utilities, script bridges, and DCC integration add-ons:
+
+- [`Tools/Blender/io_import_scene_ueviewer`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/): Official Blender add-on / extension (Blender 4.2+ Extensions platform compliant, `bl_ext.user_default.io_import_scene_ueviewer`, v1.2.0):
+  - [`__init__.py`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/__init__.py): Extension registration, scene properties (`UEViewerSceneProperties`) with animation auto-detect, sequence deduplication flags, last imported folder memory, live shader callbacks, and Topbar File > Import menu registration.
+  - [`blender_manifest.toml`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/blender_manifest.toml): Manifest metadata for Blender 4.2+ extensions system (v1.2.0).
+  - [`operators.py`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/operators.py): Integration layer interfacing with community [`io_scene_psk_psa`](https://extensions.blender.org/add-ons/io-scene-psk-psa/). Directly imports geometry via `psk.importer` and animations via `psa.importer`, applies BC5 normal reconstruction and shader setups, provides standalone PSA import (`UEVIEWER_OT_import_psa`), 1-click fast animation auto-detection (`UEVIEWER_OT_auto_detect_anims`), recursive folder batch import (`UEVIEWER_OT_import_folder`), sequence deduplication (`import_psa_files_optimized`), subfolder scanner (`scan_folder_for_psa`), robust armature resolver (`find_target_armature`), and live shader tuning (`apply_shader_tuning_live`).
+  - [`material_builder.py`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/material_builder.py): Shader engine generating Cycles/EEVEE Principled BSDF node trees. Parses `.mat` files, scans local/parent texture folders, reconstructs missing BC5 Normal Z channels, inverts DirectX normal Y (+Green) via dynamically rewired `UEViewer_Normal_Converter` node group for instantaneous live viewport updates, and handles live shader tuning updates on existing materials via `update_material_shader_params()`.
+  - [`ui.py`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/Blender/io_import_scene_ueviewer/ui.py): 3D Viewport N-Panel (`VIEW3D_PT_ueviewer_panel`) providing 1-click model import, 1-click **⚡ Auto-Detect Folder Animations**, folder batch import, PSA animation import, dependency warning/enable alerts, live real-time shader tuning toggle and sliders, and viewport/rigging utilities.
+- [`Tools/MaxActorXImport/`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/MaxActorXImport/): Legacy Autodesk 3ds Max ActorX (`.psk`/`.psa`) import MaxScript utilities.
+- [`Tools/PackageTool/`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/PackageTool/), [`Tools/PackageExtract/`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/PackageExtract/), [`Tools/PackageUnpack/`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Tools/PackageUnpack/): Low-level package inspection, raw asset extraction, and compression decompression tools.
 
 ---
 
@@ -284,7 +299,7 @@ UnCore.h ┼──► MathSSE.h (CVec4, CCoords4)
 
 ### High-Risk Mega-Headers
 - `UnCore.h`: **2,816 lines / 68 KB**. A change to `UnCore.h` forces recompilation of ~80% of the entire codebase.
-- `BaseDialog.h`: **~1,200 lines / 39 KB**. Changing it forces recompilation of all dialog and UI files.
+- `UI/UIManager.cpp` / `UI/UIModals.cpp`: central ImGui frame pump and modal routing; several legacy dialogs still use their own nested event/frame loop (see the progress log in the stabilization plan).
 
 ---
 
@@ -546,6 +561,7 @@ graph TD
 | `GUncook` | `bool` | Extracts original package paths from uncooked packages (`-uncook`). |
 | `GUseGroups` | `bool` | Uses package groups as subdirectories (`-groups`). |
 | `GExportPNG` / `GExportDDS` | `bool` | Forces PNG or direct DDS texture export instead of TGA. |
+| `GExportMaterials` | `bool` | Enables exporting `.mat` material definitions and rich shader metadata. |
 
 ---
 
@@ -717,18 +733,61 @@ class CSkelMeshViewer : public CMeshViewer {
     ...
 };
 
+// Companion Model Detection & Attachment Interface (RelevantModelFinder.h)
+struct FMeshAttachment {
+    void*          MeshInst;            // CSkelMeshInstance* or CStatMeshInstance*
+    bool           bIsSkeletal;         // true if CSkelMeshInstance, false if CStatMeshInstance
+    bool           bAttached;           // whether attachment is active
+    char           SocketOrBoneName[64];// Target socket name or bone name
+    int            SocketIndex;         // Index in ParentMesh->Sockets (-1 if using direct bone)
+    int            BoneIndex;           // Parent bone index
+    CVec3          OffsetPos;           // Translation offset (cm)
+    CVec3          OffsetRot;           // Euler rotation angles (Pitch, Yaw, Roll in degrees)
+    bool           bSyncAnim;           // Synchronize animation timeline
+    FString        MatchedAnim;         // Current synced weapon animation name
+    FString        CurrentCharAnim;     // Last synced character animation name
+};
+
+class FRelevantModelDetector {
+    static void FindCompanionModels(const UObject* CurrentObj, const CSkeletalMesh* CharMesh, TArray<FCompanionModelInfo>& OutModels);
+    static const TArray<FCompanionModelInfo>& GetCompanionModels(const UObject* CurrentObj, const CSkeletalMesh* CharMesh);
+    static bool IsAttached(const CGameFileInfo* FileInfo);
+    static void ClearCache();
+    static void AttachMesh(void* MeshInst, bool bIsSkeletal, const char* SocketOrBoneName, const CSkeletalMesh* ParentMesh);
+    static void DetachMesh(void* MeshInst);
+    static FMeshAttachment* GetAttachment(const void* MeshInst);
+    static void RemoveAttachment(const void* MeshInst);
+    static void ClearAllAttachments();
+    static int  GetAttachmentCount();
+    static FMeshAttachment* GetAttachmentByIndex(int index);
+    static bool ComputeAttachmentCoords(const CSkelMeshInstance* ParentInst, const FMeshAttachment& Att, CCoords& OutCoords);
+    static const char* FindBestAttachmentPoint(const CSkeletalMesh* CharMesh, const char* WeaponName);
+    static const char* FindMatchingAnim(const char* CharAnimName, const CSkelMeshInstance* WeaponInst);
+    static void SyncAnimations(CSkelMeshViewer* Viewer);
+    static bool LoadAndAttachCompanion(const FCompanionModelInfo& Companion, CSkelMeshViewer* Viewer);
+};
+
 CObjectViewer* CUmodelApp::CreateVisualizer(UObject* obj);
 ```
 
-### 10.5 UI Subsystem Interface (`UI/BaseDialog.h`, `UI/callback.h`)
+### 10.5 UI Subsystem Interface (`UI/UIManager.h`, `UI/UITheme.h`, `UI/callback.h`)
 ```cpp
-// Declarative DSL expression templates
-(*this) [
-    NewControl(UILabel, "Text:") +
-    NewControl(UIButton, "Click")
-    .SetCallback(BIND_MEMBER(&MyClass::OnClick, this))
-];
-int UIBaseDialog::ShowModal();
+// UI Lifecycle
+void UIManager::Init(SDL_Window* window, void* glContext);
+bool UIManager::ProcessEvent(const SDL_Event* event);
+void UIManager::NewFrame();
+void UIManager::Draw(CObjectViewer* viewer);
+void UIManager::Render();
+
+// Modal & Dialog dispatch
+void UIModals::ShowAbout();
+void UIModals::ShowError();
+int  UIModals::ShowUE4Version(int verMin, int verMax);
+bool UIModals::ShowUE4AesKey(TArray<FString>& Values);
+void UIModals::ShowPackageScan();
+bool UIStartupDialog(settings).Show();
+bool UIPackageDialog().Show();
+bool UISettingsDialog(settings).Show();
 ```
 
 ---
@@ -804,12 +863,13 @@ Modes selected via command-line arguments:
 
 ### 13.2 Interactive Execution Flow
 1. User launches `umodel.exe` without arguments.
-2. `Main.cpp` detects empty package target $\rightarrow$ launches modal [`UIStartupDialog`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/StartupDialog.h).
+2. `Main.cpp` detects empty package target $\rightarrow$ launches modal [`UIStartupDialog`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIStartup.h).
 3. User selects game directory and overrides $\rightarrow$ invokes [`appSetRootDirectory()`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/FileSystem/GameFileSystem.cpp#L196) to scan files.
-4. Application opens modal [`UIPackageDialog`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/PackageDialog.h) showing directory tree and package table.
+4. Application opens modal [`UIPackageDialog`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIPackageBrowser.h) showing directory tree and package table.
 5. User selects package $\rightarrow$ calls `UnPackage::LoadPackage()` and `LoadWholePackage()`.
 6. Invokes `CUmodelApp::FindObjectAndCreateVisualizer()` to pick primary visual asset.
 7. Enters `CApplication::VisualizerLoop()` rendering the SDL2 OpenGL window until closed.
+8. In visualizer loop, user can continuously cycle models ([`CUmodelApp::CycleModel()`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UmodelTool/UmodelApp.cpp#L328)) using keyboard shortcuts (`PgUp`/`PgDn`, `Ctrl+Left`/`Ctrl+Right`), Main Menu (`File -> Next/Previous Model`), or Viewport Inspector buttons, automatically progressing through multi-model packages and across packages in the active folder tree location respecting table sorting.
 
 ---
 
@@ -851,6 +911,7 @@ unguardf("Package=%s, Index=%d", *Pkg->GetFilename(), Index);
 
 ### 15.1 Regression Test Suite (`test.sh`, 683 lines)
 - **Execution**: `bash test.sh [options] [profile-name]` or `t.bat`.
+- `test.sh --fixtures` runs the synthetic `Tests/` suite instead (no game install).
 - **Scope**: End-to-end regression validation against **over 50 commercial games** across UE1-UE4.
 - **Coverage**:
   - Validates package index decryption with real AES keys (`fortnite`, `deadbydaylight`, etc.).
@@ -859,11 +920,31 @@ unguardf("Package=%s, Index=%d", *Pkg->GetFilename(), Index);
   - Automatically rebuilds the executable with `build.sh` prior to testing unless `--nobuild` is passed.
   - Automatically detects game installation paths across default Steam and Epic Games library directories.
 
-### 15.2 Standalone UI Test Harness (`Tools/UITest/`)
-- Built from `Tools/UITest/uitest.project`.
-- Tests layout geometry, nested groups, multi-column listboxes, tree views, checkbox groups, accelerators, and Visual Styles rendering in isolation from Unreal Engine packages.
+### 15.2 First-party test executable (`Tests/`)
+- Built from `Tests/tests.project` with `bash build.sh --tests --64` (Linux: `./build.sh --tests`).
+- Runs without a game installation. Covers bounded string helpers, `FString`, `TArray`
+  (add/remove/serialization), `FMemReader`/`FFileReader` bounds, allocator limits,
+  checked arithmetic, path sanitization, Phase 1 regressions, and synthetic package/pak
+  fixtures.
+- Fixtures are generated by `python Tests/tools/gen_fixtures.py` and checked in under
+  `Tests/fixtures/`; see `Tests/fixtures/README.md` and `Docs/ai/DEVELOPMENT.md`.
+- CI runs the tests on Windows, Linux, Windows ASan and Linux ASan/UBSan builds.
 
-### 15.3 In-Code Geometry Assertions (`#if TEST_FILES`)
+### 15.3 Fuzz harness (`Tests/fuzz.project`)
+- Built with `bash build.sh --fuzz --64` (Linux: `./build.sh --fuzz`), run as
+  `Tests/fuzz[.exe] --iterations=N [--seed=N] [--target=NAME] [--file=PATH]`.
+- `Tests/Fuzz.cpp` mutates the fixture seeds and dispatches to package, `FString`,
+  `TArray`, pak, decompression and BC7Prep targets; `Tests/FuzzPak.cpp` holds the
+  targets that need the pak header's `__try` guards. It also exports a
+  libFuzzer-compatible `LLVMFuzzerTestOneInput`.
+- Only `appError` (SEH 0xE0000001) is treated as a rejection; access violations and
+  ASan reports abort the process, so CI fails on real corruption.
+
+### 15.4 Legacy UI and geometry harnesses
+- `Tools/UITest/` is excluded from the default build: it still refers to the deleted
+  Win32 `BaseDialog` sources. Repair it for the ImGui UI or remove it (stabilization
+  plan T02/T40).
+- In-code geometry assertions remain available with `#if TEST_FILES`.
 - Viewer classes compile internal `Test()` virtual methods verifying normal orthogonality, index boundary constraints, and UV continuity.
 
 ---
@@ -880,8 +961,7 @@ These files represent the core architectural junctions where modifications creat
 | [`Unreal/UnrealPackage/UnPackage.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/UnrealPackage/UnPackage.h) | **HIGH** | Package summary, import/export tables. Bugs here break the ability to open packages for any Unreal Engine version. |
 | [`Unreal/Mesh/SkeletalMesh.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Unreal/Mesh/SkeletalMesh.h) | **HIGH** | Canonical skeletal mesh format. Altering vertex, LOD, or bone layouts breaks `SkelMeshInstance`, `CSkelMeshViewer`, and all skeletal exporters (PSK, glTF, MD5). |
 | [`Exporters/Exporters.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Exporters/Exporters.h) | **MEDIUM-HIGH** | Exporter registration and dispatch interfaces. Altering function signatures breaks all 10 exporter files. |
-| [`Core/GlWindow.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/Core/GlWindow.h) | **MEDIUM** | Window lifecycle, event pump, camera math, lighting. Breaks all 3D viewers. |
-| [`UI/BaseDialog.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/BaseDialog.h) | **MEDIUM** | Base of all Win32 GUI controls and dialogs. Modifying triggers full rebuild of `UI/` and `UmodelTool/` dialogs. |
+| [`UI/UIManager.h`](file:///c:/Users/Kem/Documents/Coding/UEViewer/UI/UIManager.h) | **MEDIUM** | Central coordinator of Dear ImGui lifecycle, frame pump, overlays, and modal routing. |
 
 ---
 
@@ -906,7 +986,7 @@ These files represent the core architectural junctions where modifications creat
    - `UnCore.h`: 2,816 lines.
    - `UnMesh3.cpp`: 101 KB single file handling UE3 skeletal and static meshes.
    - `UnMesh4.cpp`: 93 KB single file handling UE4 meshes.
-   - `BaseDialog.cpp`: 97 KB handling all Win32 control implementations.
+   - `UI/UIModals.cpp`: About/Error/UE4 version/AES dialogs, some of which still run nested event loops.
    - `SkelMeshInstance.cpp`: 1,693 lines handling complex animation and skinning math.
 2. **Global Rotating String Buffer (`va()`)**:
    - `va()` in `Core/Core.cpp:281` uses a static rotating circular buffer of 2048 bytes.
@@ -985,15 +1065,20 @@ Component: Core/GlWindow.h & GlWindow.cpp
 ├── Dependents: UmodelTool/UmodelApp, Viewers/
 └── Affected Features: Viewport creation, camera controls & multi-mode tracking (Free vs Blender-style Orbit Object), zero-lag PreDraw3D sync, lighting, post-processing, event loop
 
-Component: UI/BaseDialog.h & BaseDialog.cpp
-├── Dependencies: Core/Win32Types.h, Core/Core.h, Win32 user32/gdi32/comctl32
-├── Dependents: UmodelTool/ dialogs (StartupDialog, PackageDialog, SettingsDialog, etc.)
-└── Affected Features: All Windows GUI dialogs, tree views, listboxes, buttons
+Component: UI/UIManager.h & UIManager.cpp (with UITheme, UIPackageBrowser, UIStartup, UISettings, UIModals, UIProgress)
+├── Dependencies: Core/Core.h, Unreal/UnCore.h, Core/GlWindow.h, libs/imgui, SDL2, OpenGL
+├── Dependents: UmodelTool/Main.cpp, UmodelApp.cpp, Viewers/
+└── Affected Features: All GUI dialogs (Startup, Package Browser, Settings, Progress, Modals), Main Menu Bar, Toasts, Theme
 
 Component: UmodelTool/UmodelSettings.h & UmodelSettings.cpp
 ├── Dependencies: Unreal/UnCore.h
-├── Dependents: UmodelTool/Main.cpp, UmodelApp, StartupDialog, SettingsDialog, Exporters
-└── Affected Features: Configuration persistence (`umodel.cfg`), export option switches
+├── Dependents: UmodelTool/Main.cpp, UmodelApp, UI/UIStartup, UI/UISettings, Exporters
+└── Affected Features: Configuration persistence (`umodel.cfg`), export option switches (Mesh/Texture formats, `ExportMaterials`)
+
+Component: Tools/Blender/io_import_scene_ueviewer
+├── Dependencies: Blender Python API (`bpy`), `io_scene_psk_psa` community add-on (https://extensions.blender.org/add-ons/io-scene-psk-psa/), `.mat` metadata files, exported textures, ActorX PSK/PSKX format
+├── Dependents: External Blender DCC workflow (Blender 4.2+ Extensions platform & Blender 2.80-4.1)
+└── Affected Features: Community `io_scene_psk_psa` add-on detection, missing-addon warning banner & 1-click enable/download actions, mesh/bone/weight import delegation to `io_scene_psk_psa`, 1-click "Auto-Load the Rest" suite (automated texture discovery, BC5 normal Z-reconstruction & DirectX flip, Principled PBR / Specular shader generation, 3-point studio lighting & ambient environment, viewport framing, companion/sibling mesh auto-loading), batch folder import (`ueviewer.import_folder`), real-time lighting intensity and shader tuning sliders, rigging & viewport utilities
 
 Component: Viewers/ViewerUI.h & ViewerUI.cpp
 ├── Dependencies: Core/Core.h, Core/CoreGL.h, Core/GlWindow.h, Unreal/Mesh/SkeletalMesh.h, libs/imgui, SDL2
@@ -1090,22 +1175,27 @@ UEViewer Architecture
 │   │        ├── CSkelMeshViewer: Skeleton, bones, anim scrubber, additive status, weights
 │   │        ├── CStatMeshViewer: LOD switching, UV sets, vertex colors
 │   │        └── CVertMeshViewer: Vertex morph keyframe playback
-│   └── Mesh Instance Pipeline (MeshInstance/)
-│        ├── CSkelMeshInstance: Software SSE skinning, 32-channel blending, additive anim deltas
-│        ├── CStatMeshInstance: Dynamic LOD selection, tangent building
-│        └── CVertMeshInstance: Vertex snapshot tweening
+│   ├── Mesh Instance Pipeline (MeshInstance/)
+│   │    ├── CSkelMeshInstance: Software SSE skinning, 32-channel blending, additive anim deltas
+│   │    ├── CStatMeshInstance: Dynamic LOD selection, tangent building
+│   │    └── CVertMeshInstance: Vertex snapshot tweening
+│   └── Companion Attachment Pipeline (Viewers/RelevantModelFinder)
+│        ├── FRelevantModelDetector: Heuristic discovery of character weapons/props
+│        ├── Socket & Bone Alignment: Coordinate transforms, offset adjustment, OpenGL matrix sync
+│        └── Animation Synchronization: Lockstep multi-model playback and semantic action token pairing
 │
 ├── 5. USER INTERFACE LAYER (UI/)
-│   ├── Declarative Win32 Framework (BaseDialog.cpp, UILayout.cpp)
-│   │   ├── Expression template DSL (operator+, operator[])
-│   │   ├── 30+ native controls (Buttons, Edits, Trees, Multicolumn Lists)
-│   │   ├── Type-safe delegates (Callback<Signature>, BIND_MEMBER, BIND_LAMBDA)
-│   │   └── Windows Visual Styles (uxtheme.dll)
-│   └── Application Dialogs (UmodelTool/)
-│        ├── UIStartupDialog: Game path, override, asset class filters
-│        ├── UIPackageDialog: Package tree browser and content search
-│        ├── UISettingsDialog: Export format and display options
-│        └── UIProgressDialog, UIErrorDialog, UIAboutDialog, UIAesKeyDialog
+│   ├── Core Framework & Rendering (UITheme, UIManager, UIMenuBar)
+│   │   ├── GPU-accelerated Dear ImGui pipeline over SDL2 & OpenGL
+│   │   ├── Modern dark slate design system (custom badges, pills, buttons, headers)
+│   │   ├── Toast notifications system
+│   │   └── Main Menu Bar (File, View, Tools, Help)
+│   └── Dialogs & Modules (UI/)
+│        ├── UIStartupDialog: Game path, engine overrides, category toggles, compression
+│        ├── UIPackageDialog: High-performance dual-pane browser with virtualized table
+│        ├── UISettingsDialog: Export options, save packages, preferences
+│        ├── UIProgressDialog: Non-blocking animated progress with real-time memory stats
+│        └── UIModals: About, Error callstack viewer, UE4 version selector, AES key entry
 │
 └── 6. APPLICATION & BUILD (UmodelTool/ & Root)
     ├── Application Controller (Main.cpp & UmodelApp.cpp)

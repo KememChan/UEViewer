@@ -1,0 +1,40 @@
+# perl highlighting
+
+R   = ..
+PRJ = fuzz
+!include ../common.project
+
+# Fuzz.cpp drives the mutation loop and needs /EHa so catch(...) observes the
+# SEH exceptions raised by appError() on Windows. FuzzPak.cpp is compiled with
+# the application's settings because UnArchivePak.h uses inline __try guards.
+CPP_EXCEPT = 2
+sources(FUZZ_MAIN) = {
+	Fuzz.cpp
+}
+CPP_EXCEPT = 0
+!if "$COMPILER" ne "VisualC"
+	!undef CPP_EXCEPT
+!endif
+
+# Same minimal engine source set as tests.project (see Tests/tests.project),
+# plus the BC7Prep decoder used by the texture reader.
+sources(MAIN) = {
+	FuzzPak.cpp
+	$R/Core/Core.cpp
+	$R/Core/CoreWin32.cpp
+	$R/Core/PathUtils.cpp
+	$R/Core/Memory.cpp
+	$R/Unreal/UnCore.cpp
+	$R/Unreal/UnCoreCompression.cpp
+	$R/Unreal/UnCoreDecrypt.cpp
+	$R/Unreal/UnCoreSerialize.cpp
+	$R/Unreal/UnObject.cpp
+	$R/Unreal/UnObject4.cpp
+	$R/Unreal/UnrealPackage/UnPackage*.cpp
+	$R/Unreal/GameDatabase.cpp
+	$R/Unreal/FileSystem/*.cpp
+	$R/Unreal/UnrealMaterial/BC7PrepDecoder.cpp
+	$R/Unreal/TypeInfo.cpp
+}
+
+target(executable, $PRJ, FUZZ_MAIN + MAIN + COMP_LIBS + UE4_LIBS, MAIN)

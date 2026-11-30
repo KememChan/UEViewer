@@ -17,6 +17,7 @@ bool GDontOverwriteFiles = false;
 bool GExportInProgress   = false;
 
 bool GDummyExport        = false;
+bool GExportMaterials    = true;
 
 
 /*-----------------------------------------------------------------------------
@@ -348,10 +349,10 @@ bool ExportObject(const UObject *Obj)
 
 			// Check for duplicate name
 			const char* OriginalName = NULL;
+			char uniqueName[1024];
 			if (bAddUniqueSuffix)
 			{
 				// Get object's unique key from its name
-				char uniqueName[1024];
 				appSprintf(ARRAY_ARG(uniqueName), "%s/%s.%s", ExportPath, Obj->Name, ClassName);
 
 				// Get object metadata for better detection of duplicates
@@ -384,8 +385,16 @@ bool ExportObject(const UObject *Obj)
 			// will call another ExportObject function then continue exporting - without the fix, calling CreateExportArchive()
 			// will always fail because code will recognize object as exported for 2nd time.
 			const UObject* saveLastExported = ctx.LastExported;
-			Info.Func(Obj);
-			ctx.LastExported = saveLastExported;
+			TRY {
+				Info.Func(Obj);
+				ctx.LastExported = saveLastExported;
+			} CATCH {
+				// Keep the exporter context consistent and restore the original name
+				// even when the exporter throws.
+				ctx.LastExported = saveLastExported;
+				if (OriginalName) const_cast<UObject*>(Obj)->Name = OriginalName;
+				THROW_AGAIN;
+			}
 
 			//?? restore object name
 			if (OriginalName) const_cast<UObject*>(Obj)->Name = OriginalName;
@@ -409,7 +418,7 @@ bool GUseGroups = false;
 
 void appSetBaseExportDirectory(const char* Dir)
 {
-	strcpy(BaseExportDir, Dir);
+	appStrncpyz(BaseExportDir, Dir, ARRAY_COUNT(BaseExportDir));
 }
 
 
@@ -486,7 +495,7 @@ const char* GetExportPath(const UObject* Obj)
 	}
 	else
 	{
-		strcpy(group, Obj->GetClassName());
+		appStrncpyz(group, Obj->GetClassName(), ARRAY_COUNT(group));
 	}
 
 	appSprintf(ARRAY_ARG(buf), "%s/%s%s%s", BaseExportDir, PackageName,
@@ -524,19 +533,6 @@ const char* GetExportFileName(const UObject* Obj, const char* fmt, ...)
 }
 
 
-//todo: the function is not used
-bool CheckExportFilePresence(const UObject* Obj, const char* fmt, ...)
-{
-	va_list	argptr;
-	va_start(argptr, fmt);
-	const char* filename = GetExportFileName(Obj, fmt, argptr);
-	va_end(argptr);
-
-	if (!filename) return false;
-	return appFileExists(filename);
-}
-
-
 FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOptions, const char* fmt, ...)
 {
 	guard(CreateExportArchive);
@@ -557,6 +553,15 @@ FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOption
 	va_end(argptr);
 
 	if (!filename) return NULL;
+
+	// Reject traversal introduced by package or object names. Containment is
+	// checked on normalized paths, so mixed slashes and ".." segments cannot
+	// escape BaseExportDir.
+	if (!appPathIsContained(BaseExportDir, filename))
+	{
+		appPrintf("WARNING: refusing unsafe export path \"%s\"\n", filename);
+		return NULL;
+	}
 
 	if (bNewObject)
 	{

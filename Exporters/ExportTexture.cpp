@@ -422,6 +422,12 @@ struct CTextureExportWorker
 				char FullPath[MAX_PACKAGE_PATH];
 				// Part of CreateExportArchive
 				appSprintf(ARRAY_ARG(FullPath), "%s/%s/Side_%d.%s", *ExportPath, TexData.GetObjectName(), Slice, *ExportExt);
+				if (!appPathIsContained(*ExportPath, FullPath))
+				{
+					appPrintf("WARNING: refusing unsafe texture path \"%s\"\n", FullPath);
+					bFail = true;
+					break;
+				}
 
 				if (GDummyExport)
 				{
