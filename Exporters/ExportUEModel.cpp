@@ -3,6 +3,7 @@
 
 #include "UnObject.h"
 #include "UnrealMaterial/UnMaterial.h"
+#include "UnrealPackage/UnPackage.h"
 
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
@@ -33,6 +34,16 @@ static void MakeObjectPath(const UObject* Obj, FString& Path)
 	if (!Obj) return;
 	if (Obj->Package)
 	{
+		// Prefer the package path (e.g. /Game/.../Asset.uasset) over the short
+		// package name so the UEFormat ObjectPath is useful to importers.
+		char Buffer[MAX_PACKAGE_PATH];
+		appStrncpyz(Buffer, *Obj->Package->GetFilename(), ARRAY_COUNT(Buffer));
+		char* Dot = strrchr(Buffer, '.');
+		if (Dot) *Dot = 0;
+		Path = Buffer;
+	}
+	else
+	{
 		Path = Obj->GetPackageName();
 	}
 	if (!Path.IsEmpty()) Path += ".";
@@ -44,9 +55,7 @@ static void MakeMaterialName(const UUnrealMaterial* Mat, int Index, FString& Nam
 	if (Mat)
 	{
 		Name = Mat->Name;
-		Path = Mat->GetPackageName();
-		if (!Path.IsEmpty()) Path += ".";
-		Path += Mat->Name;
+		MakeObjectPath(Mat, Path);
 	}
 	else
 	{
