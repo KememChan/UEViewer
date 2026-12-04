@@ -6,6 +6,7 @@
 
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
+#include "UnrealMesh/UnMesh4.h"
 
 #include "UEFormatWriter.h"
 #include "Exporters.h"
@@ -322,6 +323,27 @@ static void WriteSkeleton(FAttributeSet& Root, const CSkeletalMesh* Mesh)
 		}
 		Skeleton.Add(UEFORMAT_ATTR_SOCKETS, Sockets);
 	}
+
+#if UNREAL4
+	// Virtual bones live on the USkeleton of a UE4 skeletal mesh, not on the
+	// canonical CSkeletalMesh. Add them when that information is available.
+	if (Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("SkeletalMesh4"))
+	{
+		const USkeletalMesh4* SkeletalMesh = static_cast<const USkeletalMesh4*>(Mesh->OriginalMesh);
+		if (SkeletalMesh->Skeleton && SkeletalMesh->Skeleton->VirtualBones.Num() > 0)
+		{
+			FWriter VirtualBones;
+			VirtualBones.WriteI32(SkeletalMesh->Skeleton->VirtualBones.Num());
+			for (const FVirtualBone& Bone : SkeletalMesh->Skeleton->VirtualBones)
+			{
+				VirtualBones.WriteString(*Bone.SourceBoneName);
+				VirtualBones.WriteString(*Bone.TargetBoneName);
+				VirtualBones.WriteString(*Bone.VirtualBoneName);
+			}
+			Skeleton.Add(UEFORMAT_ATTR_VIRTUALBONES, VirtualBones);
+		}
+	}
+#endif // UNREAL4
 
 	FWriter SkeletonWriter;
 	Skeleton.Write(SkeletonWriter);

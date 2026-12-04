@@ -43,10 +43,10 @@ UEViewer writes Unreal-space coordinates. The UEFormat Blender importer applies 
 ## Current limitations
 
 - No convex collision export (COLLISION). UEViewer's canonical mesh data does not retain BodySetup convex geometry.
-- No virtual bones. UEViewer does not currently retain them in CSkeletalMesh.
+- Virtual bones are exported for UE4 skeletal meshes when the linked USkeleton is available. Other engine versions may omit them.
 - No .ueanim or .uepose export.
 - Socket scale is derived from the socket transform axis lengths; orthonormal sockets write 1,1,1.
-- ZSTD compression is not implemented.
+- ZSTD compression is not implemented; files use GZIP, which the official UEFormat importer supports.
 
 ## Verification
 
