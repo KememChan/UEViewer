@@ -270,6 +270,9 @@ static void CallExportSkeletalMesh(const CSkeletalMesh* Mesh)
 	case EExportMeshFormat::md5:
 		ExportMd5Mesh(Mesh);
 		break;
+	case EExportMeshFormat::uemodel:
+		ExportSkeletalMeshUEModel(Mesh);
+		break;
 	}
 }
 
@@ -284,6 +287,9 @@ static void CallExportStaticMesh(const CStaticMesh* Mesh)
 		break;
 	case EExportMeshFormat::gltf:
 		ExportStaticMeshGLTF(Mesh);
+		break;
+	case EExportMeshFormat::uemodel:
+		ExportStaticMeshUEModel(Mesh);
 		break;
 	}
 }
@@ -303,6 +309,9 @@ static void CallExportAnimation(const CAnimSet* Anim)
 	case EExportMeshFormat::md5:
 		ExportMd5Anim(Anim);
 		break;
+	case EExportMeshFormat::uemodel:
+		appPrintf("ERROR: UEFormat animation export is not supported; only .uemodel meshes are available.\n");
+		break;
 	}
 }
 
@@ -315,6 +324,9 @@ static void CallExportSingleAnimation(const CAnimSet* Anim, int SeqIndex)
 	{
 	case EExportMeshFormat::md5:
 		ExportSingleMd5Anim(Anim, SeqIndex);
+		break;
+	case EExportMeshFormat::uemodel:
+		appPrintf("ERROR: UEFormat animation export is not supported.\n");
 		break;
 	case EExportMeshFormat::psk:
 	default:
@@ -475,6 +487,7 @@ static void PrintUsage()
 			"    -psk            use ActorX format for meshes (default)\n"
 			"    -md5            use md5mesh/md5anim format for skeletal mesh\n"
 			"    -gltf           use glTF 2.0 format for mesh\n"
+			"    -uemodel        use UEFormat .uemodel for meshes\n"
 			"    -lods           export all available mesh LOD levels\n"
 			"    -dds            export textures in DDS format whenever possible\n"
 			"    -png            export textures in PNG format instead of TGA\n"
@@ -483,10 +496,10 @@ static void PrintUsage()
 			"                    performance)\n"
 			"\n"
 			"Supported resources for export:\n"
-			"    SkeletalMesh    exported as ActorX psk file, MD5Mesh or glTF\n"
+			"    SkeletalMesh    exported as ActorX psk file, MD5Mesh, glTF or UEFormat\n"
 			"    MeshAnimation   exported as ActorX psa file or MD5Anim\n"
 			"    VertMesh        exported as Unreal 3d file\n"
-			"    StaticMesh      exported as psk file with no skeleton (pskx) or glTF\n"
+			"    StaticMesh      exported as psk file with no skeleton (pskx), glTF or UEFormat\n"
 			"    Texture         exported in tga or dds format\n"
 			"    Sounds          file extension depends on object contents\n"
 			"    ScaleForm       gfx\n"
@@ -1180,6 +1193,10 @@ int main(int argc, const char **argv)
 		else if (!stricmp(opt, "gltf"))
 		{
 			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::gltf;
+		}
+		else if (!stricmp(opt, "uemodel"))
+		{
+			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::uemodel;
 		}
 		else if (!stricmp(opt, "all") && mainCmd == CMD_Dump)
 		{

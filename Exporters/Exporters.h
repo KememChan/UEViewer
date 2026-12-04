@@ -78,6 +78,12 @@ void RegisterSingleAnimExporter(SingleAnimExporterFunc_t Func);
 // glTF
 void ExportSkeletalMeshGLTF(const CSkeletalMesh* Mesh);
 void ExportStaticMeshGLTF(const CStaticMesh* Mesh);
+// UEFormat (uemodel)
+void ExportSkeletalMeshUEModel(const CSkeletalMesh* Mesh);
+void ExportStaticMeshUEModel(const CStaticMesh* Mesh);
+// Pure data builders, used by the exporters and by tests.
+bool BuildStaticMeshUEModelData(const char* ObjectName, const char* ObjectPath, const CStaticMesh* Mesh, bool bExportLods, TArray<byte>& Result);
+bool BuildSkeletalMeshUEModelData(const char* ObjectName, const char* ObjectPath, const CSkeletalMesh* Mesh, bool bExportLods, TArray<byte>& Result);
 // 3D
 void Export3D(const UVertMesh* Mesh);
 // TGA, DDS, PNG

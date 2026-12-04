@@ -211,10 +211,11 @@ void UISettingsDialog::DrawExportTab()
 	UITheme::DrawSectionHeader("Mesh Export Formats");
 
 	// Skeletal mesh combo
-	const char* const skelFormats[] = { "ActorX (psk / pskx)", "md5mesh", "glTF 2.0" };
+	const char* const skelFormats[] = { "ActorX (psk / pskx)", "md5mesh", "glTF 2.0", "UEFormat (uemodel)" };
 	int currentSkel = 0;
 	if (Opt.Export.SkeletalMeshFormat == EExportMeshFormat::md5) currentSkel = 1;
 	else if (Opt.Export.SkeletalMeshFormat == EExportMeshFormat::gltf) currentSkel = 2;
+	else if (Opt.Export.SkeletalMeshFormat == EExportMeshFormat::uemodel) currentSkel = 3;
 
 	ImGui::SetNextItemWidth(220.0f);
 	if (ImGui::Combo("Skeletal Mesh", &currentSkel, skelFormats, ARRAY_COUNT(skelFormats)))
@@ -222,18 +223,21 @@ void UISettingsDialog::DrawExportTab()
 		if (currentSkel == 0) Opt.Export.SkeletalMeshFormat = EExportMeshFormat::psk;
 		else if (currentSkel == 1) Opt.Export.SkeletalMeshFormat = EExportMeshFormat::md5;
 		else if (currentSkel == 2) Opt.Export.SkeletalMeshFormat = EExportMeshFormat::gltf;
+		else if (currentSkel == 3) Opt.Export.SkeletalMeshFormat = EExportMeshFormat::uemodel;
 	}
 
 	// Static mesh combo
-	const char* const statFormats[] = { "ActorX (pskx)", "glTF 2.0" };
+	const char* const statFormats[] = { "ActorX (pskx)", "glTF 2.0", "UEFormat (uemodel)" };
 	int currentStat = 0;
 	if (Opt.Export.StaticMeshFormat == EExportMeshFormat::gltf) currentStat = 1;
+	else if (Opt.Export.StaticMeshFormat == EExportMeshFormat::uemodel) currentStat = 2;
 
 	ImGui::SetNextItemWidth(220.0f);
 	if (ImGui::Combo("Static Mesh", &currentStat, statFormats, ARRAY_COUNT(statFormats)))
 	{
 		if (currentStat == 0) Opt.Export.StaticMeshFormat = EExportMeshFormat::psk;
 		else if (currentStat == 1) Opt.Export.StaticMeshFormat = EExportMeshFormat::gltf;
+		else if (currentStat == 2) Opt.Export.StaticMeshFormat = EExportMeshFormat::uemodel;
 	}
 
 	ImGui::Checkbox("Export all available mesh LOD levels", &Opt.Export.ExportMeshLods);

@@ -13,6 +13,8 @@ sources(TEST_MAIN) = {
 	Main.cpp
 	RegressionTests.cpp
 	ThreadProbe.cpp
+	UEFormatWriterTests.cpp
+	UEModelTests.cpp
 }
 # MSVC needs /EHs- for the engine's __try guards; GCC keeps exceptions enabled.
 CPP_EXCEPT = 0
@@ -27,7 +29,10 @@ sources(MAIN) = {
 	IOStoreFixture.cpp
 	$R/Core/Core.cpp
 	$R/Core/CoreWin32.cpp
+	$R/Exporters/ExportUEModel.cpp
 	$R/Core/PathUtils.cpp
+	$R/Core/UEFormatWriter.cpp
+	$R/Core/Math3D.cpp
 	$R/Core/Memory.cpp
 	$R/Unreal/UnCore.cpp
 	$R/Unreal/UnCoreCompression.cpp

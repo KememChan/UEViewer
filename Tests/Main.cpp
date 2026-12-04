@@ -1748,6 +1748,10 @@ int main()
 	TestIOStoreFixtures();
 	printf("[phase 1 regressions]\n");
 	TestPhase1Regressions();
+	printf("[ueformat writer]\n");
+	TestUEFormatWriter();
+	printf("[uemodel builder]\n");
+	TestUEModelBuilder();
 
 	printf("%d checks, %d failure(s)\n", G_Checks, G_Failures);
 	return G_Failures ? 1 : 0;

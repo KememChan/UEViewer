@@ -82,6 +82,12 @@ bool IOStoreOpenCloseStress(const char* tocPath, int iterations, char* out, int 
 // can observe appError() thrown from progress callbacks).
 void TestPhase1Regressions();
 
+// Implemented in UEFormatWriterTests.cpp.
+void TestUEFormatWriter();
+
+// Implemented in UEModelTests.cpp.
+void TestUEModelBuilder();
+
 // Implemented in ThreadProbe.cpp. Starts one OS thread with its own GError
 // context, writes to it and resets it, then reports what it observed. Returns
 // a combination of the TLEC_* flags; the main thread's history is left intact.
