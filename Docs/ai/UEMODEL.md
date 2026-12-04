@@ -6,6 +6,8 @@ UEViewer can export static and skeletal meshes to the UEFormat .uemodel format u
 
 In the ImGui settings, select **UEFormat (uemodel)** for either **Skeletal Mesh** or **Static Mesh**. The selection is stored in the existing mesh-format setting.
 
+To export the model currently shown in the viewer, use **File -> Export Viewed Model (.uemodel)**. This works independently of the selected mesh format.
+
 Batch export and the viewer use the same setting.
 
 ## File contents

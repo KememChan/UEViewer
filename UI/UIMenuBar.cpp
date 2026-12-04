@@ -5,13 +5,42 @@
 #include "UISettings.h"
 #include "Viewers/ViewerUI.h"
 #include "Viewers/ObjectViewer.h"
+#include "UnObject.h"
 #include "MeshInstance/MeshInstance.h"
 #include "UmodelTool/UmodelApp.h"
+#include "Exporters/Exporters.h"
 #include "GlWindow.h"
 #include "imgui.h"
 
 namespace UIMenuBar
 {
+
+static void ExportViewedModelUEModel(CObjectViewer* viewer)
+{
+	if (!viewer || !viewer->Object)
+	{
+		UITheme::PushToast("No viewed model to export", UITheme::TOAST_WARNING);
+		return;
+	}
+
+	UObject* Obj = const_cast<UObject*>(viewer->Object);
+	CSkeletalMesh* SkelMesh = CUmodelApp::GetSkelMeshFromObject(Obj);
+	CStaticMesh* StatMesh = CUmodelApp::GetStatMeshFromObject(Obj);
+	if (!SkelMesh && !StatMesh)
+	{
+		UITheme::PushToast("The viewed object is not a supported mesh", UITheme::TOAST_WARNING);
+		return;
+	}
+
+	BeginExport();
+	if (SkelMesh)
+		ExportSkeletalMeshUEModel(SkelMesh);
+	else
+		ExportStaticMeshUEModel(StatMesh);
+	EndExport(true);
+
+	UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s.uemodel", Obj->Name);
+}
 
 void DrawMainMenuBar(CObjectViewer* viewer)
 {
@@ -46,6 +75,10 @@ void DrawMainMenuBar(CObjectViewer* viewer)
 
 		ImGui::Separator();
 
+		if (ImGui::MenuItem("Export Viewed Model (.uemodel)", NULL, false, viewer && viewer->Object))
+		{
+			ExportViewedModelUEModel(viewer);
+		}
 		if (ImGui::MenuItem("Export Options..."))
 		{
 			UIManager::DeferShowOptionsDialog();
