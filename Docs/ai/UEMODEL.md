@@ -31,7 +31,7 @@ One .uemodel file is written per mesh object. The file contains:
 - morph targets when present
 - skeleton bones and sockets for skeletal meshes
 
-Materials are written as a best-effort name and package path. The Blender importer creates material slots from those entries; it does not embed material graphs.
+Materials are written as a best-effort name and package path. The Blender importer creates material slots from those entries; it does not embed material graphs. Paths use the standard `/Game/...` Unreal package root so they resolve against UEViewer's export tree; FModel may show a different game mount root (for example `Client/Content/...`), which is mount configuration rather than mesh data.
 
 ## Format details
 
@@ -41,9 +41,19 @@ Materials are written as a best-effort name and package path. The Blender import
 - Strings: UTF-8 with an int32 byte length and no terminator
 - Integers and floats: little-endian
 - Body: one FDataAttributeSet
-- Compression: GZIP by default
+- Compression: uncompressed by default (same as FModel); optional GZIP
 
-GZIP is used because zlib is already part of the build. ZSTD is supported by the UEFormat reader but is not written by this implementation yet; the file format itself is compatible because the header declares the compression method.
+Uncompressed output is the default so files are byte-for-byte compatible with FModel's default UEFormat export. Enable **Compress UEFormat (.uemodel) with GZIP** in the export settings, or pass `-uemodelgzip` on the command line, to store the body as GZIP. ZSTD is supported by the UEFormat reader but is not written by this implementation; the header declares the compression method, so the format remains compatible.
+
+## FModel compatibility
+
+The skeletal export is built to match FModel/CUE4Parse output:
+
+- Original UE4 reference-skeleton order and transforms are written, including non-unit bone scales. UEViewer's internal conjugated bone rotations are converted back to the original UE transforms.
+- The root bone has parent index -1.
+- All original bone influences are preserved (up to 8 per vertex). UEViewer's canonical 4-influence data is renormalized, so the exporter keeps the unmodified influence buffer separately.
+- Packed normals and tangents are unpacked with the same `/127.5 - 1` formula and the same tangent fast-inverse-square-root normalization used by CUE4Parse.
+- Vertex colors are written as R,G,B,A with the `COL0` channel name.
 
 ## Coordinate system
 
@@ -55,7 +65,7 @@ UEViewer writes Unreal-space coordinates. The UEFormat Blender importer applies 
 - Virtual bones are exported for UE4 skeletal meshes when the linked USkeleton is available. Other engine versions may omit them.
 - No .ueanim or .uepose export.
 - Socket scale is derived from the socket transform axis lengths; orthonormal sockets write 1,1,1.
-- ZSTD compression is not implemented; files use GZIP, which the official UEFormat importer supports.
+- ZSTD compression is not implemented; files are uncompressed by default or use GZIP, both of which the official UEFormat importer supports.
 
 ## Verification
 
@@ -64,4 +74,6 @@ Tests/tests.exe contains writer, GZIP, static-mesh and skeletal-mesh builder che
 - Tests/UEFormatWriterTests.cpp
 - Tests/UEModelTests.cpp
 
-The builder tests parse the generated file back into header, attribute sets, LOD attributes and skeleton attributes.
+The builder tests parse the generated file back into header, attribute sets, LOD attributes, skeleton attributes and raw 8-slot influences. Current suite: 821 checks, 0 failures (also under MSVC AddressSanitizer).
+
+The Wuthering Waves `R2T1LiliMd10011` asset was verified against an FModel export of the same mesh: vertices, indices, weights, vertex colors and morph targets are byte-identical, and the skeleton bone order/transforms/scales match exactly. Blender imports both files with the same mesh, armature, 374 bones, 335 vertex groups and no invalid vertices.

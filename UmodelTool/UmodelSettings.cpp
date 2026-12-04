@@ -133,6 +133,7 @@ void CExportSettings::Reset()
 	DontOverwriteFiles = false;
 	ExportMaterials = true;
 	ExportMeshOnly = false;
+	CompressUEModel = false;
 }
 
 void CExportSettings::Apply()
@@ -153,6 +154,7 @@ void CExportSettings::Apply()
 	GDontOverwriteFiles = DontOverwriteFiles;
 	GExportMaterials = ExportMaterials;
 	GExportMeshOnly = ExportMeshOnly;
+	GCompressUEModel = CompressUEModel;
 }
 
 void CSavePackagesSettings::SetPath(const char* path)

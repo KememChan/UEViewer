@@ -689,11 +689,38 @@ float half2float(uint16 h)
 		unsigned	df;
 	} f;
 
-	int sign = (h >> 15) & 0x00000001;
-	int exp  = (h >> 10) & 0x0000001F;
-	int mant =  h        & 0x000003FF;
+	unsigned sign = (h >> 15) & 0x00000001;
+	unsigned exp  = (h >> 10) & 0x0000001F;
+	unsigned mant =  h        & 0x000003FF;
 
-	exp  = exp + (127 - 15);
-	f.df = (sign << 31) | (exp << 23) | (mant << 13);
+	if (exp == 0)
+	{
+		if (mant == 0)
+		{
+			// +/- 0
+			f.df = sign << 31;
+		}
+		else
+		{
+			// Subnormal: normalize the mantissa and adjust the exponent.
+			exp = 1;
+			while ((mant & 0x400) == 0)
+			{
+				mant <<= 1;
+				exp--;
+			}
+			mant &= 0x3FF;
+			f.df = (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13);
+		}
+	}
+	else if (exp == 31)
+	{
+		// Infinity or NaN
+		f.df = (sign << 31) | 0x7F800000 | (mant << 13);
+	}
+	else
+	{
+		f.df = (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13);
+	}
 	return f.f;
 }

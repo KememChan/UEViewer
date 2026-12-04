@@ -14,6 +14,7 @@
 // exporter translation unit references from its file-writing wrappers.
 bool GExportLods = false;
 bool GExportMeshOnly = false;
+bool GCompressUEModel = false;
 
 FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOptions, const char* fmt, ...)
 {
@@ -70,7 +71,7 @@ static const FTestAttr* FindAttr(const TArray<FTestAttr>& Attrs, const char* Nam
 	return NULL;
 }
 
-static void ParseUEModel(const TArray<byte>& Data, const char* ExpectedName, bool bExpectSkeleton)
+static void ParseUEModel(const TArray<byte>& Data, const char* ExpectedName, bool bExpectSkeleton, int ExpectedWeightCount = -1)
 {
 	TArray<byte> Body;
 	FMemReader Header(Data.GetData(), Data.Num());
@@ -135,7 +136,17 @@ static void ParseUEModel(const TArray<byte>& Data, const char* ExpectedName, boo
 		CHECK(FindAttr(LodAttrs, UEFORMAT_ATTR_INDICES) != NULL);
 		CHECK(FindAttr(LodAttrs, UEFORMAT_ATTR_MATERIALS) != NULL);
 		if (bExpectSkeleton)
-			CHECK(FindAttr(LodAttrs, UEFORMAT_ATTR_WEIGHTS) != NULL);
+		{
+			const FTestAttr* Weights = FindAttr(LodAttrs, UEFORMAT_ATTR_WEIGHTS);
+			CHECK(Weights != NULL);
+			if (Weights && ExpectedWeightCount >= 0)
+			{
+				FMemReader WeightReader(Weights->Data.GetData(), Weights->Data.Num());
+				int32 WeightCount = 0;
+				WeightReader << WeightCount;
+				CHECK_INT(WeightCount, ExpectedWeightCount);
+			}
+		}
 	}
 
 	if (bExpectSkeleton)
@@ -196,6 +207,25 @@ static void BuildSkeletalMesh(CSkeletalMesh& Mesh)
 		Lod->Verts[i].Bone[2] = -1;
 		Lod->Verts[i].Bone[3] = -1;
 	}
+	// Original 8-slot influence data (5 influences for the first vertex) must be
+	// preserved instead of the renormalized 4-influence canonical data.
+	Lod->RawInfluences = (CSkelMeshInfluence*)appMalloc(sizeof(CSkelMeshInfluence) * 3 * MAX_MESH_INFLUENCES, 16);
+	for (int i = 0; i < 3 * MAX_MESH_INFLUENCES; i++)
+	{
+		Lod->RawInfluences[i].Bone = -1;
+		Lod->RawInfluences[i].Weight = 0;
+	}
+	const byte Weights[5] = { 100, 50, 30, 20, 10 };
+	for (int i = 0; i < 5; i++)
+	{
+		Lod->RawInfluences[i].Bone = 0;
+		Lod->RawInfluences[i].Weight = Weights[i];
+	}
+	Lod->RawInfluences[MAX_MESH_INFLUENCES].Bone = 0;
+	Lod->RawInfluences[MAX_MESH_INFLUENCES].Weight = 255;
+	Lod->RawInfluences[2 * MAX_MESH_INFLUENCES].Bone = 0;
+	Lod->RawInfluences[2 * MAX_MESH_INFLUENCES].Weight = 255;
+
 	Lod->Indices.Indices16.Add(0);
 	Lod->Indices.Indices16.Add(1);
 	Lod->Indices.Indices16.Add(2);
@@ -230,5 +260,12 @@ void TestUEModelBuilder()
 	TArray<byte> SkelData;
 	CHECK(BuildSkeletalMeshUEModelData("TestSkeletalMesh", "/Game/Test/TestSkeletalMesh", &SkelMesh, false, SkelData));
 	CHECK(SkelData.Num() > 0);
-	ParseUEModel(SkelData, "TestSkeletalMesh", true);
+	ParseUEModel(SkelData, "TestSkeletalMesh", true, 7);
+
+	// GZIP is opt-in (FModel defaults to uncompressed); verify it still round-trips.
+	GCompressUEModel = true;
+	TArray<byte> CompressedData;
+	CHECK(BuildStaticMeshUEModelData("TestStaticMesh", "/Game/Test/TestStaticMesh", &Mesh, false, CompressedData));
+	ParseUEModel(CompressedData, "TestStaticMesh", false);
+	GCompressUEModel = false;
 }

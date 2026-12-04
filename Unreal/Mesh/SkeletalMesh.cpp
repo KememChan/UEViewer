@@ -124,6 +124,15 @@ void CSkeletalMesh::SortBones()
 				V->Bone[j] = Remap[Bone];
 			}
 		}
+		if (L.RawInfluences)
+		{
+			CSkelMeshInfluence* Raw = L.RawInfluences;
+			for (i = 0; i < L.NumVerts * MAX_MESH_INFLUENCES; i++, Raw++)
+			{
+				if (Raw->Bone >= 0)
+					Raw->Bone = Remap[Raw->Bone];
+			}
+		}
 	}
 
 	unguardf("NumBones=%d", RefSkeleton.Num());

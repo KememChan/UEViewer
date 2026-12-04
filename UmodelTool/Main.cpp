@@ -488,6 +488,8 @@ static void PrintUsage()
 			"    -md5            use md5mesh/md5anim format for skeletal mesh\n"
 			"    -gltf           use glTF 2.0 format for mesh\n"
 			"    -uemodel        use UEFormat .uemodel for meshes\n"
+		"    -uemodelgzip    compress .uemodel files with GZIP\n"
+		"    -meshonly       skip material and texture export\n"
 			"    -lods           export all available mesh LOD levels\n"
 			"    -dds            export textures in DDS format whenever possible\n"
 			"    -png            export textures in PNG format instead of TGA\n"
@@ -1180,6 +1182,7 @@ int main(int argc, const char **argv)
 		if (!stricmp(opt, "psk"))
 		{
 			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::psk;
+			continue;
 		}
 		if (!stricmp(opt, "png"))
 		{
@@ -1197,6 +1200,14 @@ int main(int argc, const char **argv)
 		else if (!stricmp(opt, "uemodel"))
 		{
 			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::uemodel;
+		}
+		else if (!stricmp(opt, "uemodelgzip"))
+		{
+			GSettings.Export.CompressUEModel = true;
+		}
+		else if (!stricmp(opt, "meshonly"))
+		{
+			GSettings.Export.ExportMeshOnly = true;
 		}
 		else if (!stricmp(opt, "all") && mainCmd == CMD_Dump)
 		{

@@ -8,11 +8,19 @@
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
 #include "UnrealMesh/UnMesh4.h"
+#include "TypeConvert.h"
 
 #include "UEFormatWriter.h"
 #include "Exporters.h"
 
 using namespace UEFormat;
+
+#if UNREAL4
+// Raw UE4 skeletal mesh data (original bone order/transforms).
+typedef USkeletalMesh4 UEModelSkeletalMesh4;
+#else
+typedef UObject UEModelSkeletalMesh4;
+#endif
 
 //-----------------------------------------------------------------------------
 // Helpers
@@ -70,7 +78,55 @@ static void MakeMaterialName(const UUnrealMaterial* Mat, int Index, FString& Nam
 // Common LOD data
 //-----------------------------------------------------------------------------
 
-static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const CMeshVertex* Verts)
+// UE4/FModel unpacking of FPackedNormal: the on-disk byte is in [0..255]
+// and maps to [-1..1] with /127.5 - 1 (see CUE4Parse FPackedNormal).
+static void UnpackNormalFModel(const CPackedNormal& Packed, CVec3& Normal, float& Sign)
+{
+	uint32 Data = Packed.Data ^ 0x80808080;
+	Normal.X = (float)( Data        & 0xFF) / 127.5f - 1.0f;
+	Normal.Y = (float)((Data >> 8 ) & 0xFF) / 127.5f - 1.0f;
+	Normal.Z = (float)((Data >> 16) & 0xFF) / 127.5f - 1.0f;
+	Sign     = (float)((Data >> 24) & 0xFF) / 127.5f - 1.0f;
+}
+
+static void UnpackTangentFModel(const CPackedNormal& Packed, CVec3& Tangent)
+{
+	uint32 Data = Packed.Data ^ 0x80808080;
+	Tangent.X = (float)( Data        & 0xFF) / 127.5f - 1.0f;
+	Tangent.Y = (float)((Data >> 8 ) & 0xFF) / 127.5f - 1.0f;
+	Tangent.Z = (float)((Data >> 16) & 0xFF) / 127.5f - 1.0f;
+}
+
+// CUE4Parse uses the fast inverse square root approximation when normalizing
+// tangents. Reproduce it bit-for-bit so .uemodel files match FModel exactly.
+static float InvSqrtFast(float x)
+{
+	float xhalf = 0.5f * x;
+	union { float f; int32 i; } u;
+	u.f = x;
+	u.i = 0x5f3759df - (u.i >> 1);
+	x = u.f;
+	x = x * (1.5f - xhalf * x * x);
+	return x;
+}
+
+static void NormalizeTangentFModel(CVec3& Tangent)
+{
+	float SquareSum = Tangent.X * Tangent.X + Tangent.Y * Tangent.Y + Tangent.Z * Tangent.Z;
+	if (SquareSum > 1.0e-8f)
+	{
+		float Scale = InvSqrtFast(SquareSum);
+		Tangent.X *= Scale;
+		Tangent.Y *= Scale;
+		Tangent.Z *= Scale;
+	}
+}
+
+// NOTE: this must be a template: skeletal mesh vertices are CSkelMeshVertex,
+// which is larger than CMeshVertex. Indexing through a CMeshVertex pointer would
+// use the wrong stride and read garbage after the first vertex.
+template<typename TVertex>
+static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const TVertex* Verts, bool bFModelNormals)
 {
 	if (Lod.NumVerts < 0 || (Lod.NumVerts > 0 && !Verts))
 		appError("UEModel: invalid vertex data (count=%d)", Lod.NumVerts);
@@ -90,12 +146,29 @@ static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const 
 		Ar.WriteI32(Lod.NumVerts);
 		for (int i = 0; i < Lod.NumVerts; i++)
 		{
-			CVec4 Packed;
-			Unpack(Packed, Verts[i].Normal);
 			CVec3 Normal;
-			Normal.Set(Packed.v[0], Packed.v[1], Packed.v[2]);
-			Normal.Normalize();
-			Ar.WriteF32(Packed.v[3]);
+			float Sign;
+			if (bFModelNormals)
+			{
+				UnpackNormalFModel(Verts[i].Normal, Normal, Sign);
+				float Len = sqrtf(Normal.X * Normal.X + Normal.Y * Normal.Y + Normal.Z * Normal.Z);
+				if (Len > 0.0f)
+				{
+					float Scale = 1.0f / Len;
+					Normal.X *= Scale;
+					Normal.Y *= Scale;
+					Normal.Z *= Scale;
+				}
+			}
+			else
+			{
+				CVec4 Packed;
+				Unpack(Packed, Verts[i].Normal);
+				Normal.Set(Packed.v[0], Packed.v[1], Packed.v[2]);
+				Normal.Normalize();
+				Sign = Packed.v[3];
+			}
+			Ar.WriteF32(Sign);
 			WriteVector(Ar, Normal);
 		}
 		Attrs.Add(UEFORMAT_ATTR_NORMALS, Ar);
@@ -107,11 +180,19 @@ static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const 
 		Ar.WriteI32(Lod.NumVerts);
 		for (int i = 0; i < Lod.NumVerts; i++)
 		{
-			CVec4 Packed;
-			Unpack(Packed, Verts[i].Tangent);
 			CVec3 Tangent;
-			Tangent.Set(Packed.v[0], Packed.v[1], Packed.v[2]);
-			Tangent.Normalize();
+			if (bFModelNormals)
+			{
+				UnpackTangentFModel(Verts[i].Tangent, Tangent);
+				NormalizeTangentFModel(Tangent);
+			}
+			else
+			{
+				CVec4 Packed;
+				Unpack(Packed, Verts[i].Tangent);
+				Tangent.Set(Packed.v[0], Packed.v[1], Packed.v[2]);
+				Tangent.Normalize();
+			}
 			WriteVector(Ar, Tangent);
 		}
 		Attrs.Add(UEFORMAT_ATTR_TANGENTS, Ar);
@@ -182,11 +263,12 @@ static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const 
 	{
 		FWriter Ar;
 		Ar.WriteI32(1);
-		Ar.WriteString("Color0");
+		Ar.WriteString("COL0");
 		Ar.WriteI32(Lod.NumVerts);
 		for (int i = 0; i < Lod.NumVerts; i++)
 		{
 			const FColor& C = Lod.VertexColors[i];
+			// CUE4Parse/FModel FColor.Serialize writes R,G,B,A.
 			Ar.WriteU8(C.R);
 			Ar.WriteU8(C.G);
 			Ar.WriteU8(C.B);
@@ -219,9 +301,50 @@ static void WriteCommonLod(FAttributeSet& Attrs, const CBaseMeshLod& Lod, const 
 // Skeletal data
 //-----------------------------------------------------------------------------
 
-static void WriteWeights(FAttributeSet& Attrs, const CSkelMeshLod& Lod)
+static int MapBoneIndex(int Bone, const TArray<int>* BoneMap)
+{
+	if (!BoneMap || Bone < 0) return Bone;
+	if (Bone >= BoneMap->Num())
+		appError("UEModel: bone index %d is outside the skeleton", Bone);
+	return (*BoneMap)[Bone];
+}
+
+static void WriteWeights(FAttributeSet& Attrs, const CSkelMeshLod& Lod, const TArray<int>* BoneMap)
 {
 	FWriter Ar;
+
+	if (Lod.RawInfluences)
+	{
+		// Write the original (unrenormalized) influences, exactly like FModel.
+		int WeightCount = 0;
+		for (int i = 0; i < Lod.NumVerts; i++)
+		{
+			const CSkelMeshInfluence* Raw = Lod.RawInfluences + (size_t)i * MAX_MESH_INFLUENCES;
+			for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+			{
+				if (Raw[j].Bone >= 0 && Raw[j].Weight != 0)
+					WeightCount++;
+			}
+		}
+
+		Ar.WriteI32(WeightCount);
+		for (int i = 0; i < Lod.NumVerts; i++)
+		{
+			const CSkelMeshInfluence* Raw = Lod.RawInfluences + (size_t)i * MAX_MESH_INFLUENCES;
+			for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+			{
+				if (Raw[j].Bone < 0 || Raw[j].Weight == 0)
+					continue;
+				Ar.WriteU16((uint16)MapBoneIndex(Raw[j].Bone, BoneMap));
+				Ar.WriteI32(i);
+				Ar.WriteF32((float)Raw[j].Weight * (1.0f / 255.0f));
+			}
+		}
+		Attrs.Add(UEFORMAT_ATTR_WEIGHTS, Ar);
+		return;
+	}
+
+	// Fallback for meshes without original influence data (UE3 etc).
 	int WeightCount = 0;
 	for (int i = 0; i < Lod.NumVerts; i++)
 	{
@@ -241,9 +364,10 @@ static void WriteWeights(FAttributeSet& Attrs, const CSkelMeshLod& Lod)
 		Lod.Verts[i].UnpackWeights(Weights);
 		for (int j = 0; j < NUM_INFLUENCES; j++)
 		{
-			if (Lod.Verts[i].Bone[j] < 0) break;
+			int Bone = Lod.Verts[i].Bone[j];
+			if (Bone < 0) break;
 			if (Weights.v[j] <= 0.0f) continue;
-			Ar.WriteU16((uint16)Lod.Verts[i].Bone[j]);
+			Ar.WriteU16((uint16)MapBoneIndex(Bone, BoneMap));
 			Ar.WriteI32(i);
 			Ar.WriteF32(Weights.v[j]);
 		}
@@ -279,31 +403,115 @@ static void WriteMorphTargets(FAttributeSet& Attrs, const CSkeletalMesh* Mesh, i
 	Attrs.Add(UEFORMAT_ATTR_MORPHTARGETS, Ar);
 }
 
-static void WriteSkeleton(FAttributeSet& Root, const CSkeletalMesh* Mesh)
+// Build a mapping from the canonical (sorted) skeleton order used by
+// CSkeletalMesh to the original UE4 reference skeleton order. FModel/UEFormat
+// writes the original order and the original bone transforms (not UEViewer's
+// internal conjugated rotations), so matching it exactly also keeps Blender's
+// bone indices and rest pose correct.
+static bool BuildSortedToRawBoneMap(const CSkeletalMesh* Mesh, const UEModelSkeletalMesh4*& OutRawMesh, TArray<int>& OutMap)
+{
+	OutRawMesh = NULL;
+	OutMap.Empty();
+#if UNREAL4
+	if (!Mesh || !Mesh->OriginalMesh || !Mesh->OriginalMesh->IsA("SkeletalMesh4"))
+		return false;
+	const USkeletalMesh4* RawMesh = static_cast<const USkeletalMesh4*>(Mesh->OriginalMesh);
+	const int NumBones = RawMesh->RefSkeleton.RefBoneInfo.Num();
+	if (NumBones <= 0 || NumBones != Mesh->RefSkeleton.Num())
+		return false;
+
+	TArray<byte> Used;
+	Used.AddZeroed(NumBones);
+	OutMap.AddZeroed(NumBones);
+	for (int i = 0; i < NumBones; i++)
+	{
+		const char* Name = *Mesh->RefSkeleton[i].Name;
+		int Found = -1;
+		for (int j = 0; j < NumBones; j++)
+		{
+			if (!Used[j] && !stricmp(Name, *RawMesh->RefSkeleton.RefBoneInfo[j].Name))
+			{
+				Found = j;
+				break;
+			}
+		}
+		if (Found < 0)
+		{
+			OutMap.Empty();
+			return false;
+		}
+		Used[Found] = 1;
+		OutMap[i] = Found;
+	}
+	OutRawMesh = RawMesh;
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void WriteSkeleton(FAttributeSet& Root, const CSkeletalMesh* Mesh, const UEModelSkeletalMesh4* RawMesh)
 {
 	FAttributeSet Skeleton;
 
 	{
 		FWriter Meta;
-		const char* SkeletonPath = "Skeleton";
-		if (Mesh->OriginalMesh && Mesh->OriginalMesh->Package)
-			SkeletonPath = Mesh->OriginalMesh->GetPackageName();
-		Meta.WriteString(SkeletonPath);
+		FString MetaPath;
+#if UNREAL4
+		if (RawMesh && RawMesh->Skeleton)
+		{
+			MakeObjectPath(RawMesh->Skeleton, MetaPath);
+		}
+		else
+#endif
+		if (Mesh->OriginalMesh)
+		{
+			MakeObjectPath(Mesh->OriginalMesh, MetaPath);
+		}
+		if (MetaPath.IsEmpty())
+			MetaPath = "Skeleton";
+		Meta.WriteString(*MetaPath);
 		Skeleton.Add(UEFORMAT_ATTR_METADATA, Meta);
 	}
 
 	{
 		FWriter Bones;
-		Bones.WriteI32(Mesh->RefSkeleton.Num());
-		for (const CSkelMeshBone& Bone : Mesh->RefSkeleton)
+#if UNREAL4
+		if (RawMesh)
 		{
-			Bones.WriteString(*Bone.Name);
-			Bones.WriteI32(Bone.ParentIndex);
-			WriteVector(Bones, Bone.Position);
-			WriteQuat(Bones, Bone.Orientation);
-			CVec3 Scale;
-			Scale.Set(1.0f, 1.0f, 1.0f);
-			WriteVector(Bones, Scale);
+			const int NumBones = RawMesh->RefSkeleton.RefBoneInfo.Num();
+			Bones.WriteI32(NumBones);
+			for (int i = 0; i < NumBones; i++)
+			{
+				const FMeshBoneInfo& Info = RawMesh->RefSkeleton.RefBoneInfo[i];
+				const FTransform& T = RawMesh->RefSkeleton.RefBonePose[i];
+				Bones.WriteString(*Info.Name);
+				Bones.WriteI32(Info.ParentIndex);
+				WriteVector(Bones, CVT(T.Translation));
+				WriteQuat(Bones, CVT(T.Rotation));
+				WriteVector(Bones, CVT(T.Scale3D));
+			}
+		}
+		else
+#endif
+		{
+			const int NumBones = Mesh->RefSkeleton.Num();
+			const bool bUnconjugate = Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("SkeletalMesh4");
+			Bones.WriteI32(NumBones);
+			for (int i = 0; i < NumBones; i++)
+			{
+				const CSkelMeshBone& Bone = Mesh->RefSkeleton[i];
+				Bones.WriteString(*Bone.Name);
+				Bones.WriteI32(i == 0 ? -1 : Bone.ParentIndex);
+				WriteVector(Bones, Bone.Position);
+				CQuat Orientation = Bone.Orientation;
+				if (bUnconjugate && i >= 1)
+					Orientation.Conjugate();
+				WriteQuat(Bones, Orientation);
+				CVec3 Scale;
+				Scale.Set(1.0f, 1.0f, 1.0f);
+				WriteVector(Bones, Scale);
+			}
 		}
 		Skeleton.Add(UEFORMAT_ATTR_BONES, Bones);
 	}
@@ -369,7 +577,7 @@ static bool BuildUEModel(const char* ObjectName, const char* ObjectPath, const F
 	Root.Write(BodyWriter);
 
 	TArray<byte> Compressed;
-	bool bCompressed = CompressGzip(BodyWriter.GetData(), Compressed);
+	bool bCompressed = GCompressUEModel && CompressGzip(BodyWriter.GetData(), Compressed);
 	if (!bCompressed)
 		Compressed.Empty();
 
@@ -405,6 +613,11 @@ bool BuildStaticMeshUEModelData(const char* ObjectName, const char* ObjectPath, 
 	if (!ObjectName || !Mesh || Mesh->Lods.Num() == 0)
 		return false;
 
+	bool bFModelNormals = false;
+#if UNREAL4
+	bFModelNormals = Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("StaticMesh4");
+#endif
+
 	FAttributeSet Root;
 	FWriter Lods;
 	int MaxLod = bExportLods ? Mesh->Lods.Num() : 1;
@@ -419,7 +632,7 @@ bool BuildStaticMeshUEModelData(const char* ObjectName, const char* ObjectPath, 
 		LodWriter.WriteString(LodName);
 
 		FAttributeSet Attrs;
-		WriteCommonLod(Attrs, Lod, Lod.Verts);
+		WriteCommonLod(Attrs, Lod, Lod.Verts, bFModelNormals);
 		Attrs.Write(LodWriter);
 		Lods.WriteBytes(LodWriter.GetData().GetData(), LodWriter.Num());
 	}
@@ -432,6 +645,14 @@ bool BuildSkeletalMeshUEModelData(const char* ObjectName, const char* ObjectPath
 {
 	if (!ObjectName || !Mesh || Mesh->Lods.Num() == 0)
 		return false;
+
+	const UEModelSkeletalMesh4* RawMesh = NULL;
+	TArray<int> BoneMap; // canonical (sorted) bone index -> original UE4 bone index
+	const bool bRawBones = BuildSortedToRawBoneMap(Mesh, RawMesh, BoneMap);
+	bool bFModelNormals = false;
+#if UNREAL4
+	bFModelNormals = Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("SkeletalMesh4");
+#endif
 
 	FAttributeSet Root;
 	FWriter Lods;
@@ -447,14 +668,14 @@ bool BuildSkeletalMeshUEModelData(const char* ObjectName, const char* ObjectPath
 		LodWriter.WriteString(LodName);
 
 		FAttributeSet Attrs;
-		WriteCommonLod(Attrs, Lod, Lod.Verts);
-		WriteWeights(Attrs, Lod);
+		WriteCommonLod(Attrs, Lod, Lod.Verts, bFModelNormals);
+		WriteWeights(Attrs, Lod, bRawBones ? &BoneMap : NULL);
 		WriteMorphTargets(Attrs, Mesh, i);
 		Attrs.Write(LodWriter);
 		Lods.WriteBytes(LodWriter.GetData().GetData(), LodWriter.Num());
 	}
 	Root.Add(UEFORMAT_ATTR_LODS, Lods);
-	WriteSkeleton(Root, Mesh);
+	WriteSkeleton(Root, Mesh, bRawBones ? RawMesh : NULL);
 
 	return BuildUEModel(ObjectName, ObjectPath, Root, Result);
 }

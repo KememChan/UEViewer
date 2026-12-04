@@ -364,57 +364,22 @@ static int GNumSkelInfluences = 4;
 // Bone influence mapping for skeletal mesh vertex
 struct FSkinWeightInfo
 {
-	byte				BoneIndex[NUM_INFLUENCES_UE4];
-	byte				BoneWeight[NUM_INFLUENCES_UE4];
+	// UE4 may store up to 8 influences per vertex. Keep all of them: the
+	// canonical (4-influence) vertex data is renormalized later, but UEFormat
+	// export must match the original data.
+	byte				BoneIndex[MAX_TOTAL_INFLUENCES_UE4];
+	byte				BoneWeight[MAX_TOTAL_INFLUENCES_UE4];
 
 	friend FArchive& operator<<(FArchive& Ar, FSkinWeightInfo& W)
 	{
-		if (GNumSkelInfluences <= ARRAY_COUNT(W.BoneIndex))
-		{
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << W.BoneIndex[i];
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << W.BoneWeight[i];
-		}
-		else
-		{
-			// possibly this vertex has more vertex influences
-			assert(GNumSkelInfluences <= MAX_TOTAL_INFLUENCES_UE4);
-			// serialize influences
-			byte BoneIndex2[MAX_TOTAL_INFLUENCES_UE4];
-			byte BoneWeight2[MAX_TOTAL_INFLUENCES_UE4];
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << BoneIndex2[i];
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << BoneWeight2[i];
-#if 0
-			// check if sorting needed (possibly 2nd half of influences has zero weight)
-			uint32 PackedWeight2 = * (uint32*) &BoneWeight2[4];
-			if (PackedWeight2 != 0)
-			{
-//				printf("# %d %d %d %d %d %d %d %d\n", BoneWeight2[0],BoneWeight2[1],BoneWeight2[2],BoneWeight2[3],BoneWeight2[4],BoneWeight2[5],BoneWeight2[6],BoneWeight2[7]);
-				// Here we assume than weights are sorted by value - didn't see the sorting code in UE4, but printing of data shows that.
-				// Compute weight which should be distributed between other bones to keep sum of weights identity.
-				int ExtraWeight = 0;
-				for (int i = NUM_INFLUENCES_UE4; i < MAX_TOTAL_INFLUENCES_UE4; i++)
-					ExtraWeight += BoneWeight2[i];
-				int WeightPerBone = ExtraWeight / NUM_INFLUENCES_UE4; // note: could be division with remainder!
-				for (int i = 0; i < NUM_INFLUENCES_UE4; i++)
-				{
-					BoneWeight2[i] += WeightPerBone;
-					ExtraWeight -= WeightPerBone;
-				}
-				// add remaining weight to the first bone
-				BoneWeight2[0] += ExtraWeight;
-			}
-#endif
-			// copy influences to vertex
-			for (int i = 0; i < NUM_INFLUENCES_UE4; i++)
-			{
-				W.BoneIndex[i] = BoneIndex2[i];
-				W.BoneWeight[i] = BoneWeight2[i];
-			}
-		}
+		memset(&W, 0, sizeof(W));
+		assert(GNumSkelInfluences <= MAX_TOTAL_INFLUENCES_UE4);
+		if (GNumSkelInfluences > MAX_TOTAL_INFLUENCES_UE4)
+			appError("Unsupported number of skeletal mesh influences: %d", GNumSkelInfluences);
+		for (int i = 0; i < GNumSkelInfluences; i++)
+			Ar << W.BoneIndex[i];
+		for (int i = 0; i < GNumSkelInfluences; i++)
+			Ar << W.BoneWeight[i];
 		return Ar;
 	}
 };
@@ -2009,6 +1974,14 @@ void USkeletalMesh4::ConvertMesh()
 
 		// allocate the vertices
 		Lod->AllocateVerts(VertexCount);
+		if (VertexCount > 0)
+		{
+			// Keep the original influence data (up to 8 per vertex) for UEFormat
+			// export; the canonical vertex data below is limited to 4 and is
+			// renormalized by CSkeletalMesh::FinalizeMesh().
+			Lod->RawInfluences = (CSkelMeshInfluence*)appMalloc(
+				sizeof(CSkelMeshInfluence) * VertexCount * MAX_MESH_INFLUENCES, 16);
+		}
 
 		int chunkIndex = -1;
 		int lastChunkVertex = -1;
@@ -2086,6 +2059,23 @@ void USkeletalMesh4::ConvertMesh()
 			}
 			D->Position = CVT(V->Pos);
 			UnpackNormals(V->Normal, *D);
+			if (Lod->RawInfluences)
+			{
+				CSkelMeshInfluence* Raw = Lod->RawInfluences + (size_t)Vert * MAX_MESH_INFLUENCES;
+				for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+				{
+					if (j < GNumSkelInfluences && V->Infs.BoneWeight[j] != 0)
+					{
+						Raw[j].Bone = (*BoneMap)[V->Infs.BoneIndex[j]];
+						Raw[j].Weight = V->Infs.BoneWeight[j];
+					}
+					else
+					{
+						Raw[j].Bone = -1;
+						Raw[j].Weight = 0;
+					}
+				}
+			}
 			if (Lod->VertexColors)
 			{
 				//todo: check if this will work with "source" models - FSoftVertex4 has Color field

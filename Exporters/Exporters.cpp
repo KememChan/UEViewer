@@ -19,6 +19,7 @@ bool GExportInProgress   = false;
 bool GDummyExport        = false;
 bool GExportMaterials    = true;
 bool GExportMeshOnly     = false;
+bool GCompressUEModel    = false;
 
 
 /*-----------------------------------------------------------------------------
