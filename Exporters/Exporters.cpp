@@ -18,6 +18,7 @@ bool GExportInProgress   = false;
 
 bool GDummyExport        = false;
 bool GExportMaterials    = true;
+bool GExportMeshOnly     = false;
 
 
 /*-----------------------------------------------------------------------------
@@ -313,12 +314,26 @@ struct CUniqueNameList
 	}
 };
 
+static bool IsMeshClass(const char* ClassName)
+{
+	if (!ClassName) return false;
+	if (strstr(ClassName, "SkeletalMesh")) return true;
+	if (strstr(ClassName, "StaticMesh")) return true;
+	if (!stricmp(ClassName, "VertMesh")) return true;
+	if (!stricmp(ClassName, "DestructibleMesh")) return true;
+	if (!stricmp(ClassName, "Mesh")) return true;
+	if (!stricmp(ClassName, "LodMesh")) return true;
+	return false;
+}
+
 bool ExportObject(const UObject *Obj)
 {
 	guard(ExportObject);
 	PROFILE_LABEL(Obj->GetClassName());
 
 	if (!Obj) return false;
+	if (GExportMeshOnly && !IsMeshClass(Obj->GetClassName()))
+		return true;
 	if (strnicmp(Obj->Name, "Default__", 9) == 0)	// default properties object, nothing to export
 		return true;
 

@@ -46,6 +46,7 @@ extern bool GUseGroups;
 extern bool GDontOverwriteFiles;
 extern bool GDummyExport;
 extern bool GExportMaterials;
+extern bool GExportMeshOnly;
 
 // forwards
 class UObject;

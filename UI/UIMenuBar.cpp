@@ -15,7 +15,15 @@
 namespace UIMenuBar
 {
 
-static void ExportViewedModelUEModel(CObjectViewer* viewer)
+enum EViewedExportFormat
+{
+	VEF_PSK,
+	VEF_MD5,
+	VEF_GLTF,
+	VEF_UEMODEL,
+};
+
+static void ExportViewedModel(CObjectViewer* viewer, EViewedExportFormat Format)
 {
 	if (!viewer || !viewer->Object)
 	{
@@ -31,15 +39,38 @@ static void ExportViewedModelUEModel(CObjectViewer* viewer)
 		UITheme::PushToast("The viewed object is not a supported mesh", UITheme::TOAST_WARNING);
 		return;
 	}
+	if (Format == VEF_MD5 && !SkelMesh)
+	{
+		UITheme::PushToast("MD5 export supports skeletal meshes only", UITheme::TOAST_WARNING);
+		return;
+	}
 
-	BeginExport();
-	if (SkelMesh)
-		ExportSkeletalMeshUEModel(SkelMesh);
-	else
-		ExportStaticMeshUEModel(StatMesh);
-	EndExport(true);
+	TRY {
+		BeginExport();
+		switch (Format)
+		{
+		case VEF_PSK:
+			if (SkelMesh) ExportPsk(SkelMesh); else ExportStaticMesh(StatMesh);
+			break;
+		case VEF_MD5:
+			ExportMd5Mesh(SkelMesh);
+			break;
+		case VEF_GLTF:
+			if (SkelMesh) ExportSkeletalMeshGLTF(SkelMesh); else ExportStaticMeshGLTF(StatMesh);
+			break;
+		case VEF_UEMODEL:
+			if (SkelMesh) ExportSkeletalMeshUEModel(SkelMesh); else ExportStaticMeshUEModel(StatMesh);
+			break;
+		}
+		EndExport(true);
+	} CATCH {
+		EndExport(false);
+		GError.Reset();
+		UITheme::PushToast("Model export failed; see the log", UITheme::TOAST_ERROR);
+		return;
+	}
 
-	UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s.uemodel", Obj->Name);
+	UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s", Obj->Name);
 }
 
 void DrawMainMenuBar(CObjectViewer* viewer)
@@ -75,9 +106,17 @@ void DrawMainMenuBar(CObjectViewer* viewer)
 
 		ImGui::Separator();
 
-		if (ImGui::MenuItem("Export Viewed Model (.uemodel)", NULL, false, viewer && viewer->Object))
+		if (ImGui::BeginMenu("Export Viewed Model", viewer && viewer->Object))
 		{
-			ExportViewedModelUEModel(viewer);
+			if (ImGui::MenuItem("ActorX (psk / pskx)"))
+				ExportViewedModel(viewer, VEF_PSK);
+			if (ImGui::MenuItem("MD5 Mesh"))
+				ExportViewedModel(viewer, VEF_MD5);
+			if (ImGui::MenuItem("glTF 2.0"))
+				ExportViewedModel(viewer, VEF_GLTF);
+			if (ImGui::MenuItem("UEFormat (.uemodel)"))
+				ExportViewedModel(viewer, VEF_UEMODEL);
+			ImGui::EndMenu();
 		}
 		if (ImGui::MenuItem("Export Options..."))
 		{

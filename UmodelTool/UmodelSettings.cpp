@@ -151,6 +151,9 @@ void CExportSettings::Apply()
 	GUseGroups = SaveGroups;
 	GDontOverwriteFiles = DontOverwriteFiles;
 	GExportMaterials = ExportMaterials;
+	// UEFormat .uemodel is a self-contained mesh format. Do not emit unrelated
+	// material JSON or texture images when it is selected.
+	GExportMeshOnly = (SkeletalMeshFormat == EExportMeshFormat::uemodel) || (StaticMeshFormat == EExportMeshFormat::uemodel);
 }
 
 void CSavePackagesSettings::SetPath(const char* path)
