@@ -82,6 +82,7 @@ struct CExportSettings
 	bool			SaveGroups;
 	bool			DontOverwriteFiles;
 	bool			ExportMaterials;
+	bool			ExportMeshOnly;
 
 	BEGIN_PROP_TABLE
 		PROP_STRING(ExportPath)
@@ -94,6 +95,7 @@ struct CExportSettings
 		PROP_BOOL(SaveGroups)
 		PROP_BOOL(DontOverwriteFiles)
 		PROP_BOOL(ExportMaterials)
+		PROP_BOOL(ExportMeshOnly)
 	END_PROP_TABLE
 
 	CExportSettings()

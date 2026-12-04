@@ -260,6 +260,7 @@ void UISettingsDialog::DrawExportTab()
 
 	UITheme::DrawSectionHeader("File Layout & Overwrite Rules");
 	ImGui::Checkbox("Export material definitions (.mat) for Blender / DCC", &Opt.Export.ExportMaterials);
+	ImGui::Checkbox("Mesh only (skip materials and textures)", &Opt.Export.ExportMeshOnly);
 	ImGui::Checkbox("Use object groups instead of types for directory structure", &Opt.Export.SaveGroups);
 	ImGui::Checkbox("Use original uncooked package names (UE3)", &Opt.Export.SaveUncooked);
 	ImGui::Checkbox("Prevent existing files from being overwritten", &Opt.Export.DontOverwriteFiles);

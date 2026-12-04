@@ -13,10 +13,16 @@
 // The test executable does not link Exporters.cpp. Provide the two symbols the
 // exporter translation unit references from its file-writing wrappers.
 bool GExportLods = false;
+bool GExportMeshOnly = false;
 
 FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOptions, const char* fmt, ...)
 {
 	return NULL;
+}
+
+bool ExportObject(const UObject* Obj)
+{
+	return false;
 }
 
 static FString ReadUString(FArchive& Ar)

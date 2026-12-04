@@ -13,7 +13,9 @@ To export the model currently shown in the viewer, use **File -> Export Viewed M
 - glTF 2.0
 - UEFormat (.uemodel)
 
-This works independently of the selected default mesh format. When UEFormat is selected, the export contains only the .uemodel mesh file; it does not emit material JSON or texture images.
+This works independently of the selected default mesh format.
+
+By default the export also writes the mesh's material definitions (.mat/.props.txt) and texture images (PNG by default) next to the .uemodel file. Enable **Mesh only (skip materials and textures)** in the export settings to suppress them. The package-export **Export** button follows the same setting.
 
 Batch export and the viewer use the same setting.
 

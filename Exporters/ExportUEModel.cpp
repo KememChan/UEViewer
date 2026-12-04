@@ -450,6 +450,16 @@ bool BuildSkeletalMeshUEModelData(const char* ObjectName, const char* ObjectPath
 	return BuildUEModel(ObjectName, ObjectPath, Root, Result);
 }
 
+static void ExportMeshMaterials(const TArray<CMeshSection>& Sections)
+{
+	if (GExportMeshOnly) return;
+	for (const CMeshSection& Section : Sections)
+	{
+		if (Section.Material)
+			ExportObject(Section.Material);
+	}
+}
+
 //-----------------------------------------------------------------------------
 // Public exporters
 //-----------------------------------------------------------------------------
@@ -478,6 +488,13 @@ void ExportStaticMeshUEModel(const CStaticMesh* Mesh)
 	if (!Ar) return;
 	Ar->Serialize(Result.GetData(), Result.Num());
 	delete Ar;
+
+	// A .uemodel references materials by name/path. FModel/Blender workflows
+	// also need the material definitions and texture images next to the mesh.
+	int MaxLod = GExportLods ? Mesh->Lods.Num() : 1;
+	if (MaxLod > Mesh->Lods.Num()) MaxLod = Mesh->Lods.Num();
+	for (int i = 0; i < MaxLod; i++)
+		ExportMeshMaterials(Mesh->Lods[i].Sections);
 	unguard;
 }
 
@@ -505,5 +522,10 @@ void ExportSkeletalMeshUEModel(const CSkeletalMesh* Mesh)
 	if (!Ar) return;
 	Ar->Serialize(Result.GetData(), Result.Num());
 	delete Ar;
+
+	int MaxLod = GExportLods ? Mesh->Lods.Num() : 1;
+	if (MaxLod > Mesh->Lods.Num()) MaxLod = Mesh->Lods.Num();
+	for (int i = 0; i < MaxLod; i++)
+		ExportMeshMaterials(Mesh->Lods[i].Sections);
 	unguard;
 }
