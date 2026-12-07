@@ -90,6 +90,19 @@ Override them with:
 - Next: animation playback, true zero-copy GPUI interop, a directory picker
   for export, and full parity with the ImGui frontend.
 
+## Known limitations
+
+- Some Wuthering Waves texture packages are not exposed by the mounted pak
+  index (the Lili texture names still do not resolve even after adding the
+  3.7/3.8 pak keys), so that model falls back to the neutral grey material.
+  The material/texture ABI is implemented; meshes whose textures resolve will
+  render them.
+- The viewport still copies pixels back to the CPU before handing them to
+  GPUI. True zero-copy interop is blocked by the different GPUI forks used by
+  `gpui-kit` and `gpui_interop`.
+- Animation playback and morph blending across multiple targets are not
+  implemented yet.
+
 ## Export
 
 Select a mesh in the object list, then press Export. Files are written under
