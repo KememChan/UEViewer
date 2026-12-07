@@ -1,6 +1,7 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
+    bones: array<mat4x4<f32>, 512>,
 };
 
 @group(0) @binding(0)
@@ -16,6 +17,8 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) bone_indices: vec4<u32>,
+    @location(4) bone_weights: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -27,9 +30,36 @@ struct VertexOutput {
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let world = uniforms.model * vec4<f32>(in.position, 1.0);
+
+    var skinned_position = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var skinned_normal = vec3<f32>(0.0, 0.0, 0.0);
+    var total_weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let weight = in.bone_weights[i];
+        if (weight <= 0.0) {
+            continue;
+        }
+        let bone = uniforms.bones[in.bone_indices[i]];
+        let rotated_normal = mat3x3<f32>(
+            bone[0].xyz,
+            bone[1].xyz,
+            bone[2].xyz
+        ) * in.normal;
+        skinned_position += weight * (bone * vec4<f32>(in.position, 1.0));
+        skinned_normal += weight * rotated_normal;
+        total_weight += weight;
+    }
+    if (total_weight <= 0.00001) {
+        skinned_position = vec4<f32>(in.position, 1.0);
+        skinned_normal = in.normal;
+    } else {
+        skinned_position = skinned_position / total_weight;
+        skinned_normal = normalize(skinned_normal);
+    }
+
+    let world = uniforms.model * skinned_position;
     out.clip_position = uniforms.view_proj * world;
-    out.normal = normalize((uniforms.model * vec4<f32>(in.normal, 0.0)).xyz);
+    out.normal = normalize((uniforms.model * vec4<f32>(skinned_normal, 0.0)).xyz);
     out.uv = in.uv;
     return out;
 }

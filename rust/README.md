@@ -76,9 +76,12 @@ Override them with:
 - Startup loading runs on a background thread; the window is interactive while
   the game is scanned and the default package is loaded.
 - C ABI exposes game scan, package search/load, object enumeration, mesh
-  position/normal/UV/index extraction, mesh sections, material info, and
-  diffuse texture decoding (RGBA8).
+  position/normal/UV/index extraction, bone influences, skeletons, mesh
+  sections, material info, and diffuse texture decoding (RGBA8).
 - The viewport draws one textured sub-draw per mesh section. Textures that
   cannot be resolved stay on a neutral fallback material.
-- Next: skeletal skinning/animation, true zero-copy GPUI interop, settings and
-  export dialogs, and full parity with the ImGui frontend.
+- GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
+  bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
+  The Lili test mesh has 367 bones.
+- Next: animation playback, morph targets, true zero-copy GPUI interop,
+  settings and export dialogs, and full parity with the ImGui frontend.

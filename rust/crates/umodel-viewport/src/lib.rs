@@ -5,6 +5,7 @@ use std::mem;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAX_BONES: usize = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -12,11 +13,18 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    bone_indices: [u16; 4],
+    bone_weights: [f32; 4],
 }
 
 impl Vertex {
-    const ATTRS: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+    const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Uint16x4,
+        4 => Float32x4
+    ];
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -32,6 +40,7 @@ impl Vertex {
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
+    bones: [[[f32; 4]; 4]; MAX_BONES],
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +76,7 @@ pub struct ViewportRenderer {
     default_bind_group: wgpu::BindGroup,
     section_bind_groups: Vec<wgpu::BindGroup>,
     draw_sections: Vec<DrawSection>,
+    pose: Vec<Mat4>,
     width: u32,
     height: u32,
     color_texture: wgpu::Texture,
@@ -227,6 +237,7 @@ impl ViewportRenderer {
             default_bind_group,
             section_bind_groups: Vec::new(),
             draw_sections: Vec::new(),
+            pose: vec![Mat4::IDENTITY],
             width,
             height,
             color_texture,
@@ -248,6 +259,8 @@ impl ViewportRenderer {
         self.index_count = 0;
         self.draw_sections.clear();
         self.section_bind_groups.clear();
+        self.pose.clear();
+        self.pose.push(Mat4::IDENTITY);
         self.center = Vec3::ZERO;
         self.radius = 1.8;
     }
@@ -291,6 +304,49 @@ impl ViewportRenderer {
         indices: &[u32],
         sections: &[ViewportSection],
     ) -> Result<()> {
+        self.set_mesh_impl(positions, normals, uvs, indices, None, sections)
+    }
+
+    /// Replace the mesh with per-vertex bone influences for GPU skinning.
+    pub fn set_mesh_sections_skinned(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+        bone_indices: &[[u16; 4]],
+        bone_weights: &[[f32; 4]],
+        sections: &[ViewportSection],
+    ) -> Result<()> {
+        self.set_mesh_impl(
+            positions,
+            normals,
+            uvs,
+            indices,
+            Some((bone_indices, bone_weights)),
+            sections,
+        )
+    }
+
+    /// Set the bone matrices used by the vertex shader. Missing entries are
+    /// identity; extra entries beyond MAX_BONES are ignored.
+    pub fn set_pose(&mut self, matrices: &[Mat4]) {
+        self.pose.clear();
+        self.pose.extend_from_slice(&matrices[..matrices.len().min(MAX_BONES)]);
+        if self.pose.is_empty() {
+            self.pose.push(Mat4::IDENTITY);
+        }
+    }
+
+    fn set_mesh_impl(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+        bone_data: Option<(&[[u16; 4]], &[[f32; 4]])>,
+        sections: &[ViewportSection],
+    ) -> Result<()> {
         if positions.is_empty() || indices.is_empty() {
             return Err(anyhow::anyhow!("empty mesh"));
         }
@@ -302,10 +358,28 @@ impl ViewportRenderer {
             let p = positions[i];
             let normal = normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
             let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let (bone_indices, bone_weights) = match bone_data {
+                Some((bone_indices, bone_weights))
+                    if bone_indices.len() > i && bone_weights.len() > i =>
+                {
+                    let mut indices = bone_indices[i];
+                    let mut weights = bone_weights[i];
+                    for slot in 0..4 {
+                        if indices[slot] as usize >= MAX_BONES {
+                            indices[slot] = 0;
+                            weights[slot] = 0.0;
+                        }
+                    }
+                    (indices, weights)
+                }
+                _ => ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+            };
             verts.push(Vertex {
                 position: p,
                 normal,
                 uv,
+                bone_indices,
+                bone_weights,
             });
             let v = Vec3::from_array(p);
             min = min.min(v);
@@ -379,9 +453,14 @@ impl ViewportRenderer {
         // Unreal uses Z-up; rotate around Z for the turntable.
         let model = Mat4::from_rotation_z(angle);
         let view_proj = proj * view;
+        let mut bones = [Mat4::IDENTITY.to_cols_array_2d(); MAX_BONES];
+        for (index, matrix) in self.pose.iter().take(MAX_BONES).enumerate() {
+            bones[index] = matrix.to_cols_array_2d();
+        }
         let uniforms = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
+            bones,
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -568,14 +647,14 @@ fn create_bind_group(
 
 fn create_cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
     let vertices: [Vertex; 8] = [
-        Vertex { position: [-1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0] },
-        Vertex { position: [ 1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0] },
-        Vertex { position: [ 1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0] },
-        Vertex { position: [-1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0] },
-        Vertex { position: [-1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 0.0] },
-        Vertex { position: [ 1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 0.0] },
-        Vertex { position: [ 1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 1.0] },
-        Vertex { position: [-1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 1.0] },
+        Vertex { position: [-1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [ 1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [ 1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [-1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [-1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [ 1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [ 1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex { position: [-1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
     ];
     let indices: [u32; 36] = [
         0, 1, 2, 0, 2, 3,

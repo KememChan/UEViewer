@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+glam = "0.30"
 gpui-kit = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"

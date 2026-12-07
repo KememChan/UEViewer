@@ -4,10 +4,11 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
 };
+use glam::{Mat4, Quat, Vec3};
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use umodel_core_sys::Session;
+use umodel_core_sys::{BoneInfo, Session};
 use umodel_viewport::{ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
@@ -31,6 +32,10 @@ struct UModelApp {
     query: Entity<InputState>,
     packages: Vec<(String, String)>, // (short name, path)
     objects: Vec<(String, String)>,  // (name, class)
+    bones: Vec<BoneInfo>,
+    bone_ref_world: Vec<Mat4>,
+    bone_pose: Vec<Quat>, // extra local rotation applied on top of the ref pose
+    selected_bone: Option<usize>,
     loading: bool,
 }
 
@@ -52,6 +57,10 @@ impl UModelApp {
             query,
             packages: Vec::new(),
             objects: Vec::new(),
+            bones: Vec::new(),
+            bone_ref_world: Vec::new(),
+            bone_pose: Vec::new(),
+            selected_bone: None,
             loading: true,
         })
     }
@@ -165,6 +174,7 @@ impl UModelApp {
             };
             let raw_sections = session.mesh_sections(object_index as i32, 0);
             let materials = session.materials(object_index as i32, 0);
+            let bones = session.bones(object_index as i32);
             let mut sections = Vec::with_capacity(raw_sections.len());
             let mut textured = 0;
             for section in &raw_sections {
@@ -210,9 +220,9 @@ impl UModelApp {
                     texture: None,
                 });
             }
-            Ok::<_, String>((mesh, sections, materials, textured))
+            Ok::<_, String>((mesh, sections, materials, textured, bones))
         };
-        let (mesh, sections, materials, textured) = match fetched {
+        let (mesh, sections, materials, textured, bones) = match fetched {
             Ok(value) => value,
             Err(error) => {
                 self.status = format!("Mesh failed: {error}");
@@ -220,34 +230,51 @@ impl UModelApp {
                 return;
             }
         };
-        if let Err(error) = self.renderer.set_mesh_sections(
-            &mesh.positions,
-            &mesh.normals,
-            &mesh.uvs,
-            &mesh.indices,
-            &sections,
-        ) {
+
+        self.bones = bones;
+        self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
+        self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
+        self.selected_bone = None;
+
+        let mesh_result = if mesh.bone_indices.len() == mesh.positions.len()
+            && mesh.bone_weights.len() == mesh.positions.len()
+        {
+            self.renderer.set_mesh_sections_skinned(
+                &mesh.positions,
+                &mesh.normals,
+                &mesh.uvs,
+                &mesh.indices,
+                &mesh.bone_indices,
+                &mesh.bone_weights,
+                &sections,
+            )
+        } else {
+            self.renderer.set_mesh_sections(
+                &mesh.positions,
+                &mesh.normals,
+                &mesh.uvs,
+                &mesh.indices,
+                &sections,
+            )
+        };
+        if let Err(error) = mesh_result {
             self.status = format!("Viewport failed: {error:#}");
             cx.notify();
             return;
         }
+        self.renderer.set_pose(&[]);
         self.angle = 0.0;
         match render_image(&mut self.renderer, self.angle) {
             Ok(image) => self.image = image,
             Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
         if let Some((name, class)) = self.objects.get(object_index) {
-            let diffuse = materials
-                .iter()
-                .filter(|m| !m.diffuse_name.is_empty())
-                .count();
             self.status = format!(
-                "{name} ({class})  {} verts / {} tris  {} sections, {} materials, {} diffuse, {} textured",
+                "{name} ({class})  {} verts / {} tris  |  {} bones  |  {} mats, {} tex",
                 mesh.positions.len(),
                 mesh.indices.len() / 3,
-                sections.len(),
+                self.bones.len(),
                 materials.len(),
-                diffuse,
                 textured
             );
         }
@@ -263,6 +290,86 @@ impl UModelApp {
         }
         cx.notify();
     }
+
+    fn select_bone(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_bone = Some(index);
+        if let Some(bone) = self.bones.get(index) {
+            self.status = format!("Bone: {} (parent {})", bone.name, bone.parent_index);
+        }
+        cx.notify();
+    }
+
+    fn rotate_selected_bone(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_bone else {
+            self.status = "Select a bone in the Skeleton list first".to_string();
+            cx.notify();
+            return;
+        };
+        if index >= self.bone_pose.len() {
+            return;
+        }
+        let delta = Quat::from_rotation_z(20.0_f32.to_radians());
+        self.bone_pose[index] = delta * self.bone_pose[index];
+        if let Some(bone) = self.bones.get(index) {
+            self.status = format!("Rotated {} by 20 degrees", bone.name);
+        }
+        self.apply_pose(cx);
+    }
+
+    fn reset_pose(&mut self, cx: &mut Context<Self>) {
+        for rotation in &mut self.bone_pose {
+            *rotation = Quat::IDENTITY;
+        }
+        self.status = "Pose reset".to_string();
+        self.apply_pose(cx);
+    }
+
+    fn apply_pose(&mut self, cx: &mut Context<Self>) {
+        if self.bones.is_empty() {
+            return;
+        }
+        let posed = compute_bone_worlds(&self.bones, &self.bone_pose);
+        let mut skin = Vec::with_capacity(posed.len());
+        for (world, reference) in posed.iter().zip(self.bone_ref_world.iter()) {
+            skin.push(*world * reference.inverse());
+        }
+        self.renderer.set_pose(&skin);
+        match render_image(&mut self.renderer, self.angle) {
+            Ok(image) => self.image = image,
+            Err(error) => eprintln!("viewport render failed: {error:#}"),
+        }
+        cx.notify();
+    }
+}
+
+fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
+    let mut worlds = vec![Mat4::IDENTITY; bones.len()];
+    for (index, bone) in bones.iter().enumerate() {
+        let raw = Quat::from_xyzw(
+            bone.orientation[0],
+            bone.orientation[1],
+            bone.orientation[2],
+            bone.orientation[3],
+        );
+        let base = if raw.length_squared() > 1e-8 {
+            raw.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let extra = pose.get(index).copied().unwrap_or(Quat::IDENTITY);
+        let rotation = extra * base;
+        let local = Mat4::from_rotation_translation(
+            rotation,
+            Vec3::from_array(bone.position),
+        );
+        let parent = bone.parent_index;
+        worlds[index] = if parent >= 0 && (parent as usize) < index {
+            worlds[parent as usize] * local
+        } else {
+            local
+        };
+    }
+    worlds
 }
 
 fn render_image(renderer: &mut ViewportRenderer, angle: f32) -> anyhow::Result<Arc<RenderImage>> {
@@ -340,6 +447,8 @@ impl Render for UModelApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let packages = self.packages.clone();
         let objects = self.objects.clone();
+        let bones = self.bones.clone();
+        let selected_bone = self.selected_bone;
 
         div()
             .flex()
@@ -364,11 +473,29 @@ impl Render for UModelApp {
                             .label("Search")
                             .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
                     )
-                    .child(Label::new(self.status.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(self.status.clone())),
+                    )
                     .child(
                         Button::new("rotate")
                             .label("Rotate")
                             .on_click(cx.listener(|this, _, _, cx| this.rerender(cx))),
+                    )
+                    .child(
+                        Button::new("rotate-bone")
+                            .label("Rotate Bone")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rotate_selected_bone(cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-pose")
+                            .label("Reset Pose")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
                     ),
             )
             .child(
@@ -419,26 +546,90 @@ impl Render for UModelApp {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(280.))
-                            .p_1()
+                            .w(px(310.))
                             .border_l_1()
                             .border_color(rgb(0x30343a))
-                            .overflow_y_scrollbar()
-                            .children(objects.into_iter().enumerate().map(|(i, (name, class))| {
-                                let is_mesh = class.contains("Mesh");
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("obj-{i}")))
-                                    .px_2()
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0x262a30)))
-                                    .child(Label::new(format!("{name}  [{class}]")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_mesh {
-                                            this.load_mesh(i, cx);
-                                        }
-                                    }))
-                            })),
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p_1()
+                                    .child(Label::new(format!("Objects ({})", objects.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scrollbar()
+                                            .children(objects.into_iter().enumerate().map(
+                                                |(i, (name, class))| {
+                                                    let is_mesh = class.contains("Mesh");
+                                                    div()
+                                                        .id(SharedString::from(format!("obj-{i}")))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgb(0x262a30)))
+                                                        .child(Label::new(format!(
+                                                            "{name}  [{class}]"
+                                                        )))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if is_mesh {
+                                                                this.load_mesh(i, cx);
+                                                            }
+                                                        }))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .h(px(280.))
+                                    .border_t_1()
+                                    .border_color(rgb(0x30343a))
+                                    .p_1()
+                                    .child(Label::new(format!("Skeleton ({})", bones.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scrollbar()
+                                            .children(bones.into_iter().enumerate().map(
+                                                |(i, bone)| {
+                                                    let selected = selected_bone == Some(i);
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "bone-{i}"
+                                                        )))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .cursor_pointer()
+                                                        .bg(if selected {
+                                                            rgb(0x333b47)
+                                                        } else {
+                                                            rgb(0x18191b)
+                                                        })
+                                                        .hover(|style| style.bg(rgb(0x262a30)))
+                                                        .child(Label::new(format!(
+                                                            "{}  (parent {})",
+                                                            bone.name, bone.parent_index
+                                                        )))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.select_bone(i, cx)
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                            ),
                     ),
             )
     }

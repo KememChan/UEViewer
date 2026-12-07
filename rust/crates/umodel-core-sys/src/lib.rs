@@ -64,8 +64,26 @@ pub struct UModelMeshData {
     pub normals: *const f32,
     pub uvs: *const f32,
     pub indices: *const u32,
+    pub bone_indices: *const i16,
+    pub bone_weights: *const u8,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+}
+
+#[repr(C)]
+pub struct UModelBone {
+    pub name: *const c_char,
+    pub parent_index: c_int,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct BoneInfo {
+    pub name: String,
+    pub parent_index: i32,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
 }
 
 pub struct MeshData {
@@ -73,6 +91,8 @@ pub struct MeshData {
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
+    pub bone_indices: Vec<[u16; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }
@@ -98,6 +118,8 @@ unsafe extern "C" {
     pub fn umodel_get_materials(session: *mut UModelSession, object_index: c_int, lod: c_int) -> *const UModelMaterialInfo;
     pub fn umodel_get_material_texture(session: *mut UModelSession, object_index: c_int, lod: c_int, material_index: c_int, slot: c_int, out: *mut UModelTextureData) -> c_int;
     pub fn umodel_release_texture_data(data: *mut UModelTextureData);
+    pub fn umodel_get_bone_count(session: *mut UModelSession, object_index: c_int) -> c_int;
+    pub fn umodel_get_bones(session: *mut UModelSession, object_index: c_int) -> *const UModelBone;
     pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
     pub fn umodel_get_object_count(session: *mut UModelSession) -> c_int;
@@ -186,6 +208,8 @@ impl Session {
             normals: std::ptr::null(),
             uvs: std::ptr::null(),
             indices: std::ptr::null(),
+            bone_indices: std::ptr::null(),
+            bone_weights: std::ptr::null(),
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
         };
@@ -207,6 +231,22 @@ impl Session {
             .map(|c| [c[0], c[1]])
             .collect();
         let indices = unsafe { std::slice::from_raw_parts(raw.indices, raw.index_count as usize) }.to_vec();
+        let bone_indices = if !raw.bone_indices.is_null() {
+            unsafe { std::slice::from_raw_parts(raw.bone_indices, n * 4) }
+                .chunks_exact(4)
+                .map(|c| [c[0].max(0) as u16, c[1].max(0) as u16, c[2].max(0) as u16, c[3].max(0) as u16])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bone_weights = if !raw.bone_weights.is_null() {
+            unsafe { std::slice::from_raw_parts(raw.bone_weights, n * 4) }
+                .chunks_exact(4)
+                .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0])
+                .collect()
+        } else {
+            Vec::new()
+        };
         let bounds_min = raw.bounds_min;
         let bounds_max = raw.bounds_max;
         unsafe { umodel_release_mesh_data(&mut raw) };
@@ -215,6 +255,8 @@ impl Session {
             normals,
             uvs,
             indices,
+            bone_indices,
+            bone_weights,
             bounds_min,
             bounds_max,
         })
@@ -300,6 +342,29 @@ impl Session {
             height,
             rgba,
         })
+    }
+
+
+    pub fn bones(&self, object_index: i32) -> Vec<BoneInfo> {
+        let count = unsafe { umodel_get_bone_count(self.raw, object_index) }.max(0) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let ptr = unsafe { umodel_get_bones(self.raw, object_index) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, count) };
+        raw.iter()
+            .map(|bone| BoneInfo {
+                name: unsafe { CStr::from_ptr(bone.name) }
+                    .to_string_lossy()
+                    .into_owned(),
+                parent_index: bone.parent_index,
+                position: bone.position,
+                orientation: bone.orientation,
+            })
+            .collect()
     }
 
     pub fn object_count(&self) -> i32 {

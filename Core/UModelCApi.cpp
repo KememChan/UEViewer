@@ -25,6 +25,8 @@ struct UModelSession
 	TArray<float> MeshNormals;
 	TArray<float> MeshUVs;
 	TArray<uint32> MeshIndices;
+	TArray<int16> MeshBoneIndices;
+	TArray<uint8> MeshBoneWeights;
 	TArray<FString> PackageNames;
 	TArray<FString> PackagePaths;
 	TArray<const char*> PackageNamePtrs;
@@ -35,6 +37,8 @@ struct UModelSession
 	TArray<FString> MaterialClassNames;
 	TArray<FString> MaterialDiffuseNames;
 	TArray<uint8> TextureRGBA;
+	TArray<UModelBone> Bones;
+	TArray<FString> BoneNames;
 };
 
 
@@ -283,7 +287,7 @@ int umodel_load_package(UModelSession* session, const char* path)
 
 static const UObject* GetObject(UModelSession* session, int index);
 
-static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const CMeshVertex* verts, int stride, int lodIndex, UModelMeshData* out)
+static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const CMeshVertex* verts, int stride, int lodIndex, UModelMeshData* out, bool skeletal)
 {
 	if (!session || !out || !verts || lod.NumVerts <= 0)
 		return false;
@@ -291,6 +295,8 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 	session->MeshPositions.Empty(lod.NumVerts * 3);
 	session->MeshNormals.Empty(lod.NumVerts * 3);
 	session->MeshUVs.Empty(lod.NumVerts * 2);
+	session->MeshBoneIndices.Empty(lod.NumVerts * 4);
+	session->MeshBoneWeights.Empty(lod.NumVerts * 4);
 
 	int totalIndices = 0;
 	for (const CMeshSection& section : lod.Sections)
@@ -322,6 +328,28 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 
 		session->MeshUVs.Add(v->UV.U);
 		session->MeshUVs.Add(v->UV.V);
+
+		if (skeletal)
+		{
+			const CSkelMeshVertex* sv = (const CSkelMeshVertex*)v;
+			uint32 packed = sv->PackedWeights;
+			for (int j = 0; j < 4; j++)
+			{
+				int16 bone = sv->Bone[j];
+				session->MeshBoneIndices.Add(bone < 0 ? 0 : bone);
+				session->MeshBoneWeights.Add((packed >> (j * 8)) & 0xFF);
+			}
+		}
+		else
+		{
+			session->MeshBoneIndices.Add(0);
+			session->MeshBoneWeights.Add(255);
+			for (int j = 1; j < 4; j++)
+			{
+				session->MeshBoneIndices.Add(0);
+				session->MeshBoneWeights.Add(0);
+			}
+		}
 	}
 
 	for (const CMeshSection& section : lod.Sections)
@@ -338,6 +366,8 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 	out->normals = session->MeshNormals.GetData();
 	out->uvs = session->MeshUVs.GetData();
 	out->indices = session->MeshIndices.GetData();
+	out->bone_indices = session->MeshBoneIndices.GetData();
+	out->bone_weights = session->MeshBoneWeights.GetData();
 	out->bounds_min[0] = minX; out->bounds_min[1] = minY; out->bounds_min[2] = minZ;
 	out->bounds_max[0] = maxX; out->bounds_max[1] = maxY; out->bounds_max[2] = maxZ;
 	return true;
@@ -361,7 +391,7 @@ int umodel_get_mesh_data(UModelSession* session, int object_index, int lodIndex,
 				return 0;
 			}
 			const CSkelMeshLod& lod = converted->Lods[lodIndex];
-			return FillMeshData(session, lod, (const CMeshVertex*)lod.Verts, sizeof(CSkelMeshVertex), lodIndex, out) ? 1 : 0;
+			return FillMeshData(session, lod, (const CMeshVertex*)lod.Verts, sizeof(CSkelMeshVertex), lodIndex, out, true) ? 1 : 0;
 		}
 		if (obj->IsA("StaticMesh4"))
 		{
@@ -373,7 +403,7 @@ int umodel_get_mesh_data(UModelSession* session, int object_index, int lodIndex,
 				return 0;
 			}
 			const CStaticMeshLod& lod = converted->Lods[lodIndex];
-			return FillMeshData(session, lod, (const CMeshVertex*)lod.Verts, sizeof(CStaticMeshVertex), lodIndex, out) ? 1 : 0;
+			return FillMeshData(session, lod, (const CMeshVertex*)lod.Verts, sizeof(CStaticMeshVertex), lodIndex, out, false) ? 1 : 0;
 		}
 		session->LastError = "object is not a mesh";
 	} CATCH {
@@ -672,6 +702,56 @@ void umodel_release_texture_data(UModelTextureData* data)
 	if (!data) return;
 	memset(data, 0, sizeof(*data));
 }
+
+//-----------------------------------------------------------------------------
+// Skeleton
+//-----------------------------------------------------------------------------
+
+static const CSkeletalMesh* GetSkeletalMesh(UModelSession* session, int object_index)
+{
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj || !obj->IsA("SkeletalMesh4")) return NULL;
+	const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+	return mesh->ConvertedMesh;
+}
+
+int umodel_get_bone_count(UModelSession* session, int object_index)
+{
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	return mesh ? mesh->RefSkeleton.Num() : 0;
+}
+
+const UModelBone* umodel_get_bones(UModelSession* session, int object_index)
+{
+	if (!session) return NULL;
+	session->Bones.Empty();
+	session->BoneNames.Empty();
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!mesh) return NULL;
+
+	for (int i = 0; i < mesh->RefSkeleton.Num(); i++)
+	{
+		const CSkelMeshBone& bone = mesh->RefSkeleton[i];
+		session->BoneNames.Add(*bone.Name);
+	}
+	for (int i = 0; i < mesh->RefSkeleton.Num(); i++)
+	{
+		const CSkelMeshBone& bone = mesh->RefSkeleton[i];
+		UModelBone info;
+		info.name = *session->BoneNames[i];
+		info.parent_index = bone.ParentIndex;
+		info.position[0] = bone.Position.v[0];
+		info.position[1] = bone.Position.v[1];
+		info.position[2] = bone.Position.v[2];
+		info.orientation[0] = bone.Orientation.X;
+		info.orientation[1] = bone.Orientation.Y;
+		info.orientation[2] = bone.Orientation.Z;
+		info.orientation[3] = bone.Orientation.W;
+		session->Bones.Add(info);
+	}
+	return session->Bones.GetData();
+}
+
 
 
 int umodel_get_object_count(UModelSession* session)

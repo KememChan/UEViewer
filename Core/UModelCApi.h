@@ -27,9 +27,19 @@ typedef struct UModelMeshData
 	const float* normals;     // 3 floats per vertex
 	const float* uvs;         // 2 floats per vertex
 	const uint32_t* indices;  // 3 uint32 per triangle
+	const int16_t* bone_indices; // 4 per vertex (skeletal meshes)
+	const uint8_t* bone_weights; // 4 per vertex, 0..255 (skeletal meshes)
 	float        bounds_min[3];
 	float        bounds_max[3];
 } UModelMeshData;
+
+typedef struct UModelBone
+{
+	const char* name;
+	int         parent_index;
+	float       position[3];
+	float       orientation[4]; // x, y, z, w
+} UModelBone;
 
 typedef struct UModelPackageList
 {
@@ -88,6 +98,9 @@ const UModelMaterialInfo* umodel_get_materials(UModelSession* session, int objec
 // buffer is owned by the session and stays valid until the next texture call.
 int umodel_get_material_texture(UModelSession* session, int object_index, int lod, int material_index, int slot, UModelTextureData* out);
 void umodel_release_texture_data(UModelTextureData* data);
+
+int umodel_get_bone_count(UModelSession* session, int object_index);
+const UModelBone* umodel_get_bones(UModelSession* session, int object_index);
 
 int umodel_get_object_count(UModelSession* session);
 const char* umodel_get_object_name(UModelSession* session, int index);
