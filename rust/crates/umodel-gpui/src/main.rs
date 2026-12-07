@@ -14,6 +14,12 @@ use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTe
 const VIEWPORT_WIDTH: u32 = 1100;
 const VIEWPORT_HEIGHT: u32 = 700;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Orbit,
+    Pan,
+}
+
 struct LoadedState {
     session: Session,
     packages: Vec<(String, String)>,
@@ -26,7 +32,7 @@ struct UModelApp {
     renderer: ViewportRenderer,
     image: Arc<RenderImage>,
     camera: OrbitCamera,
-    dragging: bool,
+    drag_mode: Option<DragMode>,
     last_mouse: Option<(f32, f32)>,
     frame: u64,
     status: String,
@@ -59,7 +65,7 @@ impl UModelApp {
             renderer,
             image,
             camera,
-            dragging: false,
+            drag_mode: None,
             last_mouse: None,
             frame: 0,
             status: "Scanning game files…".to_string(),
@@ -523,6 +529,12 @@ impl UModelApp {
         cx.notify();
     }
 
+    fn reset_camera(&mut self, cx: &mut Context<Self>) {
+        self.camera = self.renderer.default_camera();
+        self.status = "Camera reset".to_string();
+        self.redraw(cx);
+    }
+
     fn reset_pose(&mut self, cx: &mut Context<Self>) {
         for rotation in &mut self.bone_pose {
             *rotation = Quat::IDENTITY;
@@ -547,6 +559,20 @@ impl UModelApp {
         }
         cx.notify();
     }
+}
+
+fn pan_camera(camera: &mut OrbitCamera, dx: f32, dy: f32) {
+    let cos_pitch = camera.pitch.cos();
+    let forward = Vec3::new(
+        -cos_pitch * camera.yaw.cos(),
+        -cos_pitch * camera.yaw.sin(),
+        -camera.pitch.sin(),
+    );
+    let right = forward.cross(Vec3::Z).normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+    let scale = camera.distance * 0.0015;
+    camera.target -= right * (dx * scale);
+    camera.target += up * (dy * scale);
 }
 
 fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
@@ -703,6 +729,11 @@ impl Render for UModelApp {
                             .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
                     )
                     .child(
+                        Button::new("reset-camera")
+                            .label("Reset Cam")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
+                    )
+                    .child(
                         Button::new("clear-morph")
                             .label("Clear Morph")
                             .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
@@ -753,7 +784,17 @@ impl Render for UModelApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, _| {
-                                    this.dragging = true;
+                                    this.drag_mode = Some(DragMode::Orbit);
+                                    this.last_mouse = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    ));
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    this.drag_mode = Some(DragMode::Pan);
                                     this.last_mouse = Some((
                                         f32::from(event.position.x),
                                         f32::from(event.position.y),
@@ -761,11 +802,15 @@ impl Render for UModelApp {
                                 }),
                             )
                             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                                if !this.dragging {
+                                let Some(mode) = this.drag_mode else {
                                     return;
-                                }
-                                if event.pressed_button != Some(MouseButton::Left) {
-                                    this.dragging = false;
+                                };
+                                let expected = match mode {
+                                    DragMode::Orbit => MouseButton::Left,
+                                    DragMode::Pan => MouseButton::Right,
+                                };
+                                if event.pressed_button != Some(expected) {
+                                    this.drag_mode = None;
                                     this.last_mouse = None;
                                     return;
                                 }
@@ -774,9 +819,14 @@ impl Render for UModelApp {
                                 if let Some(last) = this.last_mouse {
                                     let dx = position.0 - last.0;
                                     let dy = position.1 - last.1;
-                                    this.camera.yaw -= dx * 0.01;
-                                    this.camera.pitch =
-                                        (this.camera.pitch + dy * 0.01).clamp(-1.45, 1.45);
+                                    match mode {
+                                        DragMode::Orbit => {
+                                            this.camera.yaw -= dx * 0.01;
+                                            this.camera.pitch =
+                                                (this.camera.pitch + dy * 0.01).clamp(-1.45, 1.45);
+                                        }
+                                        DragMode::Pan => pan_camera(&mut this.camera, dx, dy),
+                                    }
                                     this.redraw(cx);
                                 }
                                 this.last_mouse = Some(position);
@@ -784,7 +834,14 @@ impl Render for UModelApp {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, _| {
-                                    this.dragging = false;
+                                    this.drag_mode = None;
+                                    this.last_mouse = None;
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, _| {
+                                    this.drag_mode = None;
                                     this.last_mouse = None;
                                 }),
                             )

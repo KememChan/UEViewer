@@ -48,6 +48,7 @@ pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    pub target: Vec3,
 }
 
 impl Default for OrbitCamera {
@@ -56,6 +57,7 @@ impl Default for OrbitCamera {
             yaw: 1.816,
             pitch: 0.16,
             distance: 2.5,
+            target: Vec3::ZERO,
         }
     }
 }
@@ -277,6 +279,7 @@ impl ViewportRenderer {
             yaw: 1.816,
             pitch: 0.16,
             distance: self.radius * 2.5,
+            target: self.center,
         }
     }
 
@@ -475,13 +478,14 @@ impl ViewportRenderer {
             (camera.distance * 100.0).max(1.0),
         );
         let cos_pitch = camera.pitch.cos();
-        let eye = self.center
+        let target = camera.target;
+        let eye = target
             + Vec3::new(
                 camera.distance * cos_pitch * camera.yaw.cos(),
                 camera.distance * cos_pitch * camera.yaw.sin(),
                 camera.distance * camera.pitch.sin(),
             );
-        let view = Mat4::look_at_rh(eye, self.center, Vec3::Z);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Z);
         let model = Mat4::IDENTITY;
         let view_proj = proj * view;
         let mut bones = [Mat4::IDENTITY.to_cols_array_2d(); MAX_BONES];
