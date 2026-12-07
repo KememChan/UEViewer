@@ -23,6 +23,10 @@ struct UModelSession
 	TArray<float> MeshNormals;
 	TArray<float> MeshUVs;
 	TArray<uint32> MeshIndices;
+	TArray<FString> PackageNames;
+	TArray<FString> PackagePaths;
+	TArray<const char*> PackageNamePtrs;
+	TArray<const char*> PackagePathPtrs;
 };
 
 
@@ -375,6 +379,51 @@ void umodel_release_mesh_data(UModelMeshData* data)
 {
 	if (!data) return;
 	memset(data, 0, sizeof(*data));
+}
+
+int umodel_find_packages(UModelSession* session, const char* pattern, UModelPackageList* out)
+{
+	if (!session || !out) return 0;
+	memset(out, 0, sizeof(*out));
+	if (!pattern) pattern = "";
+	char wildcard[512];
+	if (strchr(pattern, '*') || strchr(pattern, '?'))
+		appStrncpyz(wildcard, pattern, ARRAY_COUNT(wildcard));
+	else
+		appSprintf(ARRAY_ARG(wildcard), "*%s*", pattern);
+
+	TArray<const CGameFileInfo*> files;
+	appFindGameFiles(wildcard, files);
+	session->PackageNames.Empty();
+	session->PackagePaths.Empty();
+	session->PackageNamePtrs.Empty();
+	session->PackagePathPtrs.Empty();
+	for (const CGameFileInfo* file : files)
+	{
+		if (!file->IsPackage()) continue;
+		FString path = file->GetRelativeName();
+		const char* p = *path;
+		const char* shortName = strrchr(p, '/');
+		shortName = shortName ? shortName + 1 : p;
+		session->PackageNames.Add(shortName);
+		session->PackagePaths.Add(path);
+		if (session->PackageNames.Num() >= 500) break;
+	}
+	for (int i = 0; i < session->PackageNames.Num(); i++)
+	{
+		session->PackageNamePtrs.Add(*session->PackageNames[i]);
+		session->PackagePathPtrs.Add(*session->PackagePaths[i]);
+	}
+	out->count = session->PackageNames.Num();
+	out->names = session->PackageNamePtrs.GetData();
+	out->paths = session->PackagePathPtrs.GetData();
+	return out->count;
+}
+
+void umodel_release_package_list(UModelPackageList* list)
+{
+	if (!list) return;
+	memset(list, 0, sizeof(*list));
 }
 
 int umodel_get_object_count(UModelSession* session)

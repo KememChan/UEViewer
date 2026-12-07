@@ -64,8 +64,9 @@ Override them with:
 
 ## Current status
 
-- GPUI Kit shell with a wgpu-rendered mesh viewport (CPU readback path).
-- C ABI exposes game scan, package load, object enumeration, and mesh
+- GPUI Kit shell with a package search/list, object list, and a wgpu-rendered
+  mesh viewport (CPU readback path).
+- C ABI exposes game scan, package search/load, object enumeration, and mesh
   position/normal/UV/index extraction.
-- Next: true zero-copy GPUI interop, package browser, settings, materials,
-  animations, export dialogs, and full parity with the ImGui frontend.
+- Next: true zero-copy GPUI interop, settings, materials, animations, export
+  dialogs, and full parity with the ImGui frontend.

@@ -31,6 +31,13 @@ typedef struct UModelMeshData
 	float        bounds_max[3];
 } UModelMeshData;
 
+typedef struct UModelPackageList
+{
+	int          count;
+	const char** names;
+	const char** paths;
+} UModelPackageList;
+
 UModelSession* umodel_session_create(void);
 void           umodel_session_destroy(UModelSession* session);
 
@@ -43,6 +50,9 @@ int umodel_load_package(UModelSession* session, const char* path);
 
 int umodel_get_mesh_data(UModelSession* session, int object_index, int lod, UModelMeshData* out);
 void umodel_release_mesh_data(UModelMeshData* data);
+
+int umodel_find_packages(UModelSession* session, const char* pattern, UModelPackageList* out);
+void umodel_release_package_list(UModelPackageList* list);
 
 int umodel_get_object_count(UModelSession* session);
 const char* umodel_get_object_name(UModelSession* session, int index);

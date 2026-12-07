@@ -1,6 +1,18 @@
 use std::ffi::{c_char, c_int, CStr, CString};
 
 #[repr(C)]
+pub struct UModelPackageList {
+    pub count: c_int,
+    pub names: *const *const c_char,
+    pub paths: *const *const c_char,
+}
+
+pub struct PackageList {
+    pub names: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+#[repr(C)]
 pub struct UModelMeshData {
     pub vertex_count: c_int,
     pub index_count: c_int,
@@ -35,6 +47,8 @@ unsafe extern "C" {
     pub fn umodel_set_game_override(session: *mut UModelSession, game: c_int) -> c_int;
     pub fn umodel_set_root(session: *mut UModelSession, path: *const c_char) -> c_int;
     pub fn umodel_load_package(session: *mut UModelSession, path: *const c_char) -> c_int;
+    pub fn umodel_find_packages(session: *mut UModelSession, pattern: *const c_char, out: *mut UModelPackageList) -> c_int;
+    pub fn umodel_release_package_list(list: *mut UModelPackageList);
     pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
     pub fn umodel_get_object_count(session: *mut UModelSession) -> c_int;
@@ -84,6 +98,28 @@ impl Session {
             Some(path) => unsafe { umodel_load_package(self.raw, path.as_ptr()) != 0 },
             None => false,
         }
+    }
+
+    pub fn find_packages(&self, pattern: &str) -> PackageList {
+        let pattern = CString::new(pattern).unwrap_or_default();
+        let mut raw = UModelPackageList {
+            count: 0,
+            names: std::ptr::null(),
+            paths: std::ptr::null(),
+        };
+        let count = unsafe { umodel_find_packages(self.raw, pattern.as_ptr(), &mut raw) }.max(0) as usize;
+        let mut names = Vec::with_capacity(count);
+        let mut paths = Vec::with_capacity(count);
+        for i in 0..count {
+            unsafe {
+                let name = *raw.names.add(i);
+                let path = *raw.paths.add(i);
+                names.push(CStr::from_ptr(name).to_string_lossy().into_owned());
+                paths.push(CStr::from_ptr(path).to_string_lossy().into_owned());
+            }
+        }
+        unsafe { umodel_release_package_list(&mut raw) };
+        PackageList { names, paths }
     }
 
     pub fn mesh_data(&self, object_index: i32, lod: i32) -> Option<MeshData> {
