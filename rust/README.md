@@ -75,6 +75,8 @@ Override them with:
   mesh viewport (CPU readback path).
 - Startup loading and package loads run on a background thread; the window
   stays interactive while the game is scanned or a package is loaded.
+- Settings lets you edit the game root, default package, and package search
+  without environment variables. Apply re-scans and reloads in the background.
 - C ABI exposes game scan, package search/load, object enumeration, mesh
   position/normal/UV/index extraction, bone influences, skeletons, mesh
   sections, material info, and diffuse texture decoding (RGBA8).

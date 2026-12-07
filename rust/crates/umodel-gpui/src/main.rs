@@ -49,6 +49,10 @@ struct UModelApp {
     morph_names: Vec<String>,
     active_morphs: Vec<usize>,
     materials: Vec<MaterialInfo>,
+    show_settings: bool,
+    settings_root: Entity<InputState>,
+    settings_package: Entity<InputState>,
+    settings_search: Entity<InputState>,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
@@ -60,8 +64,16 @@ impl UModelApp {
         renderer.clear();
         let camera = renderer.default_camera();
         let image = render_image(&mut renderer, camera)?;
+        let root_text = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
+            r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
+        });
+        let package_text =
+            std::env::var("UMODEL_PACKAGE").unwrap_or_else(|_| "R2T1LiliMd10011".to_string());
         let query_text = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
-        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_text));
+        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_text.clone()));
+        let settings_root = cx.new(|cx| InputState::new(window, cx).default_value(root_text));
+        let settings_package = cx.new(|cx| InputState::new(window, cx).default_value(package_text));
+        let settings_search = cx.new(|cx| InputState::new(window, cx).default_value(query_text));
         Ok(Self {
             renderer,
             image,
@@ -83,6 +95,10 @@ impl UModelApp {
             morph_names: Vec::new(),
             active_morphs: Vec::new(),
             materials: Vec::new(),
+            show_settings: false,
+            settings_root,
+            settings_package,
+            settings_search,
             current_mesh: None,
             export_dir: std::env::var("UMODEL_EXPORT_DIR")
                 .unwrap_or_else(|_| "exported".to_string()),
@@ -532,6 +548,97 @@ impl UModelApp {
         cx.notify();
     }
 
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let root = self.settings_root.read(cx).value().trim().to_string();
+        let package = self.settings_package.read(cx).value().trim().to_string();
+        let search = self.settings_search.read(cx).value().trim().to_string();
+        if root.is_empty() {
+            self.status = "Game root cannot be empty".to_string();
+            cx.notify();
+            return;
+        }
+        let package = if package.is_empty() {
+            "R2T1LiliMd10011".to_string()
+        } else {
+            package
+        };
+        let search = if search.is_empty() {
+            "R2T1Lili".to_string()
+        } else {
+            search
+        };
+        self.show_settings = false;
+        let previous = self.session.take();
+        self.loading = true;
+        self.status = format!("Scanning {root}…");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(previous) = previous {
+                        previous.clear_objects();
+                        drop(previous);
+                    }
+                    load_workspace(&root, &package, &search)
+                })
+                .await;
+            this.update(cx, |this, cx| this.apply_loaded(loaded, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w(px(560.))
+                    .p_4()
+                    .bg(rgb(0x20242a))
+                    .border_1()
+                    .border_color(rgb(0x3a4048))
+                    .child(Label::new("Workspace settings"))
+                    .child(Label::new("Game root"))
+                    .child(Input::new(&self.settings_root).w_full())
+                    .child(Label::new("Package"))
+                    .child(Input::new(&self.settings_package).w_full())
+                    .child(Label::new("Package search"))
+                    .child(Input::new(&self.settings_search).w_full())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("settings-cancel").label("Cancel").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_settings = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                Button::new("settings-apply")
+                                    .primary()
+                                    .label("Apply")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.apply_settings(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn reset_camera(&mut self, cx: &mut Context<Self>) {
         self.camera = self.renderer.default_camera();
         self.status = "Camera reset".to_string();
@@ -622,7 +729,11 @@ fn load_default() -> LoadedState {
         r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
     });
     let package = std::env::var("UMODEL_PACKAGE").unwrap_or_else(|_| "R2T1LiliMd10011".to_string());
+    let search = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
+    load_workspace(&root, &package, &search)
+}
 
+fn load_workspace(root: &str, package: &str, search: &str) -> LoadedState {
     let session = Session::new().expect("core session");
     session.set_game_override(16777634); // GAME_WutheringWaves
     println!("Scanning {root}");
@@ -637,8 +748,7 @@ fn load_default() -> LoadedState {
         };
     }
 
-    let search = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
-    let found = session.find_packages(&search);
+    let found = session.find_packages(search);
     let packages: Vec<(String, String)> = found
         .names
         .into_iter()
@@ -687,7 +797,8 @@ impl Render for UModelApp {
         let active_morphs = self.active_morphs.clone();
         let materials = self.materials.clone();
 
-        div()
+        let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -746,6 +857,14 @@ impl Render for UModelApp {
                         Button::new("export")
                             .label("Export")
                             .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .label("Settings")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_settings = true;
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
@@ -1010,7 +1129,11 @@ impl Render for UModelApp {
                                     ),
                             ),
                     ),
-            )
+            );
+        if self.show_settings {
+            root = root.child(self.render_settings(cx));
+        }
+        root
     }
 }
 
