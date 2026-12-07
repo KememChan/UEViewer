@@ -8,7 +8,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use umodel_core_sys::{BoneInfo, MeshData, Session};
+use umodel_core_sys::{BoneInfo, MaterialInfo, MeshData, Session};
 use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
@@ -48,6 +48,7 @@ struct UModelApp {
     mesh_sections: Vec<ViewportSection>,
     morph_names: Vec<String>,
     active_morphs: Vec<usize>,
+    materials: Vec<MaterialInfo>,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
@@ -81,6 +82,7 @@ impl UModelApp {
             mesh_sections: Vec::new(),
             morph_names: Vec::new(),
             active_morphs: Vec::new(),
+            materials: Vec::new(),
             current_mesh: None,
             export_dir: std::env::var("UMODEL_EXPORT_DIR")
                 .unwrap_or_else(|_| "exported".to_string()),
@@ -277,6 +279,7 @@ impl UModelApp {
         self.mesh_sections = sections.clone();
         self.morph_names = morph_names;
         self.active_morphs.clear();
+        self.materials = materials.clone();
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
         self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
@@ -682,6 +685,7 @@ impl Render for UModelApp {
         let selected_bone = self.selected_bone;
         let morph_names = self.morph_names.clone();
         let active_morphs = self.active_morphs.clone();
+        let materials = self.materials.clone();
 
         div()
             .flex()
@@ -964,6 +968,43 @@ impl Render for UModelApp {
                                                                 this.select_bone(i, cx)
                                                             },
                                                         ))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .h(px(170.))
+                                    .border_t_1()
+                                    .border_color(rgb(0x30343a))
+                                    .p_1()
+                                    .child(Label::new(format!("Materials ({})", materials.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scrollbar()
+                                            .children(materials.into_iter().enumerate().map(
+                                                |(i, material)| {
+                                                    let diffuse =
+                                                        if material.diffuse_name.is_empty() {
+                                                            "(no diffuse)".to_string()
+                                                        } else {
+                                                            material.diffuse_name.clone()
+                                                        };
+                                                    div()
+                                                        .id(SharedString::from(format!("mat-{i}")))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .child(Label::new(format!(
+                                                            "{i}: {}  [{class}]  -> {diffuse}",
+                                                            material.name,
+                                                            class = material.class_name
+                                                        )))
                                                 },
                                             )),
                                     ),

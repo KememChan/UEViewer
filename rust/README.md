@@ -80,6 +80,8 @@ Override them with:
   sections, material info, and diffuse texture decoding (RGBA8).
 - The viewport draws one textured sub-draw per mesh section. Textures that
   cannot be resolved stay on a neutral fallback material.
+- The Materials panel lists each mesh section's material class and detected
+  diffuse texture, which makes unresolved texture references easy to spot.
 - Camera controls: left-drag to orbit, right-drag to pan, scroll to zoom.
   Reset Cam re-frames the mesh; Rotate does a fixed turntable step.
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
