@@ -10,6 +10,7 @@
 #include "TypeConvert.h"
 #include "UnrealMaterial/UnMaterial.h"
 #include "UnrealMaterial/UnMaterial3.h"
+#include "Exporters/Exporters.h"
 #include "UModelCApi.h"
 
 #if _WIN32
@@ -719,6 +720,63 @@ int umodel_get_bone_count(UModelSession* session, int object_index)
 {
 	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
 	return mesh ? mesh->RefSkeleton.Num() : 0;
+}
+
+
+int umodel_export_mesh(UModelSession* session, int object_index, const char* directory)
+{
+	if (!session || !directory || !*directory)
+	{
+		if (session) session->LastError = "empty export directory";
+		return 0;
+	}
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj)
+		return 0;
+
+	appSetBaseExportDirectory(directory);
+	BeginExport(false);
+	int result = 0;
+	TRY {
+		if (obj->IsA("SkeletalMesh4"))
+		{
+			const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+			if (mesh->ConvertedMesh)
+			{
+				ExportSkeletalMeshUEModel(mesh->ConvertedMesh);
+				result = 1;
+			}
+			else
+			{
+				session->LastError = "skeletal mesh has no converted data";
+			}
+		}
+		else if (obj->IsA("StaticMesh4"))
+		{
+			const UStaticMesh4* mesh = static_cast<const UStaticMesh4*>(obj);
+			if (mesh->ConvertedMesh)
+			{
+				ExportStaticMeshUEModel(mesh->ConvertedMesh);
+				result = 1;
+			}
+			else
+			{
+				session->LastError = "static mesh has no converted data";
+			}
+		}
+		else
+		{
+			session->LastError = "object is not a mesh";
+		}
+	} CATCH {
+		session->LastError = "exception while exporting mesh";
+		if (GError.HasError()) GError.Reset();
+		result = 0;
+	}
+	EndExport(false);
+	if (result)
+		session->LastError.Empty();
+	return result;
 }
 
 const UModelBone* umodel_get_bones(UModelSession* session, int object_index)

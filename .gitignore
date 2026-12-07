@@ -80,3 +80,6 @@ umodel.exe
 rust/target/
 rust/viewport.png
 Core/umodel_core.lib
+
+# Local mesh exports
+exported/

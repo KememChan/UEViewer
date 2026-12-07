@@ -102,6 +102,10 @@ void umodel_release_texture_data(UModelTextureData* data);
 int umodel_get_bone_count(UModelSession* session, int object_index);
 const UModelBone* umodel_get_bones(UModelSession* session, int object_index);
 
+// Export a mesh as .uemodel (plus materials/textures when supported). The
+// directory is created if needed. Returns 1 on success.
+int umodel_export_mesh(UModelSession* session, int object_index, const char* directory);
+
 int umodel_get_object_count(UModelSession* session);
 const char* umodel_get_object_name(UModelSession* session, int index);
 const char* umodel_get_object_class(UModelSession* session, int index);

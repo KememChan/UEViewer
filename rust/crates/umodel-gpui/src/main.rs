@@ -36,6 +36,8 @@ struct UModelApp {
     bone_ref_world: Vec<Mat4>,
     bone_pose: Vec<Quat>, // extra local rotation applied on top of the ref pose
     selected_bone: Option<usize>,
+    current_mesh: Option<usize>,
+    export_dir: String,
     loading: bool,
 }
 
@@ -61,6 +63,9 @@ impl UModelApp {
             bone_ref_world: Vec::new(),
             bone_pose: Vec::new(),
             selected_bone: None,
+            current_mesh: None,
+            export_dir: std::env::var("UMODEL_EXPORT_DIR")
+                .unwrap_or_else(|_| "exported".to_string()),
             loading: true,
         })
     }
@@ -140,6 +145,7 @@ impl UModelApp {
         match result {
             Ok(objects) => {
                 self.objects = objects;
+                self.current_mesh = None;
                 self.status = format!("{} objects", self.objects.len());
                 let first_mesh = self
                     .objects
@@ -231,6 +237,7 @@ impl UModelApp {
             }
         };
 
+        self.current_mesh = Some(object_index);
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
         self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
@@ -314,6 +321,37 @@ impl UModelApp {
             self.status = format!("Rotated {} by 20 degrees", bone.name);
         }
         self.apply_pose(cx);
+    }
+
+    fn export_mesh(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.current_mesh else {
+            self.status = "Load a mesh before exporting".to_string();
+            cx.notify();
+            return;
+        };
+        let directory = self.export_dir.clone();
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            self.status = format!("Export directory failed: {error}");
+            cx.notify();
+            return;
+        }
+        let exported = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            session.export_mesh(index as i32, &directory)
+        };
+        if exported {
+            self.status = format!("Exported mesh to {directory}");
+        } else {
+            let error = self
+                .session
+                .as_ref()
+                .map(|session| session.last_error())
+                .unwrap_or_default();
+            self.status = format!("Export failed: {error}");
+        }
+        cx.notify();
     }
 
     fn reset_pose(&mut self, cx: &mut Context<Self>) {
@@ -496,6 +534,11 @@ impl Render for UModelApp {
                         Button::new("reset-pose")
                             .label("Reset Pose")
                             .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
+                    )
+                    .child(
+                        Button::new("export")
+                            .label("Export")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
                     ),
             )
             .child(

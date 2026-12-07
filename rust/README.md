@@ -83,5 +83,19 @@ Override them with:
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   The Lili test mesh has 367 bones.
-- Next: animation playback, morph targets, true zero-copy GPUI interop,
-  settings and export dialogs, and full parity with the ImGui frontend.
+- Export writes the selected mesh as `.uemodel` (and materials when the
+  exporter supports them) through the existing C++ exporter.
+- Next: animation playback, morph targets, true zero-copy GPUI interop, a
+  directory picker for export, and full parity with the ImGui frontend.
+
+## Export
+
+Select a mesh in the object list, then press Export. Files are written under
+`UMODEL_EXPORT_DIR` (default: `exported` in the repository root), using the
+package path from the game:
+
+    exported/Game/Aki/Character/.../R2T1LiliMd10011.uemodel
+
+Set a different directory with:
+
+    $env:UMODEL_EXPORT_DIR = 'D:\UEViewerExports'

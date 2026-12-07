@@ -120,6 +120,7 @@ unsafe extern "C" {
     pub fn umodel_release_texture_data(data: *mut UModelTextureData);
     pub fn umodel_get_bone_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_bones(session: *mut UModelSession, object_index: c_int) -> *const UModelBone;
+    pub fn umodel_export_mesh(session: *mut UModelSession, object_index: c_int, directory: *const c_char) -> c_int;
     pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
     pub fn umodel_get_object_count(session: *mut UModelSession) -> c_int;
@@ -344,6 +345,15 @@ impl Session {
         })
     }
 
+
+
+    pub fn export_mesh(&self, object_index: i32, directory: &str) -> bool {
+        let path = match CString::new(directory) {
+            Ok(path) => path,
+            Err(_) => return false,
+        };
+        unsafe { umodel_export_mesh(self.raw, object_index, path.as_ptr()) != 0 }
+    }
 
     pub fn bones(&self, object_index: i32) -> Vec<BoneInfo> {
         let count = unsafe { umodel_get_bone_count(self.raw, object_index) }.max(0) as usize;
