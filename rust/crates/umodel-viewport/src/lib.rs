@@ -34,6 +34,26 @@ struct Uniforms {
     model: [[f32; 4]; 4],
 }
 
+#[derive(Clone, Debug)]
+pub struct ViewportTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewportSection {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub texture: Option<ViewportTexture>,
+}
+
+struct DrawSection {
+    first_index: u32,
+    index_count: u32,
+    bind_group: usize,
+}
+
 pub struct ViewportRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -42,7 +62,11 @@ pub struct ViewportRenderer {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    default_bind_group: wgpu::BindGroup,
+    section_bind_groups: Vec<wgpu::BindGroup>,
+    draw_sections: Vec<DrawSection>,
     width: u32,
     height: u32,
     color_texture: wgpu::Texture,
@@ -91,25 +115,60 @@ impl ViewportRenderer {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("umodel-viewport bind group layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("umodel-viewport bind group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("umodel-viewport sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
+
+        let default_texture = ViewportTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![201, 207, 215, 255],
+        };
+        let default_bind_group = create_bind_group(
+            &device,
+            &queue,
+            &bind_group_layout,
+            &uniform_buffer,
+            &sampler,
+            &default_texture,
+        )?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("umodel-viewport pipeline layout"),
@@ -163,7 +222,11 @@ impl ViewportRenderer {
             index_buffer,
             index_count,
             uniform_buffer,
-            bind_group,
+            bind_group_layout,
+            sampler,
+            default_bind_group,
+            section_bind_groups: Vec::new(),
+            draw_sections: Vec::new(),
             width,
             height,
             color_texture,
@@ -178,6 +241,15 @@ impl ViewportRenderer {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Stop drawing the mesh while keeping the renderer (and its targets) alive.
+    pub fn clear(&mut self) {
+        self.index_count = 0;
+        self.draw_sections.clear();
+        self.section_bind_groups.clear();
+        self.center = Vec3::ZERO;
+        self.radius = 1.8;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -201,6 +273,23 @@ impl ViewportRenderer {
         normals: &[[f32; 3]],
         uvs: &[[f32; 2]],
         indices: &[u32],
+    ) -> Result<()> {
+        let sections = [ViewportSection {
+            first_index: 0,
+            index_count: indices.len() as u32,
+            texture: None,
+        }];
+        self.set_mesh_sections(positions, normals, uvs, indices, &sections)
+    }
+
+    /// Replace the mesh and draw each section with its own base-colour texture.
+    pub fn set_mesh_sections(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+        sections: &[ViewportSection],
     ) -> Result<()> {
         if positions.is_empty() || indices.is_empty() {
             return Err(anyhow::anyhow!("empty mesh"));
@@ -237,6 +326,39 @@ impl ViewportRenderer {
                 usage: wgpu::BufferUsages::INDEX,
             });
         self.index_count = indices.len() as u32;
+
+        self.section_bind_groups.clear();
+        self.draw_sections.clear();
+        for section in sections {
+            let bind_group = match &section.texture {
+                Some(texture) => {
+                    let bind_group = create_bind_group(
+                        &self.device,
+                        &self.queue,
+                        &self.bind_group_layout,
+                        &self.uniform_buffer,
+                        &self.sampler,
+                        texture,
+                    )?;
+                    self.section_bind_groups.push(bind_group);
+                    self.section_bind_groups.len()
+                }
+                None => 0,
+            };
+            self.draw_sections.push(DrawSection {
+                first_index: section.first_index,
+                index_count: section.index_count,
+                bind_group,
+            });
+        }
+        if self.draw_sections.is_empty() {
+            self.draw_sections.push(DrawSection {
+                first_index: 0,
+                index_count: indices.len() as u32,
+                bind_group: 0,
+            });
+        }
+
         self.center = (min + max) * 0.5;
         let size = (max - min).length();
         self.radius = (size * 0.5).max(0.1);
@@ -245,7 +367,12 @@ impl ViewportRenderer {
 
     fn update_uniforms(&mut self, angle: f32) {
         let aspect = self.width as f32 / self.height as f32;
-        let proj = Mat4::perspective_rh(45.0_f32.to_radians(), aspect, self.radius * 0.01, self.radius * 100.0);
+        let proj = Mat4::perspective_rh(
+            45.0_f32.to_radians(),
+            aspect,
+            self.radius * 0.01,
+            self.radius * 100.0,
+        );
         let eye = self.center
             + Vec3::new(-self.radius * 0.6, self.radius * 2.4, self.radius * 0.40);
         let view = Mat4::look_at_rh(eye, self.center, Vec3::Z);
@@ -256,7 +383,8 @@ impl ViewportRenderer {
             view_proj: view_proj.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
         };
-        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Render one frame and return tightly packed RGBA8 pixels.
@@ -285,7 +413,12 @@ impl ViewportRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.06, b: 0.08, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.06,
+                            b: 0.08,
+                            a: 1.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -302,10 +435,21 @@ impl ViewportRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            for section in &self.draw_sections {
+                if section.index_count == 0 {
+                    continue;
+                }
+                let bind_group = if section.bind_group == 0 {
+                    &self.default_bind_group
+                } else {
+                    &self.section_bind_groups[section.bind_group - 1]
+                };
+                pass.set_bind_group(0, bind_group, &[]);
+                let end = section.first_index + section.index_count;
+                pass.draw_indexed(section.first_index..end, 0, 0..1);
+            }
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -348,6 +492,78 @@ impl ViewportRenderer {
         output_buffer.unmap();
         Ok(rgba)
     }
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    texture: &ViewportTexture,
+) -> Result<wgpu::BindGroup> {
+    if texture.width == 0 || texture.height == 0 {
+        return Err(anyhow::anyhow!("texture has no pixels"));
+    }
+    let expected = texture.width as usize * texture.height as usize * 4;
+    if texture.rgba.len() < expected {
+        return Err(anyhow::anyhow!(
+            "texture buffer is {} bytes, expected {expected}",
+            texture.rgba.len()
+        ));
+    }
+    let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("umodel-viewport base texture"),
+        size: wgpu::Extent3d {
+            width: texture.width,
+            height: texture.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &texture.rgba[..expected],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(texture.width * 4),
+            rows_per_image: Some(texture.height),
+        },
+        wgpu::Extent3d {
+            width: texture.width,
+            height: texture.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("umodel-viewport textured bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    }))
 }
 
 fn create_cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {

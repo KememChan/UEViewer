@@ -38,6 +38,27 @@ typedef struct UModelPackageList
 	const char** paths;
 } UModelPackageList;
 
+typedef struct UModelMeshSection
+{
+	int first_index;
+	int index_count;
+	int material_index;
+} UModelMeshSection;
+
+typedef struct UModelMaterialInfo
+{
+	const char* name;          // material object name
+	const char* class_name;    // material class
+	const char* diffuse_name;  // detected diffuse texture name, or ""
+} UModelMaterialInfo;
+
+typedef struct UModelTextureData
+{
+	int            width;
+	int            height;
+	const uint8_t* rgba;       // width * height * 4, top-left origin
+} UModelTextureData;
+
 UModelSession* umodel_session_create(void);
 void           umodel_session_destroy(UModelSession* session);
 
@@ -53,6 +74,20 @@ void umodel_release_mesh_data(UModelMeshData* data);
 
 int umodel_find_packages(UModelSession* session, const char* pattern, UModelPackageList* out);
 void umodel_release_package_list(UModelPackageList* list);
+
+// Per-LOD mesh sections. first_index/index_count index into the mesh's flat
+// index buffer; material_index matches the array returned by
+// umodel_get_materials().
+int umodel_get_mesh_section_count(UModelSession* session, int object_index, int lod);
+const UModelMeshSection* umodel_get_mesh_sections(UModelSession* session, int object_index, int lod);
+
+int umodel_get_material_count(UModelSession* session, int object_index, int lod);
+const UModelMaterialInfo* umodel_get_materials(UModelSession* session, int object_index, int lod);
+
+// Decode a material texture. slot 0 = diffuse. Returns 1 on success; the RGBA
+// buffer is owned by the session and stays valid until the next texture call.
+int umodel_get_material_texture(UModelSession* session, int object_index, int lod, int material_index, int slot, UModelTextureData* out);
+void umodel_release_texture_data(UModelTextureData* data);
 
 int umodel_get_object_count(UModelSession* session);
 const char* umodel_get_object_name(UModelSession* session, int index);

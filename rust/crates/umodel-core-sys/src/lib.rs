@@ -12,6 +12,49 @@ pub struct PackageList {
     pub paths: Vec<String>,
 }
 
+
+#[repr(C)]
+pub struct UModelMeshSection {
+    pub first_index: c_int,
+    pub index_count: c_int,
+    pub material_index: c_int,
+}
+
+#[repr(C)]
+pub struct UModelMaterialInfo {
+    pub name: *const c_char,
+    pub class_name: *const c_char,
+    pub diffuse_name: *const c_char,
+}
+
+#[repr(C)]
+pub struct UModelTextureData {
+    pub width: c_int,
+    pub height: c_int,
+    pub rgba: *const u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshSection {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub material_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MaterialInfo {
+    pub name: String,
+    pub class_name: String,
+    pub diffuse_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextureData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[repr(C)]
 pub struct UModelMeshData {
     pub vertex_count: c_int,
@@ -49,6 +92,12 @@ unsafe extern "C" {
     pub fn umodel_load_package(session: *mut UModelSession, path: *const c_char) -> c_int;
     pub fn umodel_find_packages(session: *mut UModelSession, pattern: *const c_char, out: *mut UModelPackageList) -> c_int;
     pub fn umodel_release_package_list(list: *mut UModelPackageList);
+    pub fn umodel_get_mesh_section_count(session: *mut UModelSession, object_index: c_int, lod: c_int) -> c_int;
+    pub fn umodel_get_mesh_sections(session: *mut UModelSession, object_index: c_int, lod: c_int) -> *const UModelMeshSection;
+    pub fn umodel_get_material_count(session: *mut UModelSession, object_index: c_int, lod: c_int) -> c_int;
+    pub fn umodel_get_materials(session: *mut UModelSession, object_index: c_int, lod: c_int) -> *const UModelMaterialInfo;
+    pub fn umodel_get_material_texture(session: *mut UModelSession, object_index: c_int, lod: c_int, material_index: c_int, slot: c_int, out: *mut UModelTextureData) -> c_int;
+    pub fn umodel_release_texture_data(data: *mut UModelTextureData);
     pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
     pub fn umodel_get_object_count(session: *mut UModelSession) -> c_int;
@@ -61,6 +110,12 @@ unsafe extern "C" {
 pub struct Session {
     raw: *mut UModelSession,
 }
+
+// The C core keeps process-global loader state protected by GLock. A Session is
+// only ever used from one thread at a time: background loading moves it in,
+// then hands it back to the UI thread. Marking it Send lets that hand-off use a
+// normal channel/task without leaking the raw pointer semantics.
+unsafe impl Send for Session {}
 
 impl Session {
     pub fn new() -> Option<Self> {
@@ -162,6 +217,88 @@ impl Session {
             indices,
             bounds_min,
             bounds_max,
+        })
+    }
+
+
+    pub fn mesh_sections(&self, object_index: i32, lod: i32) -> Vec<MeshSection> {
+        let count = unsafe { umodel_get_mesh_section_count(self.raw, object_index, lod) }.max(0) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let ptr = unsafe { umodel_get_mesh_sections(self.raw, object_index, lod) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, count) };
+        raw.iter()
+            .map(|section| MeshSection {
+                first_index: section.first_index.max(0) as u32,
+                index_count: section.index_count.max(0) as u32,
+                material_index: section.material_index.max(0) as usize,
+            })
+            .collect()
+    }
+
+    pub fn materials(&self, object_index: i32, lod: i32) -> Vec<MaterialInfo> {
+        let count = unsafe { umodel_get_material_count(self.raw, object_index, lod) }.max(0) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let ptr = unsafe { umodel_get_materials(self.raw, object_index, lod) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, count) };
+        raw.iter()
+            .map(|material| MaterialInfo {
+                name: unsafe { CStr::from_ptr(material.name) }
+                    .to_string_lossy()
+                    .into_owned(),
+                class_name: unsafe { CStr::from_ptr(material.class_name) }
+                    .to_string_lossy()
+                    .into_owned(),
+                diffuse_name: unsafe { CStr::from_ptr(material.diffuse_name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+            .collect()
+    }
+
+    pub fn material_texture(
+        &self,
+        object_index: i32,
+        lod: i32,
+        material_index: usize,
+        slot: i32,
+    ) -> Option<TextureData> {
+        let mut raw = UModelTextureData {
+            width: 0,
+            height: 0,
+            rgba: std::ptr::null(),
+        };
+        let ok = unsafe {
+            umodel_get_material_texture(
+                self.raw,
+                object_index,
+                lod,
+                material_index as i32,
+                slot,
+                &mut raw,
+            )
+        };
+        if ok == 0 || raw.width <= 0 || raw.height <= 0 || raw.rgba.is_null() {
+            return None;
+        }
+        let width = raw.width as u32;
+        let height = raw.height as u32;
+        let len = width as usize * height as usize * 4;
+        let rgba = unsafe { std::slice::from_raw_parts(raw.rgba, len) }.to_vec();
+        unsafe { umodel_release_texture_data(&mut raw) };
+        Some(TextureData {
+            width,
+            height,
+            rgba,
         })
     }
 

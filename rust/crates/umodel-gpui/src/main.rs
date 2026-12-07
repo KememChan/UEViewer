@@ -1,17 +1,25 @@
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     label::Label,
 };
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use umodel_core_sys::{MeshData, Session};
-use umodel_viewport::ViewportRenderer;
+use umodel_core_sys::Session;
+use umodel_viewport::{ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
 const VIEWPORT_HEIGHT: u32 = 700;
+
+struct LoadedState {
+    session: Session,
+    packages: Vec<(String, String)>,
+    objects: Vec<(String, String)>,
+    mesh_index: Option<usize>,
+    status: String,
+}
 
 struct UModelApp {
     renderer: ViewportRenderer,
@@ -19,108 +27,228 @@ struct UModelApp {
     angle: f32,
     frame: u64,
     status: String,
-    session: Session,
+    session: Option<Session>,
     query: Entity<InputState>,
     packages: Vec<(String, String)>, // (short name, path)
     objects: Vec<(String, String)>,  // (name, class)
+    loading: bool,
 }
 
 impl UModelApp {
-    fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        session: Session,
-        mesh: Option<MeshData>,
-        status: String,
-    ) -> anyhow::Result<Self> {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Self> {
         let mut renderer = ViewportRenderer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?;
-        if let Some(mesh) = &mesh {
-            renderer.set_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices)?;
-        }
+        renderer.clear();
         let image = render_image(&mut renderer, 0.0)?;
-        let query = cx.new(|cx| InputState::new(window, cx).default_value("R2T1Lili"));
-        let object_count = session.object_count();
-        let mut objects = Vec::with_capacity(object_count.max(0) as usize);
-        for i in 0..object_count {
-            objects.push((session.object_name(i), session.object_class(i)));
-        }
-        let mut app = Self {
+        let query_text =
+            std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
+        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_text));
+        Ok(Self {
             renderer,
             image,
             angle: 0.0,
             frame: 0,
-            status,
-            session,
+            status: "Scanning game files…".to_string(),
+            session: None,
             query,
             packages: Vec::new(),
+            objects: Vec::new(),
+            loading: true,
+        })
+    }
+
+    /// Scan the game and load the default package on a background thread so the
+    /// window appears immediately instead of after a 30–60 second freeze.
+    fn start_loading(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_default() })
+                .await;
+            this.update(cx, |this, cx| this.apply_loaded(loaded, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_loaded(&mut self, loaded: LoadedState, cx: &mut Context<Self>) {
+        let LoadedState {
+            session,
+            packages,
             objects,
-        };
-        app.search(cx);
-        Ok(app)
+            mesh_index,
+            status,
+        } = loaded;
+        self.session = Some(session);
+        self.packages = packages;
+        self.objects = objects;
+        self.loading = false;
+        match mesh_index {
+            Some(index) => self.load_mesh(index, cx),
+            None => {
+                self.status = status;
+                cx.notify();
+            }
+        }
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         let query = self.query.read(cx).value().to_string();
-        let list = self.session.find_packages(&query);
-        self.packages = list
+        let result = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            session.find_packages(&query)
+        };
+        self.packages = result
             .names
             .into_iter()
-            .zip(list.paths.into_iter())
+            .zip(result.paths.into_iter())
             .collect();
         self.status = format!("{} package(s)", self.packages.len());
         cx.notify();
     }
 
     fn load_package(&mut self, path: String, cx: &mut Context<Self>) {
-        if !self.session.load_package(&path) {
-            self.status = format!("Load failed: {}", self.session.last_error());
-            cx.notify();
+        if self.loading {
             return;
         }
-        self.objects.clear();
-        for i in 0..self.session.object_count() {
-            self.objects.push((
-                self.session.object_name(i),
-                self.session.object_class(i),
-            ));
-        }
-        self.status = format!("{} objects", self.objects.len());
-        // Auto-select the first mesh in the package.
-        let first_mesh = self
-            .objects
-            .iter()
-            .position(|(_, class)| class.contains("Mesh"));
-        if let Some(index) = first_mesh {
-            self.load_mesh(index, cx);
-        } else {
-            cx.notify();
+        let result = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            if session.load_package(&path) {
+                let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
+                for i in 0..session.object_count() {
+                    objects.push((session.object_name(i), session.object_class(i)));
+                }
+                Ok(objects)
+            } else {
+                Err(session.last_error())
+            }
+        };
+        match result {
+            Ok(objects) => {
+                self.objects = objects;
+                self.status = format!("{} objects", self.objects.len());
+                let first_mesh = self
+                    .objects
+                    .iter()
+                    .position(|(_, class)| class.contains("Mesh"));
+                if let Some(index) = first_mesh {
+                    self.load_mesh(index, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                self.status = format!("Load failed: {error}");
+                cx.notify();
+            }
         }
     }
 
     fn load_mesh(&mut self, object_index: usize, cx: &mut Context<Self>) {
-        let Some(mesh) = self.session.mesh_data(object_index as i32, 0) else {
-            self.status = format!("Mesh failed: {}", self.session.last_error());
-            cx.notify();
-            return;
+        let fetched = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let mesh = match session.mesh_data(object_index as i32, 0) {
+                Some(mesh) => mesh,
+                None => {
+                    let error = session.last_error();
+                    self.status = format!("Mesh failed: {error}");
+                    cx.notify();
+                    return;
+                }
+            };
+            let raw_sections = session.mesh_sections(object_index as i32, 0);
+            let materials = session.materials(object_index as i32, 0);
+            let mut sections = Vec::with_capacity(raw_sections.len());
+            let mut textured = 0;
+            for section in &raw_sections {
+                let texture = session
+                    .material_texture(object_index as i32, 0, section.material_index, 0)
+                    .and_then(|texture| {
+                        let expected =
+                            texture.width as usize * texture.height as usize * 4;
+                        if texture.width == 0
+                            || texture.height == 0
+                            || texture.rgba.len() < expected
+                        {
+                            eprintln!(
+                                "section {}: invalid texture {}x{} ({} bytes, need {})",
+                                section.material_index,
+                                texture.width,
+                                texture.height,
+                                texture.rgba.len(),
+                                expected
+                            );
+                            None
+                        } else {
+                            Some(ViewportTexture {
+                                width: texture.width,
+                                height: texture.height,
+                                rgba: texture.rgba,
+                            })
+                        }
+                    });
+                if texture.is_some() {
+                    textured += 1;
+                }
+                sections.push(ViewportSection {
+                    first_index: section.first_index,
+                    index_count: section.index_count,
+                    texture,
+                });
+            }
+            if sections.is_empty() {
+                sections.push(ViewportSection {
+                    first_index: 0,
+                    index_count: mesh.indices.len() as u32,
+                    texture: None,
+                });
+            }
+            Ok::<_, String>((mesh, sections, materials, textured))
         };
-        if let Err(err) = self
-            .renderer
-            .set_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices)
-        {
-            self.status = format!("Viewport failed: {err:#}");
+        let (mesh, sections, materials, textured) = match fetched {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = format!("Mesh failed: {error}");
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(error) = self.renderer.set_mesh_sections(
+            &mesh.positions,
+            &mesh.normals,
+            &mesh.uvs,
+            &mesh.indices,
+            &sections,
+        ) {
+            self.status = format!("Viewport failed: {error:#}");
             cx.notify();
             return;
         }
         self.angle = 0.0;
         match render_image(&mut self.renderer, self.angle) {
             Ok(image) => self.image = image,
-            Err(err) => self.status = format!("Render failed: {err:#}"),
+            Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
         if let Some((name, class)) = self.objects.get(object_index) {
+            let diffuse = materials
+                .iter()
+                .filter(|m| !m.diffuse_name.is_empty())
+                .count();
             self.status = format!(
-                "{name} ({class})  {} verts / {} tris",
+                "{name} ({class})  {} verts / {} tris  {} sections, {} materials, {} diffuse, {} textured",
                 mesh.positions.len(),
-                mesh.indices.len() / 3
+                mesh.indices.len() / 3,
+                sections.len(),
+                materials.len(),
+                diffuse,
+                textured
             );
         }
         cx.notify();
@@ -131,16 +259,13 @@ impl UModelApp {
         self.angle += 0.25;
         match render_image(&mut self.renderer, self.angle) {
             Ok(image) => self.image = image,
-            Err(err) => eprintln!("viewport render failed: {err:#}"),
+            Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
         cx.notify();
     }
 }
 
-fn render_image(
-    renderer: &mut ViewportRenderer,
-    angle: f32,
-) -> anyhow::Result<Arc<RenderImage>> {
+fn render_image(renderer: &mut ViewportRenderer, angle: f32) -> anyhow::Result<Arc<RenderImage>> {
     let rgba = renderer.render_rgba(angle)?;
     let (width, height) = renderer.size();
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
@@ -149,7 +274,7 @@ fn render_image(
     Ok(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
 }
 
-fn load_default() -> (Session, Option<MeshData>, String) {
+fn load_default() -> LoadedState {
     let root = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
         r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
     });
@@ -157,34 +282,58 @@ fn load_default() -> (Session, Option<MeshData>, String) {
 
     let session = Session::new().expect("core session");
     session.set_game_override(16777634); // GAME_WutheringWaves
-    println!("Loading {package} from {root}");
+    println!("Scanning {root}");
     if !session.set_root(&root) {
         let error = session.last_error();
-        return (session, None, format!("Failed to scan game: {error}"));
+        return LoadedState {
+            session,
+            packages: Vec::new(),
+            objects: Vec::new(),
+            mesh_index: None,
+            status: format!("Failed to scan game: {error}"),
+        };
     }
+
+    let search = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
+    let found = session.find_packages(&search);
+    let packages: Vec<(String, String)> = found
+        .names
+        .into_iter()
+        .zip(found.paths.into_iter())
+        .collect();
+
+    println!("Loading {package}");
     if !session.load_package(&package) {
         let error = session.last_error();
-        return (session, None, format!("Failed to load package: {error}"));
+        return LoadedState {
+            session,
+            packages,
+            objects: Vec::new(),
+            mesh_index: None,
+            status: format!("Failed to load package: {error}"),
+        };
     }
+
+    let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
     for i in 0..session.object_count() {
-        let class = session.object_class(i);
-        if class.contains("Mesh") {
-            let name = session.object_name(i);
-            if let Some(mesh) = session.mesh_data(i, 0) {
-                let status = format!(
-                    "{} ({})  {} verts / {} tris",
-                    name,
-                    class,
-                    mesh.positions.len(),
-                    mesh.indices.len() / 3
-                );
-                return (session, Some(mesh), status);
-            }
-            let error = session.last_error();
-            return (session, None, format!("No mesh data for {name}: {error}"));
-        }
+        objects.push((session.object_name(i), session.object_class(i)));
     }
-    (session, None, "No mesh object found in package".to_string())
+
+    let mesh_index = objects
+        .iter()
+        .position(|(_, class)| class.contains("Mesh"));
+    let status = match mesh_index {
+        Some(_) => format!("{} objects", objects.len()),
+        None => "No mesh object found in package".to_string(),
+    };
+
+    LoadedState {
+        session,
+        packages,
+        objects,
+        mesh_index,
+        status,
+    }
 }
 
 impl Render for UModelApp {
@@ -296,19 +445,15 @@ impl Render for UModelApp {
 }
 
 fn main() {
-    let (session, mesh, status) = load_default();
     application()
         .with_assets(assets::Assets)
-        .run(move |cx| {
+        .run(|cx| {
             init(cx);
-            open_window(WindowOptions::default(), cx, move |window, cx| {
-                let mesh = mesh;
-                let status = status.clone();
-                let session = session;
-                cx.new(move |cx| {
-                    UModelApp::new(window, cx, session, mesh, status)
-                        .expect("failed to create viewport")
-                })
+            open_window(WindowOptions::default(), cx, |window, cx| {
+                let app = cx
+                    .new(|cx| UModelApp::new(window, cx).expect("failed to create viewport"));
+                app.update(cx, |app, cx| app.start_loading(cx));
+                app
             })
             .detach_and_log_err(cx);
         });

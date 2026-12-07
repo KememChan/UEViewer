@@ -8,6 +8,8 @@
 #include "Mesh/StaticMesh.h"
 #include "UnrealMesh/UnMesh4.h"
 #include "TypeConvert.h"
+#include "UnrealMaterial/UnMaterial.h"
+#include "UnrealMaterial/UnMaterial3.h"
 #include "UModelCApi.h"
 
 #if _WIN32
@@ -27,6 +29,12 @@ struct UModelSession
 	TArray<FString> PackagePaths;
 	TArray<const char*> PackageNamePtrs;
 	TArray<const char*> PackagePathPtrs;
+	TArray<UModelMeshSection> MeshSections;
+	TArray<UModelMaterialInfo> Materials;
+	TArray<FString> MaterialNames;
+	TArray<FString> MaterialClassNames;
+	TArray<FString> MaterialDiffuseNames;
+	TArray<uint8> TextureRGBA;
 };
 
 
@@ -425,6 +433,246 @@ void umodel_release_package_list(UModelPackageList* list)
 	if (!list) return;
 	memset(list, 0, sizeof(*list));
 }
+
+//-----------------------------------------------------------------------------
+// Materials and textures
+//-----------------------------------------------------------------------------
+
+static const CBaseMeshLod* GetMeshLod(UModelSession* session, int object_index, int lodIndex)
+{
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj) return NULL;
+	if (obj->IsA("SkeletalMesh4"))
+	{
+		const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+		const CSkeletalMesh* converted = mesh->ConvertedMesh;
+		if (!converted || !converted->Lods.IsValidIndex(lodIndex)) return NULL;
+		return &converted->Lods[lodIndex];
+	}
+	if (obj->IsA("StaticMesh4"))
+	{
+		const UStaticMesh4* mesh = static_cast<const UStaticMesh4*>(obj);
+		const CStaticMesh* converted = mesh->ConvertedMesh;
+		if (!converted || !converted->Lods.IsValidIndex(lodIndex)) return NULL;
+		return &converted->Lods[lodIndex];
+	}
+	return NULL;
+}
+
+static bool EndsWith(const char* s, const char* suffix)
+{
+	size_t sl = strlen(s), tl = strlen(suffix);
+	return sl >= tl && !strcmp(s + sl - tl, suffix);
+}
+
+static int DiffuseScore(const char* rawParam, const char* rawTex)
+{
+	char param[256], tex[256];
+	appStrncpylwr(param, rawParam ? rawParam : "", ARRAY_COUNT(param));
+	appStrncpylwr(tex, rawTex ? rawTex : "", ARRAY_COUNT(tex));
+
+	if (strstr(param, "detail") || strstr(param, "gradient") || strstr(param, "noise") ||
+		strstr(param, "id_tex") || !strcmp(param, "id") || strstr(param, "_id") ||
+		strstr(param, "blend") || strstr(param, "flow") || strstr(param, "ramp") ||
+		strstr(param, "matcap") || strstr(param, "lut"))
+		return 0;
+
+	if (strstr(param, "basecol") || strstr(param, "base_col") ||
+		strstr(param, "maintex") || strstr(param, "main_tex") ||
+		strstr(param, "diffuse") || strstr(param, "albedo") ||
+		(strstr(param, "dif") && !strstr(param, "default")))
+		return 100;
+	if (strstr(param, "basemap") || strstr(param, "base_map"))
+		return 90;
+	if (strstr(param, "color") && !strstr(param, "mask") && !strstr(param, "blend") &&
+		!strstr(param, "tint") && !strstr(param, "shadow"))
+		return 80;
+
+	// The texture object name is often the only reliable clue.
+	if (!strstr(param, "mask") && !strstr(param, "blend"))
+	{
+		if (EndsWith(tex, "_d") || EndsWith(tex, "_diff") || EndsWith(tex, "_albedo"))
+			return 95;
+		if (strstr(tex, "_d_"))
+			return 85;
+	}
+	return 0;
+}
+
+static const UTexture3* FindDiffuseTexture(const UUnrealMaterial* mat, int depth)
+{
+	if (!mat || depth > 16) return NULL;
+
+	const char* cls = mat->GetClassName();
+	if (strstr(cls, "Texture2D") || !strcmp(cls, "Texture"))
+		return static_cast<const UTexture3*>(mat);
+
+	if (strstr(cls, "MaterialInstance"))
+	{
+		const UMaterialInstance* mi = static_cast<const UMaterialInstance*>(mat);
+		const UTexture3* best = NULL;
+		const UTexture3* firstUsable = NULL;
+		int bestScore = 0;
+		for (int i = 0; i < mi->TextureParameterValues.Num(); i++)
+		{
+			const FTextureParameterValue& p = mi->TextureParameterValues[i];
+			if (!p.ParameterValue) continue;
+			if (!firstUsable) firstUsable = p.ParameterValue;
+			int score = DiffuseScore(p.GetName(), p.ParameterValue->Name);
+			if (score > bestScore)
+			{
+				bestScore = score;
+				best = p.ParameterValue;
+			}
+		}
+		if (best) return best;
+		if (mi->Parent && mi->Parent != mat)
+		{
+			const UTexture3* parentTex = FindDiffuseTexture(mi->Parent, depth + 1);
+			if (parentTex) return parentTex;
+		}
+		if (mi->TextureParameterValues.Num() == 1) return firstUsable;
+	}
+	return NULL;
+}
+
+int umodel_get_mesh_section_count(UModelSession* session, int object_index, int lodIndex)
+{
+	const CBaseMeshLod* lod = GetMeshLod(session, object_index, lodIndex);
+	return lod ? lod->Sections.Num() : 0;
+}
+
+const UModelMeshSection* umodel_get_mesh_sections(UModelSession* session, int object_index, int lodIndex)
+{
+	if (!session) return NULL;
+	session->MeshSections.Empty();
+	const CBaseMeshLod* lod = GetMeshLod(session, object_index, lodIndex);
+	if (!lod) return NULL;
+	int first = 0;
+	for (int i = 0; i < lod->Sections.Num(); i++)
+	{
+		UModelMeshSection info;
+		info.first_index = first;
+		info.index_count = lod->Sections[i].NumFaces * 3;
+		info.material_index = i;
+		first += info.index_count;
+		session->MeshSections.Add(info);
+	}
+	return session->MeshSections.GetData();
+}
+
+int umodel_get_material_count(UModelSession* session, int object_index, int lodIndex)
+{
+	const CBaseMeshLod* lod = GetMeshLod(session, object_index, lodIndex);
+	return lod ? lod->Sections.Num() : 0;
+}
+
+const UModelMaterialInfo* umodel_get_materials(UModelSession* session, int object_index, int lodIndex)
+{
+	if (!session) return NULL;
+	session->Materials.Empty();
+	session->MaterialNames.Empty();
+	session->MaterialClassNames.Empty();
+	session->MaterialDiffuseNames.Empty();
+	const CBaseMeshLod* lod = GetMeshLod(session, object_index, lodIndex);
+	if (!lod) return NULL;
+
+	for (int i = 0; i < lod->Sections.Num(); i++)
+	{
+		const UUnrealMaterial* mat = lod->Sections[i].Material;
+		const UTexture3* tex = FindDiffuseTexture(mat, 0);
+		session->MaterialNames.Add(mat ? mat->Name : "");
+		session->MaterialClassNames.Add(mat ? mat->GetClassName() : "");
+		session->MaterialDiffuseNames.Add(tex ? tex->Name : "");
+	}
+	for (int i = 0; i < lod->Sections.Num(); i++)
+	{
+		UModelMaterialInfo info;
+		info.name = *session->MaterialNames[i];
+		info.class_name = *session->MaterialClassNames[i];
+		info.diffuse_name = *session->MaterialDiffuseNames[i];
+		session->Materials.Add(info);
+	}
+	return session->Materials.GetData();
+}
+
+int umodel_get_material_texture(UModelSession* session, int object_index, int lodIndex, int material_index, int slot, UModelTextureData* out)
+{
+	if (!session || !out) return 0;
+	memset(out, 0, sizeof(*out));
+	if (slot != 0)
+	{
+		session->LastError = "only the diffuse texture slot is supported";
+		return 0;
+	}
+	const CBaseMeshLod* lod = GetMeshLod(session, object_index, lodIndex);
+	if (!lod || !lod->Sections.IsValidIndex(material_index))
+	{
+		session->LastError = "invalid material index";
+		return 0;
+	}
+	const UUnrealMaterial* mat = lod->Sections[material_index].Material;
+	const UTexture3* tex = FindDiffuseTexture(mat, 0);
+	if (!tex)
+	{
+		session->LastError = "material has no diffuse texture";
+		return 0;
+	}
+
+	CTextureData data;
+	if (!tex->GetTextureData(data))
+	{
+		session->LastError = "failed to read texture data";
+		return 0;
+	}
+	if (!data.Mips.Num() || data.Mips[0].USize <= 0 || data.Mips[0].VSize <= 0)
+	{
+		session->LastError = "texture has no mip data";
+		return 0;
+	}
+	const int width = data.Mips[0].USize;
+	const int height = data.Mips[0].VSize;
+	byte* pixels = data.Decompress(0);
+	if (!pixels)
+	{
+		session->LastError = "failed to decode texture";
+		return 0;
+	}
+
+	const int pixelCount = width * height;
+	session->TextureRGBA.Empty(pixelCount * 4);
+	session->TextureRGBA.AddUninitialized(pixelCount * 4);
+	if (data.Format == TPF_FLOAT_RGBA)
+	{
+		const float* src = (const float*)pixels;
+		uint8* dst = session->TextureRGBA.GetData();
+		for (int i = 0; i < pixelCount * 4; i++)
+		{
+			float v = src[i];
+			if (v < 0) v = 0;
+			if (v > 1) v = 1;
+			dst[i] = (uint8)(v * 255.0f + 0.5f);
+		}
+	}
+	else
+	{
+		memcpy(session->TextureRGBA.GetData(), pixels, pixelCount * 4);
+	}
+	appFree(pixels);
+
+	out->width = width;
+	out->height = height;
+	out->rgba = session->TextureRGBA.GetData();
+	session->LastError.Empty();
+	return 1;
+}
+
+void umodel_release_texture_data(UModelTextureData* data)
+{
+	if (!data) return;
+	memset(data, 0, sizeof(*data));
+}
+
 
 int umodel_get_object_count(UModelSession* session)
 {

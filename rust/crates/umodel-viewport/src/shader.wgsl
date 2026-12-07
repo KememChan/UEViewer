@@ -6,6 +6,12 @@ struct Uniforms {
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
 
+@group(0) @binding(1)
+var base_texture: texture_2d<f32>;
+
+@group(0) @binding(2)
+var base_sampler: sampler;
+
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -34,7 +40,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let light = normalize(vec3<f32>(0.35, -0.55, 0.9));
     let diffuse = max(dot(n, light), 0.0);
     let rim = pow(1.0 - abs(n.z), 2.0) * 0.08;
-    let base = vec3<f32>(0.58, 0.61, 0.66);
-    let color = base * (0.30 + diffuse * 0.80) + vec3<f32>(rim);
+    let albedo = textureSample(base_texture, base_sampler, in.uv).rgb;
+    let color = albedo * (0.34 + diffuse * 0.78) + vec3<f32>(rim);
     return vec4<f32>(color, 1.0);
 }
