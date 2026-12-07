@@ -141,40 +141,56 @@ impl UModelApp {
         if self.loading {
             return;
         }
-        let result = {
-            let Some(session) = self.session.as_ref() else {
-                return;
-            };
-            if session.load_package(&path) {
-                let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
-                for i in 0..session.object_count() {
-                    objects.push((session.object_name(i), session.object_class(i)));
-                }
-                Ok(objects)
-            } else {
-                Err(session.last_error())
-            }
+        let Some(session) = self.session.take() else {
+            return;
         };
-        match result {
-            Ok(objects) => {
-                self.objects = objects;
-                self.current_mesh = None;
-                self.status = format!("{} objects", self.objects.len());
-                let first_mesh = self
-                    .objects
-                    .iter()
-                    .position(|(_, class)| class.contains("Mesh"));
-                if let Some(index) = first_mesh {
-                    self.load_mesh(index, cx);
-                } else {
-                    cx.notify();
+        self.loading = true;
+        self.status = format!("Loading {path}…");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (session, objects, error) = cx
+                .background_executor()
+                .spawn(async move {
+                    if !session.load_package(&path) {
+                        let error = session.last_error();
+                        return (session, Vec::new(), Some(error));
+                    }
+                    let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
+                    for i in 0..session.object_count() {
+                        objects.push((session.object_name(i), session.object_class(i)));
+                    }
+                    (session, objects, None)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.session = Some(session);
+                this.loading = false;
+                match error {
+                    Some(error) => {
+                        this.status = format!("Load failed: {error}");
+                        cx.notify();
+                    }
+                    None => {
+                        this.objects = objects;
+                        this.current_mesh = None;
+                        this.status = format!("{} objects", this.objects.len());
+                        let first_mesh = this
+                            .objects
+                            .iter()
+                            .position(|(_, class)| class.contains("Mesh"));
+                        if let Some(index) = first_mesh {
+                            this.load_mesh(index, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
                 }
-            }
-            Err(error) => {
-                self.status = format!("Load failed: {error}");
-                cx.notify();
-            }
-        }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_mesh(&mut self, object_index: usize, cx: &mut Context<Self>) {

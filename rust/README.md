@@ -73,8 +73,8 @@ Override them with:
 
 - GPUI Kit shell with a package search/list, object list, and a wgpu-rendered
   mesh viewport (CPU readback path).
-- Startup loading runs on a background thread; the window is interactive while
-  the game is scanned and the default package is loaded.
+- Startup loading and package loads run on a background thread; the window
+  stays interactive while the game is scanned or a package is loaded.
 - C ABI exposes game scan, package search/load, object enumeration, mesh
   position/normal/UV/index extraction, bone influences, skeletons, mesh
   sections, material info, and diffuse texture decoding (RGBA8).
