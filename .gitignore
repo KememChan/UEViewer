@@ -75,3 +75,8 @@ qingxiao_files.txt
 /Tests/notify.log
 /Tests/UmodelCache/
 umodel.exe
+
+# Rust GPUI frontend build artifacts
+rust/target/
+rust/viewport.png
+Core/umodel_core.lib
