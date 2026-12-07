@@ -85,8 +85,9 @@ Override them with:
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   The Lili test mesh has 367 bones.
-- Morph targets are wired up. Click any `MorphTarget` entry in the object
-  list to apply its vertex deltas; Clear Morph restores the base mesh.
+- Morph targets are wired up. Click a `MorphTarget` entry in the object
+  list to toggle it; active entries are highlighted and their vertex deltas are
+  summed. Clear Morph restores the base mesh.
 - Export writes the selected mesh as `.uemodel` (and materials when the
   exporter supports them) through the existing C++ exporter.
 - Next: animation playback, true zero-copy GPUI interop, a directory picker
@@ -113,17 +114,17 @@ different game.
 - The viewport still copies pixels back to the CPU before handing them to
   GPUI. True zero-copy interop is blocked by the different GPUI forks used by
   `gpui-kit` and `gpui_interop`.
-- Animation playback and morph blending across multiple targets are not
-  implemented yet.
+- Animation playback is not implemented; the Wuthering Waves package index
+  does not expose per-character animation assets.
 
 ## Export
 
-Select a mesh in the object list, then press Export. Files are written under
-`UMODEL_EXPORT_DIR` (default: `exported` in the repository root), using the
-package path from the game:
+Select a mesh in the object list, then press Export. A native folder picker
+chooses the destination (set `UMODEL_EXPORT_DIR` to skip the picker). Files use
+the package path from the game:
 
     exported/Game/Aki/Character/.../R2T1LiliMd10011.uemodel
 
-Set a different directory with:
+Set a fixed directory with:
 
     $env:UMODEL_EXPORT_DIR = 'D:\UEViewerExports'

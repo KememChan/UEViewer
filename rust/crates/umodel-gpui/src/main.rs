@@ -41,7 +41,7 @@ struct UModelApp {
     base_mesh: Option<MeshData>,
     mesh_sections: Vec<ViewportSection>,
     morph_names: Vec<String>,
-    active_morph: Option<usize>,
+    active_morphs: Vec<usize>,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
@@ -74,7 +74,7 @@ impl UModelApp {
             base_mesh: None,
             mesh_sections: Vec::new(),
             morph_names: Vec::new(),
-            active_morph: None,
+            active_morphs: Vec::new(),
             current_mesh: None,
             export_dir: std::env::var("UMODEL_EXPORT_DIR")
                 .unwrap_or_else(|_| "exported".to_string()),
@@ -270,7 +270,7 @@ impl UModelApp {
         self.base_mesh = Some(mesh.clone());
         self.mesh_sections = sections.clone();
         self.morph_names = morph_names;
-        self.active_morph = None;
+        self.active_morphs.clear();
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
         self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
@@ -410,37 +410,58 @@ impl UModelApp {
             cx.notify();
             return;
         };
-        let deltas = {
+        if let Some(index) = self
+            .active_morphs
+            .iter()
+            .position(|&active| active == morph_index)
+        {
+            self.active_morphs.remove(index);
+        } else {
+            self.active_morphs.push(morph_index);
+        }
+        self.rebuild_morphs(&base, object_index, cx);
+    }
+
+    fn rebuild_morphs(&mut self, base: &MeshData, object_index: usize, cx: &mut Context<Self>) {
+        let mut positions = base.positions.clone();
+        let mut normals = base.normals.clone();
+        let mut total_deltas = 0;
+        {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
-            let mut deltas = session.morph_deltas(object_index as i32, morph_index, 0);
-            if deltas.is_empty() {
-                deltas = session.morph_deltas(object_index as i32, morph_index, 1);
+            for &morph_index in &self.active_morphs {
+                let mut deltas = session.morph_deltas(object_index as i32, morph_index, 0);
+                if deltas.is_empty() {
+                    deltas = session.morph_deltas(object_index as i32, morph_index, 1);
+                }
+                total_deltas += deltas.len();
+                for delta in &deltas {
+                    if let Some(position) = positions.get_mut(delta.vertex_index) {
+                        position[0] += delta.position_delta[0];
+                        position[1] += delta.position_delta[1];
+                        position[2] += delta.position_delta[2];
+                    }
+                    if let Some(normal) = normals.get_mut(delta.vertex_index) {
+                        normal[0] += delta.normal_delta[0];
+                        normal[1] += delta.normal_delta[1];
+                        normal[2] += delta.normal_delta[2];
+                    }
+                }
             }
-            deltas
+        }
+        let summary = if self.active_morphs.is_empty() {
+            "Morphs cleared".to_string()
+        } else {
+            let names = self
+                .active_morphs
+                .iter()
+                .filter_map(|&index| self.morph_names.get(index).map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Morphs: {names} ({total_deltas} deltas)")
         };
-        if deltas.is_empty() {
-            self.status = format!("Morph {name} has no vertex deltas");
-            cx.notify();
-            return;
-        }
-        let mut positions = base.positions.clone();
-        let mut normals = base.normals.clone();
-        for delta in &deltas {
-            if let Some(position) = positions.get_mut(delta.vertex_index) {
-                position[0] += delta.position_delta[0];
-                position[1] += delta.position_delta[1];
-                position[2] += delta.position_delta[2];
-            }
-            if let Some(normal) = normals.get_mut(delta.vertex_index) {
-                normal[0] += delta.normal_delta[0];
-                normal[1] += delta.normal_delta[1];
-                normal[2] += delta.normal_delta[2];
-            }
-        }
-        self.active_morph = Some(morph_index);
-        self.status = format!("Morph: {name} ({} deltas)", deltas.len());
+        self.status = summary;
         self.upload_vertices(&positions, &normals, cx);
     }
 
@@ -448,8 +469,8 @@ impl UModelApp {
         let Some(base) = self.base_mesh.clone() else {
             return;
         };
-        self.active_morph = None;
-        self.status = "Morph cleared".to_string();
+        self.active_morphs.clear();
+        self.status = "Morphs cleared".to_string();
         self.upload_vertices(&base.positions, &base.normals, cx);
     }
 
@@ -459,7 +480,25 @@ impl UModelApp {
             cx.notify();
             return;
         };
-        let directory = self.export_dir.clone();
+        let directory = match std::env::var("UMODEL_EXPORT_DIR") {
+            Ok(directory) => directory,
+            Err(_) => {
+                let mut dialog = rfd::FileDialog::new().set_title("Choose export folder");
+                let start = std::path::Path::new(&self.export_dir);
+                if start.exists() {
+                    dialog = dialog.set_directory(start);
+                }
+                match dialog.pick_folder() {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None => {
+                        self.status = "Export cancelled".to_string();
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+        self.export_dir = directory.clone();
         if let Err(error) = std::fs::create_dir_all(&directory) {
             self.status = format!("Export directory failed: {error}");
             cx.notify();
@@ -615,6 +654,8 @@ impl Render for UModelApp {
         let objects = self.objects.clone();
         let bones = self.bones.clone();
         let selected_bone = self.selected_bone;
+        let morph_names = self.morph_names.clone();
+        let active_morphs = self.active_morphs.clone();
 
         div()
             .flex()
@@ -791,11 +832,22 @@ impl Render for UModelApp {
                                                     let is_mesh = class.contains("Mesh");
                                                     let is_morph = class.contains("MorphTarget");
                                                     let morph_name = name.clone();
+                                                    let morph_active = morph_names
+                                                        .iter()
+                                                        .position(|candidate| candidate == &name)
+                                                        .is_some_and(|index| {
+                                                            active_morphs.contains(&index)
+                                                        });
                                                     div()
                                                         .id(SharedString::from(format!("obj-{i}")))
                                                         .px_2()
                                                         .py_1()
                                                         .cursor_pointer()
+                                                        .bg(if morph_active {
+                                                            rgb(0x333b47)
+                                                        } else {
+                                                            rgb(0x18191b)
+                                                        })
                                                         .hover(|style| style.bg(rgb(0x262a30)))
                                                         .child(Label::new(format!(
                                                             "{name}  [{class}]"

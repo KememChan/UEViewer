@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = "1"
 glam = "0.30"
 gpui-kit = "0.13.0"
+rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 umodel-core-sys = { path = "../umodel-core-sys" }
