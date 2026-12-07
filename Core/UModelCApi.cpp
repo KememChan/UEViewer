@@ -40,6 +40,7 @@ struct UModelSession
 	TArray<uint8> TextureRGBA;
 	TArray<UModelBone> Bones;
 	TArray<FString> BoneNames;
+	TArray<UModelMorphDelta> MorphDeltas;
 };
 
 
@@ -707,6 +708,57 @@ void umodel_release_texture_data(UModelTextureData* data)
 //-----------------------------------------------------------------------------
 // Skeleton
 //-----------------------------------------------------------------------------
+
+
+static const CSkeletalMesh* GetSkeletalMesh(UModelSession* session, int object_index);
+
+int umodel_get_morph_count(UModelSession* session, int object_index)
+{
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	return mesh ? mesh->Morphs.Num() : 0;
+}
+
+const char* umodel_get_morph_name(UModelSession* session, int object_index, int morph_index)
+{
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!mesh || !mesh->Morphs.IsValidIndex(morph_index)) return "";
+	return *mesh->Morphs[morph_index]->Name;
+}
+
+int umodel_get_morph_delta_count(UModelSession* session, int object_index, int morph_index, int lod)
+{
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!mesh || !mesh->Morphs.IsValidIndex(morph_index)) return 0;
+	const CMorphTarget* target = mesh->Morphs[morph_index];
+	if (!target->Lods.IsValidIndex(lod)) return 0;
+	return target->Lods[lod].Vertices.Num();
+}
+
+const UModelMorphDelta* umodel_get_morph_deltas(UModelSession* session, int object_index, int morph_index, int lod)
+{
+	if (!session) return NULL;
+	session->MorphDeltas.Empty();
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!mesh || !mesh->Morphs.IsValidIndex(morph_index)) return NULL;
+	const CMorphTarget* target = mesh->Morphs[morph_index];
+	if (!target->Lods.IsValidIndex(lod)) return NULL;
+	const TArray<CMorphVertex>& vertices = target->Lods[lod].Vertices;
+	session->MorphDeltas.Empty(vertices.Num());
+	for (int i = 0; i < vertices.Num(); i++)
+	{
+		const CMorphVertex& src = vertices[i];
+		UModelMorphDelta delta;
+		delta.vertex_index = src.VertexIndex;
+		delta.position_delta[0] = src.PositionDelta.v[0];
+		delta.position_delta[1] = src.PositionDelta.v[1];
+		delta.position_delta[2] = src.PositionDelta.v[2];
+		delta.normal_delta[0] = src.NormalDelta.v[0];
+		delta.normal_delta[1] = src.NormalDelta.v[1];
+		delta.normal_delta[2] = src.NormalDelta.v[2];
+		session->MorphDeltas.Add(delta);
+	}
+	return session->MorphDeltas.GetData();
+}
 
 static const CSkeletalMesh* GetSkeletalMesh(UModelSession* session, int object_index)
 {

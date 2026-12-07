@@ -83,10 +83,12 @@ Override them with:
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   The Lili test mesh has 367 bones.
+- Morph targets are wired up. Click any `MorphTarget` entry in the object
+  list to apply its vertex deltas; Clear Morph restores the base mesh.
 - Export writes the selected mesh as `.uemodel` (and materials when the
   exporter supports them) through the existing C++ exporter.
-- Next: animation playback, morph targets, true zero-copy GPUI interop, a
-  directory picker for export, and full parity with the ImGui frontend.
+- Next: animation playback, true zero-copy GPUI interop, a directory picker
+  for export, and full parity with the ImGui frontend.
 
 ## Export
 

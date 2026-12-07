@@ -8,7 +8,7 @@ use glam::{Mat4, Quat, Vec3};
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use umodel_core_sys::{BoneInfo, Session};
+use umodel_core_sys::{BoneInfo, MeshData, Session};
 use umodel_viewport::{ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
@@ -36,6 +36,10 @@ struct UModelApp {
     bone_ref_world: Vec<Mat4>,
     bone_pose: Vec<Quat>, // extra local rotation applied on top of the ref pose
     selected_bone: Option<usize>,
+    base_mesh: Option<MeshData>,
+    mesh_sections: Vec<ViewportSection>,
+    morph_names: Vec<String>,
+    active_morph: Option<usize>,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
@@ -63,6 +67,10 @@ impl UModelApp {
             bone_ref_world: Vec::new(),
             bone_pose: Vec::new(),
             selected_bone: None,
+            base_mesh: None,
+            mesh_sections: Vec::new(),
+            morph_names: Vec::new(),
+            active_morph: None,
             current_mesh: None,
             export_dir: std::env::var("UMODEL_EXPORT_DIR")
                 .unwrap_or_else(|_| "exported".to_string()),
@@ -181,6 +189,7 @@ impl UModelApp {
             let raw_sections = session.mesh_sections(object_index as i32, 0);
             let materials = session.materials(object_index as i32, 0);
             let bones = session.bones(object_index as i32);
+            let morph_names = session.morph_names(object_index as i32);
             let mut sections = Vec::with_capacity(raw_sections.len());
             let mut textured = 0;
             for section in &raw_sections {
@@ -226,9 +235,9 @@ impl UModelApp {
                     texture: None,
                 });
             }
-            Ok::<_, String>((mesh, sections, materials, textured, bones))
+            Ok::<_, String>((mesh, sections, materials, textured, bones, morph_names))
         };
-        let (mesh, sections, materials, textured, bones) = match fetched {
+        let (mesh, sections, materials, textured, bones, morph_names) = match fetched {
             Ok(value) => value,
             Err(error) => {
                 self.status = format!("Mesh failed: {error}");
@@ -238,6 +247,10 @@ impl UModelApp {
         };
 
         self.current_mesh = Some(object_index);
+        self.base_mesh = Some(mesh.clone());
+        self.mesh_sections = sections.clone();
+        self.morph_names = morph_names;
+        self.active_morph = None;
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
         self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
@@ -321,6 +334,92 @@ impl UModelApp {
             self.status = format!("Rotated {} by 20 degrees", bone.name);
         }
         self.apply_pose(cx);
+    }
+
+
+    fn upload_vertices(&mut self, positions: &[[f32; 3]], normals: &[[f32; 3]], cx: &mut Context<Self>) {
+        let Some(base) = self.base_mesh.clone() else {
+            return;
+        };
+        let sections = self.mesh_sections.clone();
+        if let Err(error) = self.renderer.set_mesh_sections_skinned(
+            positions,
+            normals,
+            &base.uvs,
+            &base.indices,
+            &base.bone_indices,
+            &base.bone_weights,
+            &sections,
+        ) {
+            self.status = format!("Viewport failed: {error:#}");
+            cx.notify();
+            return;
+        }
+        if self.bones.is_empty() {
+            match render_image(&mut self.renderer, self.angle) {
+                Ok(image) => self.image = image,
+                Err(error) => eprintln!("viewport render failed: {error:#}"),
+            }
+            cx.notify();
+        } else {
+            self.apply_pose(cx);
+        }
+    }
+
+    fn apply_morph(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(object_index) = self.current_mesh else {
+            return;
+        };
+        let Some(base) = self.base_mesh.clone() else {
+            return;
+        };
+        let Some(morph_index) = self.morph_names.iter().position(|candidate| candidate == &name)
+        else {
+            self.status = format!("Morph {name} has no vertex deltas");
+            cx.notify();
+            return;
+        };
+        let deltas = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let mut deltas = session.morph_deltas(object_index as i32, morph_index, 0);
+            if deltas.is_empty() {
+                deltas = session.morph_deltas(object_index as i32, morph_index, 1);
+            }
+            deltas
+        };
+        if deltas.is_empty() {
+            self.status = format!("Morph {name} has no vertex deltas");
+            cx.notify();
+            return;
+        }
+        let mut positions = base.positions.clone();
+        let mut normals = base.normals.clone();
+        for delta in &deltas {
+            if let Some(position) = positions.get_mut(delta.vertex_index) {
+                position[0] += delta.position_delta[0];
+                position[1] += delta.position_delta[1];
+                position[2] += delta.position_delta[2];
+            }
+            if let Some(normal) = normals.get_mut(delta.vertex_index) {
+                normal[0] += delta.normal_delta[0];
+                normal[1] += delta.normal_delta[1];
+                normal[2] += delta.normal_delta[2];
+            }
+        }
+        self.active_morph = Some(morph_index);
+        self.status = format!("Morph: {name} ({} deltas)", deltas.len());
+        self.upload_vertices(&positions, &normals, cx);
+    }
+
+    fn clear_morph(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.base_mesh.clone() else {
+            return;
+        };
+        self.active_morph = None;
+        self.status = "Morph cleared".to_string();
+        self.upload_vertices(&base.positions, &base.normals, cx);
     }
 
     fn export_mesh(&mut self, cx: &mut Context<Self>) {
@@ -536,6 +635,11 @@ impl Render for UModelApp {
                             .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
                     )
                     .child(
+                        Button::new("clear-morph")
+                            .label("Clear Morph")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
+                    )
+                    .child(
                         Button::new("export")
                             .label("Export")
                             .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
@@ -610,6 +714,8 @@ impl Render for UModelApp {
                                             .children(objects.into_iter().enumerate().map(
                                                 |(i, (name, class))| {
                                                     let is_mesh = class.contains("Mesh");
+                                                    let is_morph = class.contains("MorphTarget");
+                                                    let morph_name = name.clone();
                                                     div()
                                                         .id(SharedString::from(format!("obj-{i}")))
                                                         .px_2()
@@ -622,6 +728,8 @@ impl Render for UModelApp {
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if is_mesh {
                                                                 this.load_mesh(i, cx);
+                                                            } else if is_morph {
+                                                                this.apply_morph(morph_name.clone(), cx);
                                                             }
                                                         }))
                                                 },

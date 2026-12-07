@@ -41,6 +41,13 @@ typedef struct UModelBone
 	float       orientation[4]; // x, y, z, w
 } UModelBone;
 
+typedef struct UModelMorphDelta
+{
+	int   vertex_index;
+	float position_delta[3];
+	float normal_delta[3];
+} UModelMorphDelta;
+
 typedef struct UModelPackageList
 {
 	int          count;
@@ -101,6 +108,11 @@ void umodel_release_texture_data(UModelTextureData* data);
 
 int umodel_get_bone_count(UModelSession* session, int object_index);
 const UModelBone* umodel_get_bones(UModelSession* session, int object_index);
+
+int umodel_get_morph_count(UModelSession* session, int object_index);
+const char* umodel_get_morph_name(UModelSession* session, int object_index, int morph_index);
+int umodel_get_morph_delta_count(UModelSession* session, int object_index, int morph_index, int lod);
+const UModelMorphDelta* umodel_get_morph_deltas(UModelSession* session, int object_index, int morph_index, int lod);
 
 // Export a mesh as .uemodel (plus materials/textures when supported). The
 // directory is created if needed. Returns 1 on success.

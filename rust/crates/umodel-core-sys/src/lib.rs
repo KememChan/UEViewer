@@ -78,6 +78,20 @@ pub struct UModelBone {
     pub orientation: [f32; 4],
 }
 
+#[repr(C)]
+pub struct UModelMorphDelta {
+    pub vertex_index: c_int,
+    pub position_delta: [f32; 3],
+    pub normal_delta: [f32; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct MorphDelta {
+    pub vertex_index: usize,
+    pub position_delta: [f32; 3],
+    pub normal_delta: [f32; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct BoneInfo {
     pub name: String,
@@ -86,6 +100,7 @@ pub struct BoneInfo {
     pub orientation: [f32; 4],
 }
 
+#[derive(Clone, Debug)]
 pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -120,6 +135,10 @@ unsafe extern "C" {
     pub fn umodel_release_texture_data(data: *mut UModelTextureData);
     pub fn umodel_get_bone_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_bones(session: *mut UModelSession, object_index: c_int) -> *const UModelBone;
+    pub fn umodel_get_morph_count(session: *mut UModelSession, object_index: c_int) -> c_int;
+    pub fn umodel_get_morph_name(session: *mut UModelSession, object_index: c_int, morph_index: c_int) -> *const c_char;
+    pub fn umodel_get_morph_delta_count(session: *mut UModelSession, object_index: c_int, morph_index: c_int, lod: c_int) -> c_int;
+    pub fn umodel_get_morph_deltas(session: *mut UModelSession, object_index: c_int, morph_index: c_int, lod: c_int) -> *const UModelMorphDelta;
     pub fn umodel_export_mesh(session: *mut UModelSession, object_index: c_int, directory: *const c_char) -> c_int;
     pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
@@ -373,6 +392,41 @@ impl Session {
                 parent_index: bone.parent_index,
                 position: bone.position,
                 orientation: bone.orientation,
+            })
+            .collect()
+    }
+
+
+    pub fn morph_names(&self, object_index: i32) -> Vec<String> {
+        let count = unsafe { umodel_get_morph_count(self.raw, object_index) }.max(0);
+        let mut names = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let name = unsafe { umodel_get_morph_name(self.raw, object_index, index) };
+            names.push(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+        }
+        names
+    }
+
+    pub fn morph_deltas(&self, object_index: i32, morph_index: usize, lod: i32) -> Vec<MorphDelta> {
+        let count = unsafe {
+            umodel_get_morph_delta_count(self.raw, object_index, morph_index as i32, lod)
+        }
+        .max(0) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let ptr = unsafe {
+            umodel_get_morph_deltas(self.raw, object_index, morph_index as i32, lod)
+        };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, count) };
+        raw.iter()
+            .map(|delta| MorphDelta {
+                vertex_index: delta.vertex_index.max(0) as usize,
+                position_delta: delta.position_delta,
+                normal_delta: delta.normal_delta,
             })
             .collect()
     }
