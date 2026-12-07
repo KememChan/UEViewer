@@ -92,6 +92,17 @@ Override them with:
 - Next: animation playback, true zero-copy GPUI interop, a directory picker
   for export, and full parity with the ImGui frontend.
 
+## Package discovery
+
+A small diagnostic example prints package names matching a pattern:
+
+    cargo build -p umodel-core-sys --example find
+    Copy-Item keys.json rust\target\debug\examples\
+    .\rust\target\debug\examples\find.exe "R2T1Lili"
+
+Set `UMODEL_GAME_PATH` and `UMODEL_GAME` (the numeric game id) to scan a
+different game.
+
 ## Known limitations
 
 - Some Wuthering Waves texture packages are not exposed by the mounted pak
