@@ -1,15 +1,15 @@
+use glam::{Mat4, Quat, Vec3};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     label::Label,
 };
-use glam::{Mat4, Quat, Vec3};
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use umodel_core_sys::{BoneInfo, MeshData, Session};
-use umodel_viewport::{ViewportRenderer, ViewportSection, ViewportTexture};
+use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
 const VIEWPORT_HEIGHT: u32 = 700;
@@ -25,7 +25,9 @@ struct LoadedState {
 struct UModelApp {
     renderer: ViewportRenderer,
     image: Arc<RenderImage>,
-    angle: f32,
+    camera: OrbitCamera,
+    dragging: bool,
+    last_mouse: Option<(f32, f32)>,
     frame: u64,
     status: String,
     session: Option<Session>,
@@ -49,14 +51,16 @@ impl UModelApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Self> {
         let mut renderer = ViewportRenderer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?;
         renderer.clear();
-        let image = render_image(&mut renderer, 0.0)?;
-        let query_text =
-            std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
+        let camera = renderer.default_camera();
+        let image = render_image(&mut renderer, camera)?;
+        let query_text = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());
         let query = cx.new(|cx| InputState::new(window, cx).default_value(query_text));
         Ok(Self {
             renderer,
             image,
-            angle: 0.0,
+            camera,
+            dragging: false,
+            last_mouse: None,
             frame: 0,
             status: "Scanning game files…".to_string(),
             session: None,
@@ -86,7 +90,8 @@ impl UModelApp {
                 .background_executor()
                 .spawn(async move { load_default() })
                 .await;
-            this.update(cx, |this, cx| this.apply_loaded(loaded, cx)).ok();
+            this.update(cx, |this, cx| this.apply_loaded(loaded, cx))
+                .ok();
         })
         .detach();
     }
@@ -196,8 +201,7 @@ impl UModelApp {
                 let texture = session
                     .material_texture(object_index as i32, 0, section.material_index, 0)
                     .and_then(|texture| {
-                        let expected =
-                            texture.width as usize * texture.height as usize * 4;
+                        let expected = texture.width as usize * texture.height as usize * 4;
                         if texture.width == 0
                             || texture.height == 0
                             || texture.rgba.len() < expected
@@ -283,8 +287,8 @@ impl UModelApp {
             return;
         }
         self.renderer.set_pose(&[]);
-        self.angle = 0.0;
-        match render_image(&mut self.renderer, self.angle) {
+        self.camera = self.renderer.default_camera();
+        match render_image(&mut self.renderer, self.camera) {
             Ok(image) => self.image = image,
             Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
@@ -303,8 +307,12 @@ impl UModelApp {
 
     fn rerender(&mut self, cx: &mut Context<Self>) {
         self.frame = self.frame.wrapping_add(1);
-        self.angle += 0.25;
-        match render_image(&mut self.renderer, self.angle) {
+        self.camera.yaw += 0.25;
+        self.redraw(cx);
+    }
+
+    fn redraw(&mut self, cx: &mut Context<Self>) {
+        match render_image(&mut self.renderer, self.camera) {
             Ok(image) => self.image = image,
             Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
@@ -336,8 +344,12 @@ impl UModelApp {
         self.apply_pose(cx);
     }
 
-
-    fn upload_vertices(&mut self, positions: &[[f32; 3]], normals: &[[f32; 3]], cx: &mut Context<Self>) {
+    fn upload_vertices(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        cx: &mut Context<Self>,
+    ) {
         let Some(base) = self.base_mesh.clone() else {
             return;
         };
@@ -356,7 +368,7 @@ impl UModelApp {
             return;
         }
         if self.bones.is_empty() {
-            match render_image(&mut self.renderer, self.angle) {
+            match render_image(&mut self.renderer, self.camera) {
                 Ok(image) => self.image = image,
                 Err(error) => eprintln!("viewport render failed: {error:#}"),
             }
@@ -373,7 +385,10 @@ impl UModelApp {
         let Some(base) = self.base_mesh.clone() else {
             return;
         };
-        let Some(morph_index) = self.morph_names.iter().position(|candidate| candidate == &name)
+        let Some(morph_index) = self
+            .morph_names
+            .iter()
+            .position(|candidate| candidate == &name)
         else {
             self.status = format!("Morph {name} has no vertex deltas");
             cx.notify();
@@ -471,7 +486,7 @@ impl UModelApp {
             skin.push(*world * reference.inverse());
         }
         self.renderer.set_pose(&skin);
-        match render_image(&mut self.renderer, self.angle) {
+        match render_image(&mut self.renderer, self.camera) {
             Ok(image) => self.image = image,
             Err(error) => eprintln!("viewport render failed: {error:#}"),
         }
@@ -495,10 +510,7 @@ fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
         };
         let extra = pose.get(index).copied().unwrap_or(Quat::IDENTITY);
         let rotation = extra * base;
-        let local = Mat4::from_rotation_translation(
-            rotation,
-            Vec3::from_array(bone.position),
-        );
+        let local = Mat4::from_rotation_translation(rotation, Vec3::from_array(bone.position));
         let parent = bone.parent_index;
         worlds[index] = if parent >= 0 && (parent as usize) < index {
             worlds[parent as usize] * local
@@ -509,8 +521,11 @@ fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
     worlds
 }
 
-fn render_image(renderer: &mut ViewportRenderer, angle: f32) -> anyhow::Result<Arc<RenderImage>> {
-    let rgba = renderer.render_rgba(angle)?;
+fn render_image(
+    renderer: &mut ViewportRenderer,
+    camera: OrbitCamera,
+) -> anyhow::Result<Arc<RenderImage>> {
+    let rgba = renderer.render_rgba(camera)?;
     let (width, height) = renderer.size();
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| anyhow::anyhow!("invalid viewport image buffer"))?;
@@ -563,9 +578,7 @@ fn load_default() -> LoadedState {
         objects.push((session.object_name(i), session.object_class(i)));
     }
 
-    let mesh_index = objects
-        .iter()
-        .position(|(_, class)| class.contains("Mesh"));
+    let mesh_index = objects.iter().position(|(_, class)| class.contains("Mesh"));
     let status = match mesh_index {
         Some(_) => format!("{} objects", objects.len()),
         None => "No mesh object found in package".to_string(),
@@ -625,9 +638,7 @@ impl Render for UModelApp {
                     .child(
                         Button::new("rotate-bone")
                             .label("Rotate Bone")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rotate_selected_bone(cx)
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx))),
                     )
                     .child(
                         Button::new("reset-pose")
@@ -682,6 +693,54 @@ impl Render for UModelApp {
                             .h_full()
                             .items_center()
                             .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    this.dragging = true;
+                                    this.last_mouse = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    ));
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if !this.dragging {
+                                    return;
+                                }
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    this.dragging = false;
+                                    this.last_mouse = None;
+                                    return;
+                                }
+                                let position =
+                                    (f32::from(event.position.x), f32::from(event.position.y));
+                                if let Some(last) = this.last_mouse {
+                                    let dx = position.0 - last.0;
+                                    let dy = position.1 - last.1;
+                                    this.camera.yaw -= dx * 0.01;
+                                    this.camera.pitch =
+                                        (this.camera.pitch + dy * 0.01).clamp(-1.45, 1.45);
+                                    this.redraw(cx);
+                                }
+                                this.last_mouse = Some(position);
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.dragging = false;
+                                    this.last_mouse = None;
+                                }),
+                            )
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                                let delta = match event.delta {
+                                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                                    ScrollDelta::Lines(p) => p.y * 30.0,
+                                };
+                                let factor = (-delta * 0.0015).exp();
+                                this.camera.distance =
+                                    (this.camera.distance * factor).clamp(0.05, 10000.0);
+                                this.redraw(cx);
+                            }))
                             .child(
                                 img(self.image.clone())
                                     .object_fit(ObjectFit::Contain)
@@ -725,13 +784,18 @@ impl Render for UModelApp {
                                                         .child(Label::new(format!(
                                                             "{name}  [{class}]"
                                                         )))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if is_mesh {
-                                                                this.load_mesh(i, cx);
-                                                            } else if is_morph {
-                                                                this.apply_morph(morph_name.clone(), cx);
-                                                            }
-                                                        }))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if is_mesh {
+                                                                    this.load_mesh(i, cx);
+                                                                } else if is_morph {
+                                                                    this.apply_morph(
+                                                                        morph_name.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
                                                 },
                                             )),
                                     ),
@@ -756,9 +820,7 @@ impl Render for UModelApp {
                                                 |(i, bone)| {
                                                     let selected = selected_bone == Some(i);
                                                     div()
-                                                        .id(SharedString::from(format!(
-                                                            "bone-{i}"
-                                                        )))
+                                                        .id(SharedString::from(format!("bone-{i}")))
                                                         .px_2()
                                                         .py_1()
                                                         .cursor_pointer()
@@ -787,16 +849,13 @@ impl Render for UModelApp {
 }
 
 fn main() {
-    application()
-        .with_assets(assets::Assets)
-        .run(|cx| {
-            init(cx);
-            open_window(WindowOptions::default(), cx, |window, cx| {
-                let app = cx
-                    .new(|cx| UModelApp::new(window, cx).expect("failed to create viewport"));
-                app.update(cx, |app, cx| app.start_loading(cx));
-                app
-            })
-            .detach_and_log_err(cx);
-        });
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
+        open_window(WindowOptions::default(), cx, |window, cx| {
+            let app = cx.new(|cx| UModelApp::new(window, cx).expect("failed to create viewport"));
+            app.update(cx, |app, cx| app.start_loading(cx));
+            app
+        })
+        .detach_and_log_err(cx);
+    });
 }

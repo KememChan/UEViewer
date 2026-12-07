@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int};
 
 #[repr(C)]
 pub struct UModelPackageList {
@@ -11,7 +11,6 @@ pub struct PackageList {
     pub names: Vec<String>,
     pub paths: Vec<String>,
 }
-
 
 #[repr(C)]
 pub struct UModelMeshSection {
@@ -125,22 +124,72 @@ unsafe extern "C" {
     pub fn umodel_set_game_override(session: *mut UModelSession, game: c_int) -> c_int;
     pub fn umodel_set_root(session: *mut UModelSession, path: *const c_char) -> c_int;
     pub fn umodel_load_package(session: *mut UModelSession, path: *const c_char) -> c_int;
-    pub fn umodel_find_packages(session: *mut UModelSession, pattern: *const c_char, out: *mut UModelPackageList) -> c_int;
+    pub fn umodel_find_packages(
+        session: *mut UModelSession,
+        pattern: *const c_char,
+        out: *mut UModelPackageList,
+    ) -> c_int;
     pub fn umodel_release_package_list(list: *mut UModelPackageList);
-    pub fn umodel_get_mesh_section_count(session: *mut UModelSession, object_index: c_int, lod: c_int) -> c_int;
-    pub fn umodel_get_mesh_sections(session: *mut UModelSession, object_index: c_int, lod: c_int) -> *const UModelMeshSection;
-    pub fn umodel_get_material_count(session: *mut UModelSession, object_index: c_int, lod: c_int) -> c_int;
-    pub fn umodel_get_materials(session: *mut UModelSession, object_index: c_int, lod: c_int) -> *const UModelMaterialInfo;
-    pub fn umodel_get_material_texture(session: *mut UModelSession, object_index: c_int, lod: c_int, material_index: c_int, slot: c_int, out: *mut UModelTextureData) -> c_int;
+    pub fn umodel_get_mesh_section_count(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+    ) -> c_int;
+    pub fn umodel_get_mesh_sections(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+    ) -> *const UModelMeshSection;
+    pub fn umodel_get_material_count(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+    ) -> c_int;
+    pub fn umodel_get_materials(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+    ) -> *const UModelMaterialInfo;
+    pub fn umodel_get_material_texture(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+        material_index: c_int,
+        slot: c_int,
+        out: *mut UModelTextureData,
+    ) -> c_int;
     pub fn umodel_release_texture_data(data: *mut UModelTextureData);
     pub fn umodel_get_bone_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_bones(session: *mut UModelSession, object_index: c_int) -> *const UModelBone;
     pub fn umodel_get_morph_count(session: *mut UModelSession, object_index: c_int) -> c_int;
-    pub fn umodel_get_morph_name(session: *mut UModelSession, object_index: c_int, morph_index: c_int) -> *const c_char;
-    pub fn umodel_get_morph_delta_count(session: *mut UModelSession, object_index: c_int, morph_index: c_int, lod: c_int) -> c_int;
-    pub fn umodel_get_morph_deltas(session: *mut UModelSession, object_index: c_int, morph_index: c_int, lod: c_int) -> *const UModelMorphDelta;
-    pub fn umodel_export_mesh(session: *mut UModelSession, object_index: c_int, directory: *const c_char) -> c_int;
-    pub fn umodel_get_mesh_data(session: *mut UModelSession, object_index: c_int, lod: c_int, out: *mut UModelMeshData) -> c_int;
+    pub fn umodel_get_morph_name(
+        session: *mut UModelSession,
+        object_index: c_int,
+        morph_index: c_int,
+    ) -> *const c_char;
+    pub fn umodel_get_morph_delta_count(
+        session: *mut UModelSession,
+        object_index: c_int,
+        morph_index: c_int,
+        lod: c_int,
+    ) -> c_int;
+    pub fn umodel_get_morph_deltas(
+        session: *mut UModelSession,
+        object_index: c_int,
+        morph_index: c_int,
+        lod: c_int,
+    ) -> *const UModelMorphDelta;
+    pub fn umodel_export_mesh(
+        session: *mut UModelSession,
+        object_index: c_int,
+        directory: *const c_char,
+    ) -> c_int;
+    pub fn umodel_get_mesh_data(
+        session: *mut UModelSession,
+        object_index: c_int,
+        lod: c_int,
+        out: *mut UModelMeshData,
+    ) -> c_int;
     pub fn umodel_release_mesh_data(data: *mut UModelMeshData);
     pub fn umodel_get_object_count(session: *mut UModelSession) -> c_int;
     pub fn umodel_get_object_name(session: *mut UModelSession, index: c_int) -> *const c_char;
@@ -170,11 +219,19 @@ impl Session {
     }
 
     pub fn version() -> String {
-        unsafe { CStr::from_ptr(umodel_version()).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(umodel_version())
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn last_error(&self) -> String {
-        unsafe { CStr::from_ptr(umodel_get_last_error(self.raw)).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(umodel_get_last_error(self.raw))
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn set_game_override(&self, game: i32) -> bool {
@@ -204,7 +261,8 @@ impl Session {
             names: std::ptr::null(),
             paths: std::ptr::null(),
         };
-        let count = unsafe { umodel_find_packages(self.raw, pattern.as_ptr(), &mut raw) }.max(0) as usize;
+        let count =
+            unsafe { umodel_find_packages(self.raw, pattern.as_ptr(), &mut raw) }.max(0) as usize;
         let mut names = Vec::with_capacity(count);
         let mut paths = Vec::with_capacity(count);
         for i in 0..count {
@@ -250,11 +308,19 @@ impl Session {
             .chunks_exact(2)
             .map(|c| [c[0], c[1]])
             .collect();
-        let indices = unsafe { std::slice::from_raw_parts(raw.indices, raw.index_count as usize) }.to_vec();
+        let indices =
+            unsafe { std::slice::from_raw_parts(raw.indices, raw.index_count as usize) }.to_vec();
         let bone_indices = if !raw.bone_indices.is_null() {
             unsafe { std::slice::from_raw_parts(raw.bone_indices, n * 4) }
                 .chunks_exact(4)
-                .map(|c| [c[0].max(0) as u16, c[1].max(0) as u16, c[2].max(0) as u16, c[3].max(0) as u16])
+                .map(|c| {
+                    [
+                        c[0].max(0) as u16,
+                        c[1].max(0) as u16,
+                        c[2].max(0) as u16,
+                        c[3].max(0) as u16,
+                    ]
+                })
                 .collect()
         } else {
             Vec::new()
@@ -262,7 +328,14 @@ impl Session {
         let bone_weights = if !raw.bone_weights.is_null() {
             unsafe { std::slice::from_raw_parts(raw.bone_weights, n * 4) }
                 .chunks_exact(4)
-                .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0])
+                .map(|c| {
+                    [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                        c[3] as f32 / 255.0,
+                    ]
+                })
                 .collect()
         } else {
             Vec::new()
@@ -282,9 +355,9 @@ impl Session {
         })
     }
 
-
     pub fn mesh_sections(&self, object_index: i32, lod: i32) -> Vec<MeshSection> {
-        let count = unsafe { umodel_get_mesh_section_count(self.raw, object_index, lod) }.max(0) as usize;
+        let count =
+            unsafe { umodel_get_mesh_section_count(self.raw, object_index, lod) }.max(0) as usize;
         if count == 0 {
             return Vec::new();
         }
@@ -303,7 +376,8 @@ impl Session {
     }
 
     pub fn materials(&self, object_index: i32, lod: i32) -> Vec<MaterialInfo> {
-        let count = unsafe { umodel_get_material_count(self.raw, object_index, lod) }.max(0) as usize;
+        let count =
+            unsafe { umodel_get_material_count(self.raw, object_index, lod) }.max(0) as usize;
         if count == 0 {
             return Vec::new();
         }
@@ -364,8 +438,6 @@ impl Session {
         })
     }
 
-
-
     pub fn export_mesh(&self, object_index: i32, directory: &str) -> bool {
         let path = match CString::new(directory) {
             Ok(path) => path,
@@ -396,13 +468,16 @@ impl Session {
             .collect()
     }
 
-
     pub fn morph_names(&self, object_index: i32) -> Vec<String> {
         let count = unsafe { umodel_get_morph_count(self.raw, object_index) }.max(0);
         let mut names = Vec::with_capacity(count as usize);
         for index in 0..count {
             let name = unsafe { umodel_get_morph_name(self.raw, object_index, index) };
-            names.push(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+            names.push(
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         names
     }
@@ -415,9 +490,8 @@ impl Session {
         if count == 0 {
             return Vec::new();
         }
-        let ptr = unsafe {
-            umodel_get_morph_deltas(self.raw, object_index, morph_index as i32, lod)
-        };
+        let ptr =
+            unsafe { umodel_get_morph_deltas(self.raw, object_index, morph_index as i32, lod) };
         if ptr.is_null() {
             return Vec::new();
         }
@@ -436,15 +510,27 @@ impl Session {
     }
 
     pub fn object_name(&self, index: i32) -> String {
-        unsafe { CStr::from_ptr(umodel_get_object_name(self.raw, index)).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(umodel_get_object_name(self.raw, index))
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn object_class(&self, index: i32) -> String {
-        unsafe { CStr::from_ptr(umodel_get_object_class(self.raw, index)).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(umodel_get_object_class(self.raw, index))
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn object_package(&self, index: i32) -> String {
-        unsafe { CStr::from_ptr(umodel_get_object_package(self.raw, index)).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(umodel_get_object_package(self.raw, index))
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub fn clear_objects(&self) {

@@ -43,6 +43,23 @@ struct Uniforms {
     bones: [[[f32; 4]; 4]; MAX_BONES],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct OrbitCamera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            yaw: 1.816,
+            pitch: 0.16,
+            distance: 2.5,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ViewportTexture {
     pub width: u32,
@@ -246,12 +263,21 @@ impl ViewportRenderer {
             center: Vec3::ZERO,
             radius: 1.8,
         };
-        renderer.update_uniforms(0.0);
+        renderer.update_uniforms(OrbitCamera::default());
         Ok(renderer)
     }
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Camera framing that shows the whole mesh from the front.
+    pub fn default_camera(&self) -> OrbitCamera {
+        OrbitCamera {
+            yaw: 1.816,
+            pitch: 0.16,
+            distance: self.radius * 2.5,
+        }
     }
 
     /// Stop drawing the mesh while keeping the renderer (and its targets) alive.
@@ -332,7 +358,8 @@ impl ViewportRenderer {
     /// identity; extra entries beyond MAX_BONES are ignored.
     pub fn set_pose(&mut self, matrices: &[Mat4]) {
         self.pose.clear();
-        self.pose.extend_from_slice(&matrices[..matrices.len().min(MAX_BONES)]);
+        self.pose
+            .extend_from_slice(&matrices[..matrices.len().min(MAX_BONES)]);
         if self.pose.is_empty() {
             self.pose.push(Mat4::IDENTITY);
         }
@@ -439,19 +466,23 @@ impl ViewportRenderer {
         Ok(())
     }
 
-    fn update_uniforms(&mut self, angle: f32) {
+    fn update_uniforms(&mut self, camera: OrbitCamera) {
         let aspect = self.width as f32 / self.height as f32;
         let proj = Mat4::perspective_rh(
             45.0_f32.to_radians(),
             aspect,
-            self.radius * 0.01,
-            self.radius * 100.0,
+            (camera.distance * 0.01).max(0.001),
+            (camera.distance * 100.0).max(1.0),
         );
+        let cos_pitch = camera.pitch.cos();
         let eye = self.center
-            + Vec3::new(-self.radius * 0.6, self.radius * 2.4, self.radius * 0.40);
+            + Vec3::new(
+                camera.distance * cos_pitch * camera.yaw.cos(),
+                camera.distance * cos_pitch * camera.yaw.sin(),
+                camera.distance * camera.pitch.sin(),
+            );
         let view = Mat4::look_at_rh(eye, self.center, Vec3::Z);
-        // Unreal uses Z-up; rotate around Z for the turntable.
-        let model = Mat4::from_rotation_z(angle);
+        let model = Mat4::IDENTITY;
         let view_proj = proj * view;
         let mut bones = [Mat4::IDENTITY.to_cols_array_2d(); MAX_BONES];
         for (index, matrix) in self.pose.iter().take(MAX_BONES).enumerate() {
@@ -466,9 +497,9 @@ impl ViewportRenderer {
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Render one frame and return tightly packed RGBA8 pixels.
-    pub fn render_rgba(&mut self, angle: f32) -> Result<Vec<u8>> {
-        self.update_uniforms(angle);
+    /// Render one frame with the given orbit camera and return RGBA8 pixels.
+    pub fn render_rgba(&mut self, camera: OrbitCamera) -> Result<Vec<u8>> {
+        self.update_uniforms(camera);
         let bytes_per_pixel = 4u32;
         let unpadded_bytes_per_row = self.width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -481,9 +512,11 @@ impl ViewportRenderer {
             mapped_at_creation: false,
         });
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("umodel-viewport encoder"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("umodel-viewport encoder"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("umodel-viewport pass"),
@@ -647,21 +680,65 @@ fn create_bind_group(
 
 fn create_cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
     let vertices: [Vertex; 8] = [
-        Vertex { position: [-1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [ 1.0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [ 1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [-1.0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [-1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [ 1.0, -1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 0.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [ 1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [1.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
-        Vertex { position: [-1.0,  1.0,  1.0], normal: [0.0, 0.0,  1.0], uv: [0.0, 1.0], bone_indices: [0; 4], bone_weights: [1.0, 0.0, 0.0, 0.0] },
+        Vertex {
+            position: [-1.0, -1.0, -1.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 0.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [1.0, -1.0, -1.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [1.0, 0.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [1.0, 1.0, -1.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [1.0, 1.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [-1.0, 1.0, -1.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 1.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [-1.0, -1.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [1.0, -1.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [1.0, 0.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [1.0, 1.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [1.0, 1.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
+        Vertex {
+            position: [-1.0, 1.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 1.0],
+            bone_indices: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        },
     ];
     let indices: [u32; 36] = [
-        0, 1, 2, 0, 2, 3,
-        4, 6, 5, 4, 7, 6,
-        0, 4, 5, 0, 5, 1,
-        3, 2, 6, 3, 6, 7,
-        0, 3, 7, 0, 7, 4,
+        0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7, 4,
         1, 5, 6, 1, 6, 2,
     ];
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -684,7 +761,11 @@ fn create_targets(
 ) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
     let color = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("umodel-viewport color"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -695,7 +776,11 @@ fn create_targets(
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("umodel-viewport depth"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,

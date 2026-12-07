@@ -80,6 +80,8 @@ Override them with:
   sections, material info, and diffuse texture decoding (RGBA8).
 - The viewport draws one textured sub-draw per mesh section. Textures that
   cannot be resolved stay on a neutral fallback material.
+- Camera controls: drag the viewport with the left mouse button to orbit,
+  scroll to zoom, or use the Rotate button for a fixed turntable step.
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   The Lili test mesh has 367 bones.
