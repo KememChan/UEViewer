@@ -76,6 +76,11 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 }
 
 @fragment
+fn fs_wire(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.88, 0.62, 0.32, 0.85);
+}
+
+@fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let light = normalize(vec3<f32>(0.35, -0.55, 0.9));

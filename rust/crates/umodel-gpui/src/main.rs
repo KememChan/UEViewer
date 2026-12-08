@@ -10,6 +10,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use smallvec::SmallVec;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +79,8 @@ struct UModelApp {
     last_animation_tick: Option<Instant>,
     wireframe: bool,
     show_grid: bool,
+    viewport_rect: Rc<RefCell<Option<(f32, f32, f32, f32)>>>,
+    drag_start: Option<(f32, f32)>,
     selected_bone: Option<usize>,
     base_mesh: Option<MeshData>,
     mesh_sections: Vec<ViewportSection>,
@@ -102,6 +106,10 @@ impl UModelApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Self> {
         let mut renderer = ViewportRenderer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?;
         renderer.clear();
+        let wireframe = std::env::var("UMODEL_WIREFRAME").is_ok();
+        let show_grid = std::env::var("UMODEL_NO_GRID").is_err();
+        renderer.set_wireframe(wireframe);
+        renderer.set_grid_visible(show_grid);
         let camera = renderer.default_camera();
         let image = render_image(&mut renderer, camera)?;
         let root_text = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
@@ -143,8 +151,10 @@ impl UModelApp {
             animation_speed: 1.0,
             animation_loop_running: false,
             last_animation_tick: None,
-            wireframe: false,
-            show_grid: true,
+            wireframe,
+            show_grid,
+            viewport_rect: Rc::new(RefCell::new(None)),
+            drag_start: None,
             selected_bone: None,
             base_mesh: None,
             mesh_sections: Vec::new(),
@@ -900,6 +910,100 @@ impl UModelApp {
         self.redraw(cx);
     }
 
+    fn toggle_wireframe(&mut self, cx: &mut Context<Self>) {
+        self.wireframe = !self.wireframe;
+        self.renderer.set_wireframe(self.wireframe);
+        self.status = if self.wireframe {
+            "Wireframe on".to_string()
+        } else {
+            "Wireframe off".to_string()
+        };
+        self.redraw(cx);
+    }
+
+    fn toggle_grid(&mut self, cx: &mut Context<Self>) {
+        self.show_grid = !self.show_grid;
+        self.renderer.set_grid_visible(self.show_grid);
+        self.status = if self.show_grid {
+            "Grid on".to_string()
+        } else {
+            "Grid off".to_string()
+        };
+        self.redraw(cx);
+    }
+
+    fn pick_bone(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if std::env::var("UMODEL_PICK_DEBUG").is_ok() {
+            eprintln!(
+                "PICK click at ({}, {}) rect={:?}",
+                f32::from(position.x),
+                f32::from(position.y),
+                *self.viewport_rect.borrow()
+            );
+        }
+        if let Some(start) = self.drag_start {
+            let dx = f32::from(position.x) - start.0;
+            let dy = f32::from(position.y) - start.1;
+            if dx * dx + dy * dy > 64.0 {
+                return;
+            }
+        }
+        let Some((rx, ry, rw, rh)) = *self.viewport_rect.borrow() else {
+            return;
+        };
+        if rw <= 0.0 || rh <= 0.0 || self.bones.is_empty() {
+            return;
+        }
+        let (image_w, image_h) = self.renderer.size();
+        let image_w = image_w as f32;
+        let image_h = image_h as f32;
+        let scale = (rw / image_w).min(rh / image_h);
+        let content_w = image_w * scale;
+        let content_h = image_h * scale;
+        let offset_x = (rw - content_w) * 0.5;
+        let offset_y = (rh - content_h) * 0.5;
+        let local_x = f32::from(position.x) - rx - offset_x;
+        let local_y = f32::from(position.y) - ry - offset_y;
+        if local_x < 0.0 || local_y < 0.0 || local_x > content_w || local_y > content_h {
+            return;
+        }
+        let u = local_x / content_w;
+        let v = local_y / content_h;
+        let view_proj = self.renderer.view_projection(self.camera);
+        let worlds = compute_bone_worlds(&self.bones, &self.bone_local, &self.bone_pose);
+        let mut best: Option<(usize, f32)> = None;
+        for (index, world) in worlds.iter().enumerate() {
+            let clip = view_proj * world.transform_point3(Vec3::ZERO).extend(1.0);
+            if clip.w <= 1e-4 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if !(-1.0..=1.0).contains(&ndc.z) {
+                continue;
+            }
+            let bone_u = ndc.x * 0.5 + 0.5;
+            let bone_v = 0.5 - ndc.y * 0.5;
+            let d2 = (bone_u - u) * (bone_u - u) + (bone_v - v) * (bone_v - v);
+            if d2 < 0.0018 && best.is_none_or(|(_, best_d)| d2 < best_d) {
+                best = Some((index, d2));
+            }
+        }
+        if let Some((index, _)) = best {
+            if std::env::var("UMODEL_PICK_DEBUG").is_ok() {
+                if let Some(bone) = self.bones.get(index) {
+                    eprintln!("PICK selected {} ({})", index, bone.name);
+                }
+            }
+            self.select_bone(index, cx);
+        } else {
+            if std::env::var("UMODEL_PICK_DEBUG").is_ok() {
+                eprintln!("PICK none at u={u:.3} v={v:.3}");
+            }
+            self.status = "Click near a joint to select a bone".to_string();
+            cx.notify();
+        }
+    }
+
     fn next_lod(&mut self, cx: &mut Context<Self>) {
         let Some(object_index) = self.current_mesh else {
             self.status = "Load a mesh first".to_string();
@@ -1505,6 +1609,16 @@ impl Render for UModelApp {
         if self.animation_playing && !self.animation_loop_running {
             self.start_animation_loop(window, cx);
         }
+        if std::env::var("UMODEL_FORCE_REDRAW").is_ok() {
+            match render_image(&mut self.renderer, self.camera) {
+                Ok(image) => self.image = image,
+                Err(error) => eprintln!("viewport render failed: {error:#}"),
+            }
+            let entity = cx.entity();
+            window.on_next_frame(move |_, app| {
+                entity.update(app, |_, cx| cx.notify());
+            });
+        }
         let packages = self.packages.clone();
         let selected_package = self.selected_package.clone();
         let objects = self.objects.clone();
@@ -1520,7 +1634,10 @@ impl Render for UModelApp {
         let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
         let show_skeleton = self.show_skeleton;
         let colorize_materials = self.colorize_materials;
+        let wireframe = self.wireframe;
+        let show_grid = self.show_grid;
         let animations = self.animations.clone();
+        let viewport_rect = self.viewport_rect.clone();
         let animation_loading = self.animation_loading;
         let selected_animation = self.selected_animation;
         let animation_playing = self.animation_playing;
@@ -1798,10 +1915,24 @@ impl Render for UModelApp {
                                 linear_color_stop(theme::viewport_top(), 0.0),
                                 linear_color_stop(theme::viewport_bottom(), 1.0),
                             ))
+                            .on_children_prepainted(move |bounds, _, _| {
+                                if let Some(bounds) = bounds.first() {
+                                    *viewport_rect.borrow_mut() = Some((
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.origin.y),
+                                        f32::from(bounds.size.width),
+                                        f32::from(bounds.size.height),
+                                    ));
+                                }
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, _| {
                                     this.drag_mode = Some(DragMode::Orbit);
+                                    this.drag_start = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    ));
                                     this.last_mouse = Some((
                                         f32::from(event.position.x),
                                         f32::from(event.position.y),
@@ -1850,9 +1981,10 @@ impl Render for UModelApp {
                             }))
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, _| {
+                                cx.listener(|this, event: &MouseUpEvent, _, cx| {
                                     this.drag_mode = None;
                                     this.last_mouse = None;
+                                    this.pick_bone(event.position, cx);
                                 }),
                             )
                             .on_mouse_up(
@@ -1897,6 +2029,25 @@ impl Render for UModelApp {
                                     .gap(px(6.))
                                     .child(ui_badge(mesh_label))
                                     .child(ui_badge(lod_label)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(10.))
+                                    .right(px(10.))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.))
+                                    .child(
+                                        ui_small_button("wire-toggle", "Wire", wireframe).on_click(
+                                            cx.listener(|this, _, _, cx| this.toggle_wireframe(cx)),
+                                        ),
+                                    )
+                                    .child(
+                                        ui_small_button("grid-toggle", "Grid", show_grid).on_click(
+                                            cx.listener(|this, _, _, cx| this.toggle_grid(cx)),
+                                        ),
+                                    ),
                             )
                             .child(
                                 div()

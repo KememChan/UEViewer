@@ -98,6 +98,11 @@ Override them with:
   Color/Grey switches untextured sections to stable per-material colors.
 - Camera controls: left-drag to orbit, right-drag to pan, scroll to zoom.
   Reset Cam re-frames the mesh; Rotate does a fixed turntable step.
+- Viewport overlays: a subtle ground grid (accent axis lines) and a GPU
+  wireframe pass (`POLYGON_MODE_LINE`, skinned, so it follows the pose).
+  `Wire` and `Grid` toggles float at the top-right of the viewport.
+- Click a joint in the viewport to select that bone (nearest projected joint);
+  the Skeleton list stays available for precise selection.
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   Show/Hide toggles a skeleton line overlay, and LOD cycles the mesh LODs

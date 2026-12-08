@@ -111,6 +111,11 @@ pub struct ViewportRenderer {
     line_pipeline: wgpu::RenderPipeline,
     line_vertex_buffer: wgpu::Buffer,
     line_vertex_count: u32,
+    grid_vertex_buffer: wgpu::Buffer,
+    grid_vertex_count: u32,
+    wire_pipeline: Option<wgpu::RenderPipeline>,
+    show_wireframe: bool,
+    grid_visible: bool,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -149,8 +154,16 @@ impl ViewportRenderer {
             apply_limit_buckets: false,
         }))
         .context("no suitable wgpu adapter")?;
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE)
+        {
+            required_features |= wgpu::Features::POLYGON_MODE_LINE;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("umodel-viewport"),
+            required_features,
             ..Default::default()
         }))
         .context("failed to create wgpu device")?;
@@ -310,6 +323,60 @@ impl ViewportRenderer {
             mapped_at_creation: false,
         });
 
+        let wire_pipeline = if device
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE)
+        {
+            Some(
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("umodel-viewport wireframe pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(Vertex::layout())],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_wire"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Line,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                }),
+            )
+        } else {
+            None
+        };
+
+        let grid_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("umodel-viewport grid vertices"),
+            size: (mem::size_of::<LineVertex>() * 2) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let (vertex_buffer, index_buffer, index_count) = create_cube(&device);
         let (color_texture, color_view, depth_view) = create_targets(&device, width, height);
         let mut renderer = Self {
@@ -319,6 +386,11 @@ impl ViewportRenderer {
             line_pipeline,
             line_vertex_buffer,
             line_vertex_count: 0,
+            grid_vertex_buffer,
+            grid_vertex_count: 0,
+            wire_pipeline,
+            show_wireframe: false,
+            grid_visible: true,
             vertex_buffer,
             index_buffer,
             index_count,
@@ -428,6 +500,80 @@ impl ViewportRenderer {
             Some((bone_indices, bone_weights)),
             sections,
         )
+    }
+
+    /// Show or hide the ground grid.
+    pub fn set_grid_visible(&mut self, visible: bool) {
+        self.grid_visible = visible;
+    }
+
+    /// Toggle the wireframe overlay (requires POLYGON_MODE_LINE support).
+    pub fn set_wireframe(&mut self, enabled: bool) {
+        self.show_wireframe = enabled && self.wire_pipeline.is_some();
+    }
+
+    pub fn wireframe_supported(&self) -> bool {
+        self.wire_pipeline.is_some()
+    }
+
+    /// View-projection matrix used by the renderer for the given camera.
+    pub fn view_projection(&self, camera: OrbitCamera) -> Mat4 {
+        let aspect = self.width as f32 / self.height as f32;
+        let proj = Mat4::perspective_rh(
+            45.0_f32.to_radians(),
+            aspect,
+            (camera.distance * 0.01).max(0.001),
+            (camera.distance * 100.0).max(1.0),
+        );
+        let cos_pitch = camera.pitch.cos();
+        let target = camera.target;
+        let eye = target
+            + Vec3::new(
+                camera.distance * cos_pitch * camera.yaw.cos(),
+                camera.distance * cos_pitch * camera.yaw.sin(),
+                camera.distance * camera.pitch.sin(),
+            );
+        proj * Mat4::look_at_rh(eye, target, Vec3::Z)
+    }
+
+    fn rebuild_grid(&mut self, floor_z: f32) {
+        let extent = (self.radius * 3.0).max(1.0);
+        let step = extent / 10.0;
+        let mut vertices = Vec::with_capacity(21 * 4);
+        for i in -10..=10 {
+            let offset = i as f32 * step;
+            let color = if i == 0 {
+                [0.52, 0.34, 0.18]
+            } else if i % 5 == 0 {
+                [0.24, 0.27, 0.33]
+            } else {
+                [0.13, 0.15, 0.19]
+            };
+            vertices.push(LineVertex {
+                position: [offset, -extent, floor_z],
+                color,
+            });
+            vertices.push(LineVertex {
+                position: [offset, extent, floor_z],
+                color,
+            });
+            vertices.push(LineVertex {
+                position: [-extent, offset, floor_z],
+                color,
+            });
+            vertices.push(LineVertex {
+                position: [extent, offset, floor_z],
+                color,
+            });
+        }
+        self.grid_vertex_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("umodel-viewport grid"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+        self.grid_vertex_count = vertices.len() as u32;
     }
 
     /// Replace the skeleton overlay line list. Points are consecutive pairs.
@@ -567,6 +713,7 @@ impl ViewportRenderer {
         self.center = (min + max) * 0.5;
         let size = (max - min).length();
         self.radius = (size * 0.5).max(0.1);
+        self.rebuild_grid(min.z);
         Ok(())
     }
 
@@ -651,6 +798,12 @@ impl ViewportRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if self.grid_visible && self.grid_vertex_count > 0 {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.default_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.grid_vertex_buffer.slice(..));
+                pass.draw(0..self.grid_vertex_count, 0..1);
+            }
             pass.set_pipeline(&self.pipeline);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -666,6 +819,27 @@ impl ViewportRenderer {
                 pass.set_bind_group(0, bind_group, &[]);
                 let end = section.first_index + section.index_count;
                 pass.draw_indexed(section.first_index..end, 0, 0..1);
+            }
+            if self.show_wireframe {
+                if let Some(wire) = &self.wire_pipeline {
+                    pass.set_pipeline(wire);
+                    pass.set_bind_group(0, &self.default_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    for section in &self.draw_sections {
+                        if section.index_count == 0 {
+                            continue;
+                        }
+                        let bind_group = if section.bind_group == 0 {
+                            &self.default_bind_group
+                        } else {
+                            &self.section_bind_groups[section.bind_group - 1]
+                        };
+                        pass.set_bind_group(0, bind_group, &[]);
+                        let end = section.first_index + section.index_count;
+                        pass.draw_indexed(section.first_index..end, 0, 0..1);
+                    }
+                }
             }
             if self.line_vertex_count > 0 {
                 pass.set_pipeline(&self.line_pipeline);
