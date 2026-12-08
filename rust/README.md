@@ -122,8 +122,10 @@ Override them with:
   root motion is stripped so the character animates in place. The Animation
   panel lists the full-body clips with durations, supports selection,
   Play/Pause, ±1s seek, a 0.5x/1x/1.5x/2x speed cycle, a progress bar, and
-  Reset. Playback is frame-synced via `Window::on_next_frame`. Additive-only
-  ribbon clips are not listed on their own because they need a base pose.
+  Reset. Playback is frame-synced via `Window::on_next_frame`. Selecting a
+  clip frames the camera to that pose so attacks stay visible, and Reset Cam
+  re-frames the current pose. Additive-only ribbon clips are not listed on
+  their own because they need a base pose.
 - Morph targets are wired up. Click a `MorphTarget` entry in the object
   list to toggle it; active entries are highlighted and their vertex deltas are
   summed. Clear Morph restores the base mesh.

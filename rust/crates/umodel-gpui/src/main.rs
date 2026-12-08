@@ -1109,8 +1109,8 @@ impl UModelApp {
     }
 
     fn reset_camera(&mut self, cx: &mut Context<Self>) {
-        self.camera = self.renderer.default_camera();
-        self.status = "Camera reset".to_string();
+        self.frame_current_pose();
+        self.status = "Camera framed".to_string();
         self.redraw(cx);
     }
 
@@ -1123,6 +1123,53 @@ impl UModelApp {
         cx.notify();
     }
 
+    fn posed_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mesh = self.base_mesh.as_ref()?;
+        if self.bones.is_empty() {
+            return None;
+        }
+        let posed = compute_bone_worlds(&self.bones, &self.bone_local, &self.bone_pose);
+        let mut skin = Vec::with_capacity(posed.len());
+        for (world, reference) in posed.iter().zip(self.bone_ref_world.iter()) {
+            skin.push(*world * reference.inverse());
+        }
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for (i, p) in mesh.positions.iter().enumerate() {
+            let pi = Vec3::from_array(*p);
+            let idx = mesh.bone_indices[i];
+            let w = mesh.bone_weights[i];
+            let mut acc = Vec3::ZERO;
+            let mut wsum = 0.0f32;
+            for k in 0..8 {
+                if w[k] > 0.0 && (idx[k] as usize) < skin.len() {
+                    acc += skin[idx[k] as usize].transform_point3(pi) * w[k];
+                    wsum += w[k];
+                }
+            }
+            if wsum > 0.0 {
+                acc /= wsum;
+                if acc.is_finite() {
+                    min = min.min(acc);
+                    max = max.max(acc);
+                }
+            }
+        }
+        if min.is_finite() && max.is_finite() {
+            Some((min, max))
+        } else {
+            None
+        }
+    }
+
+    fn frame_current_pose(&mut self) {
+        if let Some((min, max)) = self.posed_bounds() {
+            self.camera.target = (min + max) * 0.5;
+            self.camera.distance = ((max - min).length() * 0.5).max(24.0) * 2.4;
+        } else {
+            self.camera = self.renderer.default_camera();
+        }
+    }
     fn apply_pose(&mut self, _cx: &mut Context<Self>) {
         if self.bones.is_empty() {
             return;
@@ -1297,6 +1344,8 @@ impl UModelApp {
         self.animation_time = 0.0;
         self.status = format!("Animation: {}", self.animations[index].name);
         self.apply_animation_pose(cx);
+        self.frame_current_pose();
+        self.render_viewport();
         cx.notify();
     }
 
