@@ -1,8 +1,10 @@
 use glam::{Mat3, Mat4, Quat, Vec3};
 mod theme;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
+    Icon,
     input::{Input, InputState},
     label::Label,
 };
@@ -728,16 +730,18 @@ impl UModelApp {
                             .flex_row()
                             .justify_end()
                             .gap(px(6.))
-                            .child(ui_button("settings-cancel", "Cancel", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_settings = false;
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                ui_button("settings-apply", "Apply", true).on_click(
-                                    cx.listener(|this, _, _, cx| this.apply_settings(cx)),
-                                ),
+                                ui_button("settings-cancel", "Cancel", false, Some(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_settings = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui_button("settings-apply", "Apply", true, Some(IconName::Check))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.apply_settings(cx)),
+                                    ),
                             ),
                     ),
             )
@@ -1061,7 +1065,12 @@ fn load_workspace(root: &str, package: &str, search: &str) -> LoadedState {
     }
 }
 
-fn ui_button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+fn ui_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    icon: Option<IconName>,
+) -> Stateful<Div> {
     let base = div()
         .id(id)
         .h(px(30.))
@@ -1082,7 +1091,15 @@ fn ui_button(id: &'static str, label: impl Into<SharedString>, primary: bool) ->
             .border_color(theme::border())
             .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
     };
-    styled.child(Label::new(label).text_xs())
+    styled.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .children(icon.map(|name| Icon::new(name).size(px(14.))))
+            .child(Label::new(label).text_xs()),
+    )
 }
 
 fn ui_small_button(
@@ -1232,7 +1249,7 @@ impl Render for UModelApp {
                                     .w(px(250.)),
                             )
                             .child(
-                                ui_button("search", "Search", true)
+                                ui_button("search", "Search", true, Some(IconName::Search))
                                     .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
                             ),
                     )
@@ -1251,35 +1268,57 @@ impl Render for UModelApp {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                ui_button("rotate", "Rotate", false)
+                                ui_button("rotate", "Rotate", false, Some(IconName::RotateCw))
                                     .on_click(cx.listener(|this, _, _, cx| this.rerender(cx))),
                             )
-                            .child(ui_button("rotate-bone", "Rotate Bone", false).on_click(
-                                cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx)),
-                            ))
                             .child(
-                                ui_button("reset-pose", "Reset Pose", false)
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
+                                ui_button(
+                                    "rotate-bone",
+                                    "Rotate Bone",
+                                    false,
+                                    Some(IconName::Bone),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx)),
+                                ),
                             )
                             .child(
-                                ui_button("reset-camera", "Reset Cam", false)
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
+                                ui_button(
+                                    "reset-pose",
+                                    "Reset Pose",
+                                    false,
+                                    Some(IconName::RefreshCcw),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
                             )
                             .child(
-                                ui_button("clear-morph", "Clear Morph", false)
-                                    .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
+                                ui_button(
+                                    "reset-camera",
+                                    "Reset Cam",
+                                    false,
+                                    Some(IconName::Camera),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
                             )
                             .child(
-                                ui_button("export", "Export", true)
+                                ui_button(
+                                    "clear-morph",
+                                    "Clear Morph",
+                                    false,
+                                    Some(IconName::Eraser),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
+                            )
+                            .child(
+                                ui_button("export", "Export", true, Some(IconName::Upload))
                                     .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
                             )
                             .child(
-                                ui_button("settings", "Settings", false).on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                ui_button("settings", "Settings", false, Some(IconName::Settings))
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_settings = true;
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             ),
                     ),
             )
@@ -1315,9 +1354,21 @@ impl Render for UModelApp {
                                             .flex()
                                             .flex_col()
                                             .child(
-                                                Label::new("Packages")
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD),
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Icon::new(IconName::Package)
+                                                            .size(px(14.))
+                                                            .text_color(theme::text_secondary()),
+                                                    )
+                                                    .child(
+                                                        Label::new("Packages")
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD),
+                                                    ),
                                             )
                                             .child(
                                                 Label::new(format!("{} results", packages.len()))
@@ -1532,6 +1583,11 @@ impl Render for UModelApp {
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .child(
+                                                        Icon::new(IconName::Box)
+                                                            .size(px(14.))
+                                                            .text_color(theme::text_secondary()),
+                                                    )
+                                                    .child(
                                                         Label::new("Objects")
                                                             .text_sm()
                                                             .font_weight(FontWeight::BOLD),
@@ -1643,6 +1699,11 @@ impl Render for UModelApp {
                                                     .flex_row()
                                                     .items_center()
                                                     .gap(px(6.))
+                                                    .child(
+                                                        Icon::new(IconName::Bone)
+                                                            .size(px(14.))
+                                                            .text_color(theme::text_secondary()),
+                                                    )
                                                     .child(
                                                         Label::new("Skeleton")
                                                             .text_sm()
@@ -1757,6 +1818,11 @@ impl Render for UModelApp {
                                                     .flex_row()
                                                     .items_center()
                                                     .gap(px(6.))
+                                                    .child(
+                                                        Icon::new(IconName::Layers)
+                                                            .size(px(14.))
+                                                            .text_color(theme::text_secondary()),
+                                                    )
                                                     .child(
                                                         Label::new("Materials")
                                                             .text_sm()
