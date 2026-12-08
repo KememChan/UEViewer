@@ -43,6 +43,11 @@ struct UModelSession
 	TArray<UModelBone> Bones;
 	TArray<FString> BoneNames;
 	TArray<UModelMorphDelta> MorphDeltas;
+	// Cache: mesh bone index -> animation track index, rebuilt when the mesh or
+	// animation set changes. Avoids an O(bones^2) name search every sample.
+	TArray<int> AnimTrackMap;
+	int AnimTrackMapObject = -1;
+	const void* AnimTrackMapSet = nullptr;
 };
 
 
@@ -1172,22 +1177,38 @@ int umodel_sample_animation(UModelSession* session, int object_index, int anim_i
 	}
 
 	// The mesh's RefSkeleton order is not guaranteed to match the animation
-	// skeleton's TrackBoneNames order, so match tracks to bones by name.
+	// skeleton's TrackBoneNames order, so match tracks to bones by name once and
+	// cache the mapping.
+	if (session->AnimTrackMapObject != object_index ||
+		session->AnimTrackMapSet != (const void*)set ||
+		session->AnimTrackMap.Num() != count)
+	{
+		session->AnimTrackMap.Empty(count);
+		for (int i = 0; i < count; i++)
+		{
+			const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
+			int trackIndex = -1;
+			for (int j = 0; j < set->TrackBoneNames.Num(); j++)
+			{
+				if (set->TrackBoneNames[j] == meshBone.Name)
+				{
+					trackIndex = j;
+					break;
+				}
+			}
+			session->AnimTrackMap.Add(trackIndex);
+		}
+		session->AnimTrackMapObject = object_index;
+		session->AnimTrackMapSet = (const void*)set;
+	}
+
 	for (int i = 0; i < count; i++)
 	{
 		const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
 		CVec3 pos = meshBone.Position;
 		CQuat quat = meshBone.Orientation;
 
-		int trackIndex = -1;
-		for (int j = 0; j < set->TrackBoneNames.Num(); j++)
-		{
-			if (set->TrackBoneNames[j] == meshBone.Name)
-			{
-				trackIndex = j;
-				break;
-			}
-		}
+		int trackIndex = session->AnimTrackMap[i];
 		if (trackIndex >= 0 && trackIndex < seq->Tracks.Num() && seq->Tracks[trackIndex])
 			seq->Tracks[trackIndex]->GetBonePosition(frame, numFrames, true, pos, quat);
 

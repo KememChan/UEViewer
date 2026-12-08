@@ -100,6 +100,9 @@ struct UModelApp {
     animation_speed: f32,
     animation_loop_running: bool,
     last_animation_tick: Option<Instant>,
+    last_ui_sync: Option<Instant>,
+    viewport_dirty: bool,
+    perf_ticks: u64,
     wireframe: bool,
     show_grid: bool,
     viewport_rect: Rc<RefCell<Option<(f32, f32, f32, f32)>>>,
@@ -188,6 +191,9 @@ impl UModelApp {
             animation_speed: 1.0,
             animation_loop_running: false,
             last_animation_tick: None,
+            last_ui_sync: None,
+            viewport_dirty: false,
+            perf_ticks: 0,
             wireframe,
             show_grid,
             viewport_rect: Rc::new(RefCell::new(None)),
@@ -502,40 +508,40 @@ impl UModelApp {
         self.redraw(cx);
     }
 
-    fn present_viewport(&mut self, cx: &mut Context<Self>) {
+    /// Render the viewport without rebuilding the GPUI element tree.
+    fn render_viewport(&mut self) {
         if self.overlay_active {
-            self.refresh_overlay();
+            let Some((width, height)) = self.sync_overlay_geometry() else {
+                return;
+            };
+            if let Err(error) = self.renderer.render_overlay(self.camera, width, height) {
+                eprintln!("overlay render failed: {error:#}");
+            }
         } else {
             match render_image(&mut self.renderer, self.camera) {
                 Ok(image) => self.image = image,
                 Err(error) => eprintln!("viewport render failed: {error:#}"),
             }
         }
+    }
+
+    /// Keep the native overlay positioned over the inset viewport rect.
+    fn sync_overlay_geometry(&mut self) -> Option<(u32, u32)> {
+        let overlay = self.overlay.as_mut()?;
+        if self.show_settings {
+            overlay.hide();
+            return None;
+        }
+        let rect = (*self.viewport_rect.borrow())?;
+        let view = overlay_view_rect(rect)?;
+        Some(overlay.place(view))
+    }
+
+    fn present_viewport(&mut self, cx: &mut Context<Self>) {
+        self.render_viewport();
         cx.notify();
     }
 
-    /// Place the native overlay over the viewport and present a GPU frame.
-    fn refresh_overlay(&mut self) {
-        let Some(overlay) = self.overlay.as_mut() else {
-            return;
-        };
-        if self.show_settings {
-            overlay.hide();
-            return;
-        }
-        let Some(rect) = *self.viewport_rect.borrow() else {
-            overlay.hide();
-            return;
-        };
-        let Some(view) = overlay_view_rect(rect) else {
-            overlay.hide();
-            return;
-        };
-        let (width, height) = overlay.place(view);
-        if let Err(error) = self.renderer.render_overlay(self.camera, width, height) {
-            eprintln!("overlay render failed: {error:#}");
-        }
-    }
     fn redraw(&mut self, cx: &mut Context<Self>) {
         self.present_viewport(cx);
     }
@@ -563,6 +569,7 @@ impl UModelApp {
             self.status = format!("Rotated {} by 20 degrees", bone.name);
         }
         self.apply_pose(cx);
+        cx.notify();
     }
 
     fn upload_vertices(
@@ -592,6 +599,7 @@ impl UModelApp {
             self.present_viewport(cx);
         } else {
             self.apply_pose(cx);
+            cx.notify();
         }
     }
 
@@ -767,6 +775,7 @@ impl UModelApp {
             search
         };
         self.show_settings = false;
+        self.viewport_dirty = true;
         let previous = self.session.take();
         self.loading = true;
         self.status = format!("Scanning {root}…");
@@ -857,6 +866,7 @@ impl UModelApp {
                                 ui_button("settings-cancel", "Cancel", false, Some(IconName::X))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_settings = false;
+                                        this.viewport_dirty = true;
                                         cx.notify();
                                     })),
                             )
@@ -1110,9 +1120,10 @@ impl UModelApp {
         }
         self.status = "Pose reset".to_string();
         self.apply_pose(cx);
+        cx.notify();
     }
 
-    fn apply_pose(&mut self, cx: &mut Context<Self>) {
+    fn apply_pose(&mut self, _cx: &mut Context<Self>) {
         if self.bones.is_empty() {
             return;
         }
@@ -1179,7 +1190,7 @@ impl UModelApp {
             let lines = self.skeleton_lines();
             self.renderer.set_skeleton_lines(&lines);
         }
-        self.present_viewport(cx);
+        self.render_viewport();
     }
 
     fn load_animations(&mut self, cx: &mut Context<Self>) {
@@ -1256,6 +1267,7 @@ impl UModelApp {
         self.animation_time = 0.0;
         self.status = format!("Animation: {}", self.animations[index].name);
         self.apply_animation_pose(cx);
+        cx.notify();
     }
 
     fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1305,7 +1317,31 @@ impl UModelApp {
             .max(0.001);
         self.animation_time =
             (self.animation_time + dt * self.animation_speed).rem_euclid(duration);
+        let work_start = Instant::now();
         self.apply_animation_pose(cx);
+        if std::env::var("UMODEL_PERF_DEBUG").is_ok() {
+            self.perf_ticks = self.perf_ticks.wrapping_add(1);
+            if self.perf_ticks % 30 == 0 {
+                eprintln!(
+                    "PERF tick interval={:.1}ms pose+render={:.1}ms",
+                    dt * 1000.0,
+                    work_start.elapsed().as_secs_f32() * 1000.0
+                );
+            }
+        }
+        // The 3D view already updated; rebuild the GPUI panel only a few times
+        // per second so the timeline label does not thrash the whole UI.
+        let ui_ms = std::env::var("UMODEL_ANIM_UI_MS")
+            .ok()
+            .and_then(|value| value.parse::<u128>().ok())
+            .unwrap_or(90);
+        if self
+            .last_ui_sync
+            .map_or(true, |last| last.elapsed().as_millis() >= ui_ms)
+        {
+            self.last_ui_sync = Some(Instant::now());
+            cx.notify();
+        }
     }
 
     fn apply_animation_pose(&mut self, cx: &mut Context<Self>) {
@@ -1360,6 +1396,7 @@ impl UModelApp {
             .max(0.001);
         self.animation_time = (self.animation_time + delta_seconds).rem_euclid(duration);
         self.apply_animation_pose(cx);
+        cx.notify();
     }
 
     fn cycle_animation_speed(&mut self, cx: &mut Context<Self>) {
@@ -1381,6 +1418,7 @@ impl UModelApp {
         self.animation_time = 0.0;
         self.bone_local.clear();
         self.apply_pose(cx);
+        cx.notify();
     }
 }
 
@@ -1685,7 +1723,12 @@ impl Render for UModelApp {
             self.start_animation_loop(window, cx);
         }
         if self.overlay_active {
-            self.refresh_overlay();
+            if self.viewport_dirty {
+                self.viewport_dirty = false;
+                self.render_viewport();
+            } else {
+                let _ = self.sync_overlay_geometry();
+            }
         }
         if std::env::var("UMODEL_FORCE_REDRAW").is_ok() {
             match render_image(&mut self.renderer, self.camera) {
@@ -1717,6 +1760,7 @@ impl Render for UModelApp {
         let animations = self.animations.clone();
         let viewport_rect = self.viewport_rect.clone();
         let viewport_entity = cx.entity();
+        let list_entity = cx.entity();
         let animation_loading = self.animation_loading;
         let selected_animation = self.selected_animation;
         let animation_playing = self.animation_playing;
@@ -2010,7 +2054,7 @@ impl Render for UModelApp {
                                     };
                                     if changed {
                                         viewport_entity.update(app, |this, cx| {
-                                            this.refresh_overlay();
+                                            this.viewport_dirty = true;
                                             cx.notify();
                                         });
                                     }
@@ -2066,7 +2110,10 @@ impl Render for UModelApp {
                                         }
                                         DragMode::Pan => pan_camera(&mut this.camera, dx, dy),
                                     }
-                                    this.redraw(cx);
+                                    this.render_viewport();
+                                    if !this.overlay_active {
+                                        cx.notify();
+                                    }
                                 }
                                 this.last_mouse = Some(position);
                             }))
@@ -2093,7 +2140,10 @@ impl Render for UModelApp {
                                 let factor = (-delta * 0.0015).exp();
                                 this.camera.distance =
                                     (this.camera.distance * factor).clamp(0.05, 10000.0);
-                                this.redraw(cx);
+                                this.render_viewport();
+                                if !this.overlay_active {
+                                    cx.notify();
+                                }
                             }))
                             .child({
                                 let base = div().absolute().inset_0();
@@ -2211,79 +2261,118 @@ impl Render for UModelApp {
                                             .min_h_0()
                                             .px(px(6.))
                                             .pb(px(6.))
-                                            .overflow_y_scrollbar()
-                                            .children(objects.into_iter().enumerate().map(
-                                                |(i, (name, class))| {
-                                                    let is_mesh = class.contains("Mesh");
-                                                    let is_morph = class.contains("MorphTarget");
-                                                    let morph_name = name.clone();
-                                                    let morph_active = morph_names
-                                                        .iter()
-                                                        .position(|candidate| candidate == &name)
-                                                        .is_some_and(|index| {
-                                                            active_morphs.contains(&index)
-                                                        });
-                                                    let mesh_active = current_mesh == Some(i);
-                                                    let active = mesh_active || morph_active;
-                                                    let dot = if is_mesh {
-                                                        theme::accent()
-                                                    } else if is_morph {
-                                                        theme::accent_warm()
-                                                    } else {
-                                                        theme::text_tertiary()
-                                                    };
-                                                    div()
-                                                        .relative()
-                                                        .id(SharedString::from(format!("obj-{i}")))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(7.))
-                                                        .px(px(8.))
-                                                        .py(px(6.))
-                                                        .mb(px(1.))
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .cursor_pointer()
-                                                        .bg(if active {
-                                                            theme::selection()
-                                                        } else {
-                                                            theme::transparent()
-                                                        })
-                                                        .hover(|style| {
-                                                            style.bg(theme::surface_hover())
-                                                        })
-                                                        .children(
-                                                            active.then(|| theme::selection_pill()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .size(px(6.))
-                                                                .rounded(px(999.))
-                                                                .bg(dot),
-                                                        )
-                                                        .child(
-                                                            Label::new(name).text_xs().truncate(),
-                                                        )
-                                                        .child(div().flex_1())
-                                                        .child(
-                                                            Label::new(class)
-                                                                .text_xs()
-                                                                .text_color(theme::text_tertiary()),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if is_mesh {
-                                                                    this.load_mesh(i, cx);
+                                            .child({
+                                                let objects = objects;
+                                                let morph_names = morph_names.clone();
+                                                let active_morphs = active_morphs.clone();
+                                                let entity = list_entity.clone();
+                                                uniform_list(
+                                                    "objects-list",
+                                                    objects.len(),
+                                                    move |range, _, _| {
+                                                        let morph_names = morph_names.clone();
+                                                        let active_morphs = active_morphs.clone();
+                                                        range
+                                                            .map(|i| {
+                                                                let (name, class) =
+                                                                    objects[i].clone();
+                                                                let is_mesh =
+                                                                    class.contains("Mesh");
+                                                                let is_morph = class
+                                                                    .contains("MorphTarget");
+                                                                let morph_active = morph_names
+                                                                    .iter()
+                                                                    .position(|candidate| {
+                                                                        candidate == &name
+                                                                    })
+                                                                    .is_some_and(|index| {
+                                                                        active_morphs
+                                                                            .contains(&index)
+                                                                    });
+                                                                let mesh_active =
+                                                                    current_mesh == Some(i);
+                                                                let active =
+                                                                    mesh_active || morph_active;
+                                                                let dot = if is_mesh {
+                                                                    theme::accent()
                                                                 } else if is_morph {
-                                                                    this.apply_morph(
-                                                                        morph_name.clone(),
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        ))
-                                                },
-                                            )),
+                                                                    theme::accent_warm()
+                                                                } else {
+                                                                    theme::text_tertiary()
+                                                                };
+                                                                let morph_name = name.clone();
+                                                                let entity = entity.clone();
+                                                                div()
+                                                                    .relative()
+                                                                    .id(SharedString::from(format!(
+                                                                        "obj-{i}"
+                                                                    )))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(7.))
+                                                                    .px(px(8.))
+                                                                    .py(px(6.))
+                                                                    .mb(px(1.))
+                                                                    .rounded(px(theme::RADIUS_SM))
+                                                                    .cursor_pointer()
+                                                                    .bg(if active {
+                                                                        theme::selection()
+                                                                    } else {
+                                                                        theme::transparent()
+                                                                    })
+                                                                    .hover(|style| {
+                                                                        style.bg(theme::surface_hover())
+                                                                    })
+                                                                    .children(
+                                                                        active.then(|| {
+                                                                            theme::selection_pill()
+                                                                        }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded(px(999.))
+                                                                            .bg(dot),
+                                                                    )
+                                                                    .child(
+                                                                        Label::new(name)
+                                                                            .text_xs()
+                                                                            .truncate(),
+                                                                    )
+                                                                    .child(div().flex_1())
+                                                                    .child(
+                                                                        Label::new(class)
+                                                                            .text_xs()
+                                                                            .text_color(theme::text_tertiary()),
+                                                                    )
+                                                                    .on_click(
+                                                                        move |_, _, app: &mut App| {
+                                                                            let morph_name =
+                                                                                morph_name.clone();
+                                                                            let entity = entity.clone();
+                                                                            entity.update(
+                                                                                app,
+                                                                                move |this, cx| {
+                                                                                    if is_mesh {
+                                                                                        this.load_mesh(i, cx);
+                                                                                    } else if is_morph {
+                                                                                        this.apply_morph(
+                                                                                            morph_name,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                )
+                                                .flex_1()
+                                                .min_h_0()
+                                            })
                                     ),
                             )
                             .child(div().h(px(1.)).bg(theme::divider()))
@@ -2354,55 +2443,81 @@ impl Render for UModelApp {
                                             .min_h_0()
                                             .px(px(6.))
                                             .pb(px(6.))
-                                            .overflow_y_scrollbar()
-                                            .children(bones.into_iter().enumerate().map(
-                                                |(i, bone)| {
-                                                    let selected = selected_bone == Some(i);
-                                                    div()
-                                                        .relative()
-                                                        .id(SharedString::from(format!("bone-{i}")))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(7.))
-                                                        .px(px(8.))
-                                                        .py(px(5.))
-                                                        .mb(px(1.))
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .cursor_pointer()
-                                                        .bg(if selected {
-                                                            theme::selection()
-                                                        } else {
-                                                            theme::transparent()
-                                                        })
-                                                        .hover(|style| {
-                                                            style.bg(theme::surface_hover())
-                                                        })
-                                                        .children(
-                                                            selected
-                                                                .then(|| theme::selection_pill()),
-                                                        )
-                                                        .child(
-                                                            Label::new(bone.name.clone())
-                                                                .text_xs()
-                                                                .truncate(),
-                                                        )
-                                                        .child(div().flex_1())
-                                                        .child(
-                                                            Label::new(format!(
-                                                                "p{}",
-                                                                bone.parent_index
-                                                            ))
-                                                            .text_xs()
-                                                            .text_color(theme::text_tertiary()),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.select_bone(i, cx)
-                                                            },
-                                                        ))
-                                                },
-                                            )),
+                                            .child({
+                                                let bones = bones;
+                                                let selected_bone = selected_bone;
+                                                let entity = list_entity.clone();
+                                                uniform_list(
+                                                    "skeleton-list",
+                                                    bones.len(),
+                                                    move |range, _, _| {
+                                                        let entity = entity.clone();
+                                                        range
+                                                            .map(|i| {
+                                                                let bone = &bones[i];
+                                                                let selected =
+                                                                    selected_bone == Some(i);
+                                                                let entity = entity.clone();
+                                                                div()
+                                                                    .relative()
+                                                                    .id(SharedString::from(format!(
+                                                                        "bone-{i}"
+                                                                    )))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(7.))
+                                                                    .px(px(8.))
+                                                                    .py(px(5.))
+                                                                    .mb(px(1.))
+                                                                    .rounded(px(theme::RADIUS_SM))
+                                                                    .cursor_pointer()
+                                                                    .bg(if selected {
+                                                                        theme::selection()
+                                                                    } else {
+                                                                        theme::transparent()
+                                                                    })
+                                                                    .hover(|style| {
+                                                                        style.bg(theme::surface_hover())
+                                                                    })
+                                                                    .children(selected.then(|| {
+                                                                        theme::selection_pill()
+                                                                    }))
+                                                                    .child(
+                                                                        Label::new(bone.name.clone())
+                                                                            .text_xs()
+                                                                            .truncate(),
+                                                                    )
+                                                                    .child(div().flex_1())
+                                                                    .child(
+                                                                        Label::new(format!(
+                                                                            "p{}",
+                                                                            bone.parent_index
+                                                                        ))
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme::text_tertiary(),
+                                                                        ),
+                                                                    )
+                                                                    .on_click(
+                                                                        move |_, _, app: &mut App| {
+                                                                            let entity =
+                                                                                entity.clone();
+                                                                            entity.update(
+                                                                                app,
+                                                                                move |this, cx| {
+                                                                                    this.select_bone(i, cx)
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                )
+                                                .flex_1()
+                                                .min_h_0()
+                                            })
                                     ),
                             )
                             .child(div().h(px(1.)).bg(theme::divider()))
@@ -2482,55 +2597,53 @@ impl Render for UModelApp {
                                             .flex_1()
                                             .min_h_0()
                                             .px(px(6.))
-                                            .overflow_y_scrollbar()
-                                            .children(animations.iter().enumerate().map(
-                                                |(i, anim)| {
-                                                    let selected = selected_animation == Some(i);
-                                                    div()
-                                                        .relative()
-                                                        .id(SharedString::from(format!("anim-{i}")))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(6.))
-                                                        .px(px(8.))
-                                                        .py(px(5.))
-                                                        .mb(px(1.))
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .cursor_pointer()
-                                                        .bg(if selected {
-                                                            theme::selection()
-                                                        } else {
-                                                            theme::transparent()
+                                            .child({
+                                                let animations = animations;
+                                                let selected_animation = selected_animation;
+                                                let entity = list_entity.clone();
+                                                uniform_list("animation-list", animations.len(), move |range, _, _| {
+                                                    let entity = entity.clone();
+                                                    range
+                                                        .map(|i| {
+                                                            let anim = &animations[i];
+                                                            let selected = selected_animation == Some(i);
+                                                            let entity = entity.clone();
+                                                            div()
+                                                                .relative()
+                                                                .id(SharedString::from(format!("anim-{i}")))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .px(px(8.))
+                                                                .py(px(5.))
+                                                                .mb(px(1.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .cursor_pointer()
+                                                                .bg(if selected {
+                                                                    theme::selection()
+                                                                } else {
+                                                                    theme::transparent()
+                                                                })
+                                                                .hover(|style| style.bg(theme::surface_hover()))
+                                                                .children(selected.then(|| theme::selection_pill()))
+                                                                .child(Label::new(anim.name.clone()).text_xs().truncate())
+                                                                .child(div().flex_1())
+                                                                .child(
+                                                                    Label::new(format!("{:.1}s", anim.duration()))
+                                                                        .text_xs()
+                                                                        .text_color(theme::text_tertiary()),
+                                                                )
+                                                                .on_click(move |_, _, app: &mut App| {
+                                                                    let entity = entity.clone();
+                                                                    entity.update(app, move |this, cx| this.select_animation(i, cx));
+                                                                })
                                                         })
-                                                        .hover(|style| {
-                                                            style.bg(theme::surface_hover())
-                                                        })
-                                                        .children(
-                                                            selected
-                                                                .then(|| theme::selection_pill()),
-                                                        )
-                                                        .child(
-                                                            Label::new(anim.name.clone())
-                                                                .text_xs()
-                                                                .truncate(),
-                                                        )
-                                                        .child(div().flex_1())
-                                                        .child(
-                                                            Label::new(format!(
-                                                                "{:.1}s",
-                                                                anim.duration()
-                                                            ))
-                                                            .text_xs()
-                                                            .text_color(theme::text_tertiary()),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.select_animation(i, cx)
-                                                            },
-                                                        ))
-                                                },
-                                            )),
+                                                        .collect::<Vec<_>>()
+                                                })
+                                                .flex_1()
+                                                .min_h_0()
+                                            })
                                     )
                                     .child(
                                         div()

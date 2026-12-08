@@ -889,18 +889,33 @@ impl ViewportRenderer {
                 caps.formats
             ));
         }
+        // Prefer a non-blocking present mode so presenting the viewport does
+        // not stall the GPUI UI thread on the swapchain's vsync.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: self.width,
             height: self.height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&self.device, &config);
+        if std::env::var("UMODEL_PERF_DEBUG").is_ok() {
+            eprintln!(
+                "viewport overlay: format={:?} present={:?} available={:?}",
+                format, present_mode, caps.present_modes
+            );
+        }
         let depth = create_depth_view(&self.device, config.width, config.height);
         self.overlay = Some(OverlayTarget {
             surface,

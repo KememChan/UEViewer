@@ -36,6 +36,8 @@ pub struct OverlayWindow {
     hwnd: HWND,
     hinstance: windows::Win32::Foundation::HINSTANCE,
     parent: HWND,
+    last_rect: Option<(i32, i32, i32, i32)>,
+    visible: bool,
 }
 
 impl OverlayWindow {
@@ -77,6 +79,8 @@ impl OverlayWindow {
                 hwnd,
                 hinstance,
                 parent,
+                last_rect: None,
+                visible: false,
             })
         }
     }
@@ -100,15 +104,26 @@ impl OverlayWindow {
             let y = origin.y + (rect.1 * scale).round() as i32;
             let w = ((rect.2 * scale).round() as i32).max(1);
             let h = ((rect.3 * scale).round() as i32).max(1);
-            let _ = MoveWindow(self.hwnd, x, y, w, h, false);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let next = (x, y, w, h);
+            if self.last_rect != Some(next) {
+                let _ = MoveWindow(self.hwnd, x, y, w, h, false);
+                self.last_rect = Some(next);
+            }
+            if !self.visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.visible = true;
+            }
             (w as u32, h as u32)
         }
     }
 
-    pub fn hide(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+    pub fn hide(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+            self.last_rect = None;
         }
     }
 }
