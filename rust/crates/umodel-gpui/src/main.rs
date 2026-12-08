@@ -4952,135 +4952,132 @@ impl UModelApp {
                 .on_click(cx.listener(|this, _, _, cx| this.persist_keys(true, cx))),
             );
 
-        let key_rows: Vec<AnyElement> = keys
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let is_revealed = revealed == Some(index);
-                let shown = if is_revealed {
-                    entry.key.clone()
-                } else if entry.key.len() > 10 {
-                    format!(
-                        "0x{}……{}",
-                        &entry.key[2..6],
-                        &entry.key[entry.key.len() - 4..]
-                    )
-                } else {
-                    entry.key.clone()
-                };
-                let copy_key = entry.key.clone();
-                let plane = entity.clone();
-                let plane_copy = entity.clone();
-                let plane_remove = entity.clone();
-                div()
-                    .relative()
-                    .id(SharedString::from(format!("key-{index}")))
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .mb(px(1.))
-                    .rounded(px(theme::RADIUS_SM))
-                    .hover(|s| s.bg(theme::surface_hover()))
-                    .child(
-                        Icon::new(IconName::KeyRound)
-                            .size(px(13.))
-                            .text_color(theme::accent()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Label::new(entry.guid.clone()).text_size(px(11.)).truncate())
-                            .child(
-                                Label::new(shown)
-                                    .text_size(px(9.5))
-                                    .text_color(theme::text_tertiary())
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("key-eye-{index}")))
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::surface_soft()))
-                            .child(
-                                Icon::new(if is_revealed {
-                                    IconName::EyeOff
+        let list_keys = keys.clone();
+        let list_entity = entity.clone();
+        let key_row = move |index: usize| -> AnyElement {
+            let entry = &list_keys[index];
+            let is_revealed = revealed == Some(index);
+            let shown = if is_revealed {
+                entry.key.clone()
+            } else if entry.key.len() > 10 {
+                format!(
+                    "0x{}……{}",
+                    &entry.key[2..6],
+                    &entry.key[entry.key.len() - 4..]
+                )
+            } else {
+                entry.key.clone()
+            };
+            let copy_key = entry.key.clone();
+            let plane = list_entity.clone();
+            let plane_copy = list_entity.clone();
+            let plane_remove = list_entity.clone();
+            div()
+                .relative()
+                .id(SharedString::from(format!("key-{index}")))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(7.))
+                .mb(px(1.))
+                .rounded(px(theme::RADIUS_SM))
+                .hover(|s| s.bg(theme::surface_hover()))
+                .child(
+                    Icon::new(IconName::KeyRound)
+                        .size(px(13.))
+                        .text_color(theme::accent()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Label::new(entry.guid.clone()).text_size(px(11.)).truncate())
+                        .child(
+                            Label::new(shown)
+                                .text_size(px(9.5))
+                                .text_color(theme::text_tertiary())
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("key-eye-{index}")))
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::surface_soft()))
+                        .child(
+                            Icon::new(if is_revealed {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            })
+                            .size(px(12.))
+                            .text_color(theme::text_tertiary()),
+                        )
+                        .on_click(move |_, _, app: &mut App| {
+                            let plane = plane.clone();
+                            plane.update(app, move |this, cx| {
+                                this.revealed_key = if this.revealed_key == Some(index) {
+                                    None
                                 } else {
-                                    IconName::Eye
-                                })
+                                    Some(index)
+                                };
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("key-copy-{index}")))
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::surface_soft()))
+                        .child(
+                            Icon::new(IconName::Copy)
                                 .size(px(12.))
                                 .text_color(theme::text_tertiary()),
-                            )
-                            .on_click(move |_, _, app: &mut App| {
-                                let plane = plane.clone();
-                                plane.update(app, move |this, cx| {
-                                    this.revealed_key = if this.revealed_key == Some(index) {
-                                        None
-                                    } else {
-                                        Some(index)
-                                    };
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("key-copy-{index}")))
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::surface_soft()))
-                            .child(
-                                Icon::new(IconName::Copy)
-                                    .size(px(12.))
-                                    .text_color(theme::text_tertiary()),
-                            )
-                            .on_click(move |_, _, app: &mut App| {
-                                let plane = plane_copy.clone();
-                                let copy_key = copy_key.clone();
-                                plane.update(app, move |this, cx| {
-                                    this.copy_text(copy_key.clone(), cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("key-trash-{index}")))
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::surface_soft()))
-                            .child(
-                                Icon::new(IconName::Trash)
-                                    .size(px(12.))
-                                    .text_color(theme::danger()),
-                            )
-                            .on_click(move |_, _, app: &mut App| {
-                                let plane = plane_remove.clone();
-                                plane.update(app, move |this, cx| this.remove_key(index, cx));
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                        )
+                        .on_click(move |_, _, app: &mut App| {
+                            let plane = plane_copy.clone();
+                            let copy_key = copy_key.clone();
+                            plane.update(app, move |this, cx| this.copy_text(copy_key.clone(), cx));
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("key-trash-{index}")))
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::surface_soft()))
+                        .child(
+                            Icon::new(IconName::Trash)
+                                .size(px(12.))
+                                .text_color(theme::danger()),
+                        )
+                        .on_click(move |_, _, app: &mut App| {
+                            let plane = plane_remove.clone();
+                            plane.update(app, move |this, cx| this.remove_key(index, cx));
+                        }),
+                )
+                .into_any_element()
+        };
 
         let key_panel = theme::panel()
             .flex_1()
@@ -5119,7 +5116,7 @@ impl UModelApp {
                     ),
             )
             .child(theme::divider_line())
-            .child(if key_rows.is_empty() {
+            .child(if keys.is_empty() {
                 ui_empty(
                     "keys-empty",
                     IconName::KeyRound,
@@ -5134,8 +5131,13 @@ impl UModelApp {
                     .flex_1()
                     .min_h_0()
                     .p(px(6.))
-                    .overflow_y_scrollbar()
-                    .children(key_rows)
+                    .child(
+                        uniform_list("keys-list", keys.len(), move |range, _, _| {
+                            range.map(|index| key_row(index)).collect::<Vec<_>>()
+                        })
+                        .flex_1()
+                        .min_h_0(),
+                    )
                     .into_any_element()
             });
 

@@ -127,6 +127,8 @@ Override them with:
 - Dedicated key-ring view with the main key and the dynamic keys (525 total
   for the Lili workspace). Values are masked by default and can be
   revealed/copied per row.
+- The key ring is virtualized with `uniform_list`, so the 525-row list
+  stays fast.
 - Add key (name + `0x…` value, validated), delete, import another
   `keys.json`, and **Save & reload**. Saving writes `keys.json` next to the
   app, reloads the process-wide core key ring through the new
