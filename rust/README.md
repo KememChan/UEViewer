@@ -71,6 +71,8 @@ Override them with:
 
 ## Current status
 
+- Dark Fluent-style GPUI shell (inspired by rustyfiles): ember accent, rounded
+  cards, translucent surfaces, accent selection pills, and a framed viewport.
 - GPUI Kit shell with a package search/list, object list, and a wgpu-rendered
   mesh viewport (CPU readback path).
 - Startup loading and package loads run on a background thread; the window

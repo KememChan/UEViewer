@@ -1,7 +1,8 @@
 use glam::{Mat3, Mat4, Quat, Vec3};
+mod theme;
+
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
     input::{Input, InputState},
     label::Label,
 };
@@ -23,6 +24,7 @@ enum DragMode {
 struct LoadedState {
     session: Session,
     packages: Vec<(String, String)>,
+    selected_package: Option<String>,
     objects: Vec<(String, String)>,
     mesh_index: Option<usize>,
     status: String,
@@ -39,7 +41,8 @@ struct UModelApp {
     session: Option<Session>,
     query: Entity<InputState>,
     packages: Vec<(String, String)>, // (short name, path)
-    objects: Vec<(String, String)>,  // (name, class)
+    selected_package: Option<String>,
+    objects: Vec<(String, String)>, // (name, class)
     bones: Vec<BoneInfo>,
     bone_ref_world: Vec<Mat4>,
     bone_pose: Vec<Quat>, // extra local rotation applied on top of the ref pose
@@ -95,6 +98,7 @@ impl UModelApp {
             session: None,
             query,
             packages: Vec::new(),
+            selected_package: None,
             objects: Vec::new(),
             bones: Vec::new(),
             bone_ref_world: Vec::new(),
@@ -140,12 +144,14 @@ impl UModelApp {
         let LoadedState {
             session,
             packages,
+            selected_package,
             objects,
             mesh_index,
             status,
         } = loaded;
         self.session = Some(session);
         self.packages = packages;
+        self.selected_package = selected_package;
         self.objects = objects;
         self.loading = false;
         match mesh_index {
@@ -184,6 +190,7 @@ impl UModelApp {
         let Some(session) = self.session.take() else {
             return;
         };
+        self.selected_package = Some(path.clone());
         self.loading = true;
         self.status = format!("Loading {path}…");
         cx.notify();
@@ -658,51 +665,79 @@ impl UModelApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let field = |title: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    Label::new(title)
+                        .text_xs()
+                        .text_color(theme::text_secondary()),
+                )
+                .child(Input::new(input).w_full())
+        };
+
         div()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(rgba(0x050608B8))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .w(px(560.))
-                    .p_4()
-                    .bg(rgb(0x20242a))
+                    .gap(px(10.))
+                    .w(px(580.))
+                    .p(px(20.))
+                    .rounded(px(14.))
+                    .bg(theme::surface())
                     .border_1()
-                    .border_color(rgb(0x3a4048))
-                    .child(Label::new("Workspace settings"))
-                    .child(Label::new("Game root"))
-                    .child(Input::new(&self.settings_root).w_full())
-                    .child(Label::new("Package"))
-                    .child(Input::new(&self.settings_package).w_full())
-                    .child(Label::new("Package search"))
-                    .child(Input::new(&self.settings_search).w_full())
-                    .child(Label::new("Export format (uemodel / gltf / psk / md5)"))
-                    .child(Input::new(&self.settings_export_format).w_full())
+                    .border_color(theme::border())
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(24.), hsla(0.0, 0.0, 0.0, 0.55))
+                            .blur_radius(px(48.)),
+                    ])
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                Label::new("Workspace")
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD),
+                            )
+                            .child(
+                                Label::new("Game files, package and export defaults")
+                                    .text_xs()
+                                    .text_color(theme::text_tertiary()),
+                            ),
+                    )
+                    .child(field("Game root", &self.settings_root))
+                    .child(field("Package", &self.settings_package))
+                    .child(field("Package search", &self.settings_search))
+                    .child(field(
+                        "Export format (uemodel / gltf / psk / md5)",
+                        &self.settings_export_format,
+                    ))
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap_2()
                             .justify_end()
-                            .child(Button::new("settings-cancel").label("Cancel").on_click(
+                            .gap(px(6.))
+                            .child(ui_button("settings-cancel", "Cancel", false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.show_settings = false;
                                     cx.notify();
                                 }),
                             ))
                             .child(
-                                Button::new("settings-apply")
-                                    .primary()
-                                    .label("Apply")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.apply_settings(cx)),
-                                    ),
+                                ui_button("settings-apply", "Apply", true).on_click(
+                                    cx.listener(|this, _, _, cx| this.apply_settings(cx)),
+                                ),
                             ),
                     ),
             )
@@ -940,7 +975,11 @@ fn render_image(
     renderer: &mut ViewportRenderer,
     camera: OrbitCamera,
 ) -> anyhow::Result<Arc<RenderImage>> {
-    let rgba = renderer.render_rgba(camera)?;
+    let mut rgba = renderer.render_rgba(camera)?;
+    // GPUI's RenderImage expects BGRA byte order.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
     let (width, height) = renderer.size();
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| anyhow::anyhow!("invalid viewport image buffer"))?;
@@ -966,6 +1005,7 @@ fn load_workspace(root: &str, package: &str, search: &str) -> LoadedState {
         return LoadedState {
             session,
             packages: Vec::new(),
+            selected_package: None,
             objects: Vec::new(),
             mesh_index: None,
             status: format!("Failed to scan game: {error}"),
@@ -985,6 +1025,7 @@ fn load_workspace(root: &str, package: &str, search: &str) -> LoadedState {
         return LoadedState {
             session,
             packages,
+            selected_package: None,
             objects: Vec::new(),
             mesh_index: None,
             status: format!("Failed to load package: {error}"),
@@ -1001,94 +1042,245 @@ fn load_workspace(root: &str, package: &str, search: &str) -> LoadedState {
         Some(_) => format!("{} objects", objects.len()),
         None => "No mesh object found in package".to_string(),
     };
+    let selected_package = packages
+        .iter()
+        .find(|(name, _)| {
+            name.strip_suffix(".uasset")
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(package))
+        })
+        .or_else(|| packages.iter().find(|(_, path)| path.contains(package)))
+        .map(|(_, path)| path.clone());
 
     LoadedState {
         session,
         packages,
+        selected_package,
         objects,
         mesh_index,
         status,
     }
 }
 
+fn ui_button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .h(px(30.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer();
+    let styled = if primary {
+        base.bg(theme::accent())
+            .text_color(theme::accent_text())
+            .hover(|s| s.bg(theme::accent_warm()))
+    } else {
+        base.bg(theme::surface_soft())
+            .text_color(theme::text_secondary())
+            .border_1()
+            .border_color(theme::border())
+            .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+    };
+    styled.child(Label::new(label).text_xs())
+}
+
+fn ui_small_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::surface_soft()
+        })
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_secondary()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::selection_border()
+        } else {
+            theme::border()
+        })
+        .hover(|s| s.bg(theme::surface_hover()))
+        .child(Label::new(label).text_xs())
+}
+
+fn ui_badge(label: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(theme::overlay())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            Label::new(label)
+                .text_xs()
+                .text_color(theme::text_secondary()),
+        )
+}
+
 impl Render for UModelApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let packages = self.packages.clone();
+        let selected_package = self.selected_package.clone();
         let objects = self.objects.clone();
         let bones = self.bones.clone();
         let selected_bone = self.selected_bone;
         let morph_names = self.morph_names.clone();
         let active_morphs = self.active_morphs.clone();
         let materials = self.materials.clone();
+        let current_mesh = self.current_mesh;
+        let mesh_label = current_mesh
+            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
+            .unwrap_or_else(|| "No mesh loaded".to_string());
+        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
+        let show_skeleton = self.show_skeleton;
+        let colorize_materials = self.colorize_materials;
 
         let mut root = div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x18191b))
-            .text_color(rgb(0xe6e6e6))
+            .bg(linear_gradient(
+                160.0,
+                linear_color_stop(theme::window_top(), 0.0),
+                linear_color_stop(theme::window_bottom(), 1.0),
+            ))
+            .text_color(theme::text())
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_3()
-                    .p_2()
+                    .gap(px(12.))
+                    .h(px(theme::TITLEBAR_H))
+                    .px(px(14.))
                     .border_b_1()
-                    .border_color(rgb(0x30343a))
-                    .child(Label::new("UEViewer GPUI"))
-                    .child(Input::new(&self.query).w(px(260.)))
+                    .border_color(theme::divider())
                     .child(
-                        Button::new("search")
-                            .primary()
-                            .label("Search")
-                            .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded(px(9.))
+                                    .bg(linear_gradient(
+                                        135.0,
+                                        linear_color_stop(theme::accent(), 0.0),
+                                        linear_color_stop(theme::accent_warm(), 1.0),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Label::new("U")
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::accent_text()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        Label::new("UEViewer")
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD),
+                                    )
+                                    .child(
+                                        Label::new("GPUI VIEWER")
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary()),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(Label::new(self.status.clone())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .p(px(4.))
+                            .rounded(px(9.))
+                            .bg(theme::surface_soft())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(
+                                Input::new(&self.query)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .w(px(250.)),
+                            )
+                            .child(
+                                ui_button("search", "Search", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                            ),
                     )
                     .child(
-                        Button::new("rotate")
-                            .label("Rotate")
-                            .on_click(cx.listener(|this, _, _, cx| this.rerender(cx))),
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            Label::new(self.status.clone())
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .truncate(),
+                        ),
                     )
                     .child(
-                        Button::new("rotate-bone")
-                            .label("Rotate Bone")
-                            .on_click(cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx))),
-                    )
-                    .child(
-                        Button::new("reset-pose")
-                            .label("Reset Pose")
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
-                    )
-                    .child(
-                        Button::new("reset-camera")
-                            .label("Reset Cam")
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
-                    )
-                    .child(
-                        Button::new("clear-morph")
-                            .label("Clear Morph")
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
-                    )
-                    .child(
-                        Button::new("export")
-                            .label("Export")
-                            .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .label("Settings")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_settings = true;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                ui_button("rotate", "Rotate", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.rerender(cx))),
+                            )
+                            .child(ui_button("rotate-bone", "Rotate Bone", false).on_click(
+                                cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx)),
+                            ))
+                            .child(
+                                ui_button("reset-pose", "Reset Pose", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
+                            )
+                            .child(
+                                ui_button("reset-camera", "Reset Cam", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
+                            )
+                            .child(
+                                ui_button("clear-morph", "Clear Morph", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
+                            )
+                            .child(
+                                ui_button("export", "Export", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_mesh(cx))),
+                            )
+                            .child(
+                                ui_button("settings", "Settings", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_settings = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -1096,38 +1288,98 @@ impl Render for UModelApp {
                     .flex()
                     .flex_row()
                     .flex_1()
-                    .w_full()
-                    .overflow_hidden()
+                    .min_h_0()
+                    .p(px(10.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(330.))
-                            .p_1()
-                            .border_r_1()
-                            .border_color(rgb(0x30343a))
-                            .overflow_y_scrollbar()
-                            .children(packages.into_iter().enumerate().map(|(i, (name, path))| {
-                                let path = path.clone();
+                            .w(px(320.))
+                            .min_h_0()
+                            .rounded(px(theme::RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .overflow_hidden()
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("pkg-{i}")))
-                                    .px_2()
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0x262a30)))
-                                    .child(Label::new(name))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.load_package(path.clone(), cx)
-                                    }))
-                            })),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                Label::new("Packages")
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD),
+                                            )
+                                            .child(
+                                                Label::new(format!("{} results", packages.len()))
+                                                    .text_xs()
+                                                    .text_color(theme::text_tertiary()),
+                                            ),
+                                    )
+                                    .child(theme::count_chip(packages.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p(px(6.))
+                                    .overflow_y_scrollbar()
+                                    .children(packages.into_iter().enumerate().map(
+                                        |(i, (name, path))| {
+                                            let is_selected =
+                                                selected_package.as_deref() == Some(path.as_str());
+                                            let click_path = path.clone();
+                                            div()
+                                                .relative()
+                                                .id(SharedString::from(format!("pkg-{i}")))
+                                                .px(px(10.))
+                                                .py(px(7.))
+                                                .mb(px(1.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .cursor_pointer()
+                                                .bg(if is_selected {
+                                                    theme::selection()
+                                                } else {
+                                                    theme::transparent()
+                                                })
+                                                .hover(|style| style.bg(theme::surface_hover()))
+                                                .children(
+                                                    is_selected.then(|| theme::selection_pill()),
+                                                )
+                                                .child(Label::new(name).text_sm().truncate())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_package(click_path.clone(), cx)
+                                                }))
+                                        },
+                                    )),
+                            ),
                     )
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .items_center()
-                            .justify_center()
+                            .rounded(px(theme::RADIUS))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(linear_gradient(
+                                160.0,
+                                linear_color_stop(theme::viewport_top(), 0.0),
+                                linear_color_stop(theme::viewport_bottom(), 1.0),
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -1203,33 +1455,98 @@ impl Render for UModelApp {
                                 this.redraw(cx);
                             }))
                             .child(
-                                img(self.image.clone())
-                                    .object_fit(ObjectFit::Contain)
-                                    .w_full()
-                                    .h_full(),
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(self.image.clone())
+                                            .object_fit(ObjectFit::Contain)
+                                            .w_full()
+                                            .h_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(10.))
+                                    .left(px(10.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(ui_badge(mesh_label))
+                                    .child(ui_badge(lod_label)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(10.))
+                                    .left(px(10.))
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(theme::overlay())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .child(
+                                        Label::new(
+                                            "Left-drag orbit  ·  Right-drag pan  ·  Scroll zoom",
+                                        )
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary()),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(310.))
-                            .border_l_1()
-                            .border_color(rgb(0x30343a))
+                            .w(px(340.))
+                            .min_h_0()
+                            .rounded(px(theme::RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .p_1()
-                                    .child(Label::new(format!("Objects ({})", objects.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(12.))
+                                            .py(px(9.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Label::new("Objects")
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD),
+                                                    )
+                                                    .child(theme::count_chip(objects.len())),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .flex_1()
                                             .min_h_0()
+                                            .px(px(6.))
+                                            .pb(px(6.))
                                             .overflow_y_scrollbar()
                                             .children(objects.into_iter().enumerate().map(
                                                 |(i, (name, class))| {
@@ -1242,20 +1559,53 @@ impl Render for UModelApp {
                                                         .is_some_and(|index| {
                                                             active_morphs.contains(&index)
                                                         });
+                                                    let mesh_active = current_mesh == Some(i);
+                                                    let active = mesh_active || morph_active;
+                                                    let dot = if is_mesh {
+                                                        theme::accent()
+                                                    } else if is_morph {
+                                                        theme::accent_warm()
+                                                    } else {
+                                                        theme::text_tertiary()
+                                                    };
                                                     div()
+                                                        .relative()
                                                         .id(SharedString::from(format!("obj-{i}")))
-                                                        .px_2()
-                                                        .py_1()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(7.))
+                                                        .px(px(8.))
+                                                        .py(px(6.))
+                                                        .mb(px(1.))
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .cursor_pointer()
-                                                        .bg(if morph_active {
-                                                            rgb(0x333b47)
+                                                        .bg(if active {
+                                                            theme::selection()
                                                         } else {
-                                                            rgb(0x18191b)
+                                                            theme::transparent()
                                                         })
-                                                        .hover(|style| style.bg(rgb(0x262a30)))
-                                                        .child(Label::new(format!(
-                                                            "{name}  [{class}]"
-                                                        )))
+                                                        .hover(|style| {
+                                                            style.bg(theme::surface_hover())
+                                                        })
+                                                        .children(
+                                                            active.then(|| theme::selection_pill()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded(px(999.))
+                                                                .bg(dot),
+                                                        )
+                                                        .child(
+                                                            Label::new(name).text_xs().truncate(),
+                                                        )
+                                                        .child(div().flex_1())
+                                                        .child(
+                                                            Label::new(class)
+                                                                .text_xs()
+                                                                .text_color(theme::text_tertiary()),
+                                                        )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 if is_mesh {
@@ -1272,45 +1622,55 @@ impl Render for UModelApp {
                                             )),
                                     ),
                             )
+                            .child(div().h(px(1.)).bg(theme::divider()))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .h(px(280.))
-                                    .border_t_1()
-                                    .border_color(rgb(0x30343a))
-                                    .p_1()
+                                    .h(px(250.))
+                                    .min_h_0()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .child(Label::new(format!(
-                                                "Skeleton ({})",
-                                                bones.len()
-                                            )))
+                                            .px(px(12.))
+                                            .py(px(9.))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .gap_1()
+                                                    .items_center()
+                                                    .gap(px(6.))
                                                     .child(
-                                                        Button::new("toggle-skeleton")
-                                                            .label(if self.show_skeleton {
+                                                        Label::new("Skeleton")
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD),
+                                                    )
+                                                    .child(theme::count_chip(bones.len())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        ui_small_button(
+                                                            "toggle-skeleton",
+                                                            if show_skeleton {
                                                                 "Hide"
                                                             } else {
                                                                 "Show"
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.toggle_skeleton(cx)
-                                                                },
-                                                            )),
+                                                            },
+                                                            show_skeleton,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_skeleton(cx)
+                                                        })),
                                                     )
                                                     .child(
-                                                        Button::new("next-lod")
-                                                            .label("LOD")
+                                                        ui_small_button("next-lod", "LOD", false)
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| this.next_lod(cx),
                                                             )),
@@ -1323,25 +1683,50 @@ impl Render for UModelApp {
                                             .flex_col()
                                             .flex_1()
                                             .min_h_0()
+                                            .px(px(6.))
+                                            .pb(px(6.))
                                             .overflow_y_scrollbar()
                                             .children(bones.into_iter().enumerate().map(
                                                 |(i, bone)| {
                                                     let selected = selected_bone == Some(i);
                                                     div()
+                                                        .relative()
                                                         .id(SharedString::from(format!("bone-{i}")))
-                                                        .px_2()
-                                                        .py_1()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(7.))
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .mb(px(1.))
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .cursor_pointer()
                                                         .bg(if selected {
-                                                            rgb(0x333b47)
+                                                            theme::selection()
                                                         } else {
-                                                            rgb(0x18191b)
+                                                            theme::transparent()
                                                         })
-                                                        .hover(|style| style.bg(rgb(0x262a30)))
-                                                        .child(Label::new(format!(
-                                                            "{}  (parent {})",
-                                                            bone.name, bone.parent_index
-                                                        )))
+                                                        .hover(|style| {
+                                                            style.bg(theme::surface_hover())
+                                                        })
+                                                        .children(
+                                                            selected
+                                                                .then(|| theme::selection_pill()),
+                                                        )
+                                                        .child(
+                                                            Label::new(bone.name.clone())
+                                                                .text_xs()
+                                                                .truncate(),
+                                                        )
+                                                        .child(div().flex_1())
+                                                        .child(
+                                                            Label::new(format!(
+                                                                "p{}",
+                                                                bone.parent_index
+                                                            ))
+                                                            .text_xs()
+                                                            .text_color(theme::text_tertiary()),
+                                                        )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.select_bone(i, cx)
@@ -1351,34 +1736,47 @@ impl Render for UModelApp {
                                             )),
                                     ),
                             )
+                            .child(div().h(px(1.)).bg(theme::divider()))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .h(px(170.))
-                                    .border_t_1()
-                                    .border_color(rgb(0x30343a))
-                                    .p_1()
+                                    .h(px(190.))
+                                    .min_h_0()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .child(Label::new(format!(
-                                                "Materials ({})",
-                                                materials.len()
-                                            )))
+                                            .px(px(12.))
+                                            .py(px(9.))
                                             .child(
-                                                Button::new("toggle-material-colors")
-                                                    .label(if self.colorize_materials {
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Label::new("Materials")
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD),
+                                                    )
+                                                    .child(theme::count_chip(materials.len())),
+                                            )
+                                            .child(
+                                                ui_small_button(
+                                                    "toggle-material-colors",
+                                                    if colorize_materials {
                                                         "Grey"
                                                     } else {
                                                         "Color"
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_material_colors(cx)
-                                                    })),
+                                                    },
+                                                    colorize_materials,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_material_colors(cx)
+                                                })),
                                             ),
                                     )
                                     .child(
@@ -1387,6 +1785,8 @@ impl Render for UModelApp {
                                             .flex_col()
                                             .flex_1()
                                             .min_h_0()
+                                            .px(px(6.))
+                                            .pb(px(6.))
                                             .overflow_y_scrollbar()
                                             .children(materials.into_iter().enumerate().map(
                                                 |(i, material)| {
@@ -1398,13 +1798,41 @@ impl Render for UModelApp {
                                                         };
                                                     div()
                                                         .id(SharedString::from(format!("mat-{i}")))
-                                                        .px_2()
-                                                        .py_1()
-                                                        .child(Label::new(format!(
-                                                            "{i}: {}  [{class}]  -> {diffuse}",
-                                                            material.name,
-                                                            class = material.class_name
-                                                        )))
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .mb(px(1.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .hover(|style| {
+                                                            style.bg(theme::surface_hover())
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    Label::new(format!("{i:02}"))
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme::text_tertiary(),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Label::new(material.name)
+                                                                        .text_xs()
+                                                                        .truncate(),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Label::new(format!(
+                                                                "{} · {}",
+                                                                material.class_name, diffuse
+                                                            ))
+                                                            .text_xs()
+                                                            .text_color(theme::text_tertiary())
+                                                            .truncate(),
+                                                        )
                                                 },
                                             )),
                                     ),
@@ -1421,6 +1849,7 @@ impl Render for UModelApp {
 fn main() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         open_window(WindowOptions::default(), cx, |window, cx| {
             let app = cx.new(|cx| UModelApp::new(window, cx).expect("failed to create viewport"));
             app.update(cx, |app, cx| app.start_loading(cx));
