@@ -11,7 +11,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use umodel_core_sys::{BoneInfo, MaterialInfo, MeshData, Session};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use umodel_core_sys::{BoneInfo, BonePose, MaterialInfo, MeshData, Session};
 use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
 
 const VIEWPORT_WIDTH: u32 = 1100;
@@ -32,6 +35,21 @@ struct LoadedState {
     status: String,
 }
 
+#[derive(Clone, Debug)]
+struct AnimationInfo {
+    name: String,
+    frames: i32,
+    rate: f32,
+    additive: i32,
+}
+
+impl AnimationInfo {
+    fn duration(&self) -> f32 {
+        let rate = if self.rate > 0.0 { self.rate } else { 30.0 };
+        self.frames as f32 / rate
+    }
+}
+
 struct UModelApp {
     renderer: ViewportRenderer,
     image: Arc<RenderImage>,
@@ -48,6 +66,17 @@ struct UModelApp {
     bones: Vec<BoneInfo>,
     bone_ref_world: Vec<Mat4>,
     bone_pose: Vec<Quat>, // extra local rotation applied on top of the ref pose
+    bone_local: Vec<BonePose>, // sampled animation locals (empty = rest pose)
+    animations: Vec<AnimationInfo>,
+    animation_loading: bool,
+    selected_animation: Option<usize>,
+    animation_time: f32,
+    animation_playing: bool,
+    animation_speed: f32,
+    animation_loop_running: bool,
+    last_animation_tick: Option<Instant>,
+    wireframe: bool,
+    show_grid: bool,
     selected_bone: Option<usize>,
     base_mesh: Option<MeshData>,
     mesh_sections: Vec<ViewportSection>,
@@ -105,6 +134,17 @@ impl UModelApp {
             bones: Vec::new(),
             bone_ref_world: Vec::new(),
             bone_pose: Vec::new(),
+            bone_local: Vec::new(),
+            animations: Vec::new(),
+            animation_loading: false,
+            selected_animation: None,
+            animation_time: 0.0,
+            animation_playing: false,
+            animation_speed: 1.0,
+            animation_loop_running: false,
+            last_animation_tick: None,
+            wireframe: false,
+            show_grid: true,
             selected_bone: None,
             base_mesh: None,
             mesh_sections: Vec::new(),
@@ -114,7 +154,7 @@ impl UModelApp {
             colorize_materials: false,
             lod: 0,
             lod_count: 1,
-            show_skeleton: false,
+            show_skeleton: std::env::var("UMODEL_SHOW_SKELETON").is_ok(),
             show_settings: false,
             settings_root,
             settings_package,
@@ -224,6 +264,11 @@ impl UModelApp {
                     None => {
                         this.objects = objects;
                         this.current_mesh = None;
+                        this.animations.clear();
+                        this.selected_animation = None;
+                        this.animation_playing = false;
+                        this.animation_loop_running = false;
+                        this.bone_local.clear();
                         this.status = format!("{} objects", this.objects.len());
                         let first_mesh = this
                             .objects
@@ -343,7 +388,8 @@ impl UModelApp {
         let view_sections = self.view_sections();
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
-        self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
+        self.bone_local.clear();
+        self.bone_ref_world = compute_bone_worlds(&self.bones, &[], &[]);
         self.selected_bone = None;
 
         let mesh_result = if mesh.bone_indices.len() == mesh.positions.len()
@@ -395,6 +441,13 @@ impl UModelApp {
                 materials.len(),
                 textured
             );
+        }
+        if self.animations.is_empty()
+            && self.selected_animation.is_none()
+            && !self.animation_loading
+            && !self.bones.is_empty()
+        {
+            self.load_animations(cx);
         }
         cx.notify();
     }
@@ -751,7 +804,7 @@ impl UModelApp {
         if self.bones.is_empty() {
             return Vec::new();
         }
-        let worlds = compute_bone_worlds(&self.bones, &self.bone_pose);
+        let worlds = compute_bone_worlds(&self.bones, &self.bone_local, &self.bone_pose);
         let bounds = self.base_mesh.as_ref().map(|mesh| {
             let min = Vec3::from_array(mesh.bounds_min);
             let max = Vec3::from_array(mesh.bounds_max);
@@ -880,10 +933,63 @@ impl UModelApp {
         if self.bones.is_empty() {
             return;
         }
-        let posed = compute_bone_worlds(&self.bones, &self.bone_pose);
+        let posed = compute_bone_worlds(&self.bones, &self.bone_local, &self.bone_pose);
         let mut skin = Vec::with_capacity(posed.len());
         for (world, reference) in posed.iter().zip(self.bone_ref_world.iter()) {
             skin.push(*world * reference.inverse());
+        }
+        let debug_anim = std::env::var("UMODEL_ANIM_DEBUG").is_ok()
+            || std::env::var("UMODEL_ANIM_REFIT").is_ok();
+        if debug_anim {
+            if let Some(mesh) = &self.base_mesh {
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                let mut bad = 0usize;
+                for (i, p) in mesh.positions.iter().enumerate() {
+                    let pi = Vec3::from_array(*p);
+                    let idx = mesh.bone_indices[i];
+                    let w = mesh.bone_weights[i];
+                    let mut acc = Vec3::ZERO;
+                    let mut wsum = 0.0f32;
+                    for k in 0..8 {
+                        if w[k] > 0.0 && (idx[k] as usize) < skin.len() {
+                            acc += skin[idx[k] as usize].transform_point3(pi) * w[k];
+                            wsum += w[k];
+                        }
+                    }
+                    if wsum > 0.0 {
+                        acc /= wsum;
+                        if !acc.is_finite() {
+                            bad += 1;
+                            continue;
+                        }
+                        min = min.min(acc);
+                        max = max.max(acc);
+                    }
+                }
+                if std::env::var("UMODEL_ANIM_REFIT").is_ok() && min.is_finite() && max.is_finite()
+                {
+                    self.camera.target = (min + max) * 0.5;
+                    self.camera.distance = (max - min).length().max(20.0) * 1.35;
+                }
+                if std::env::var("UMODEL_ANIM_DEBUG").is_ok() {
+                    let rest = mesh
+                        .bounds_min
+                        .into_iter()
+                        .zip(mesh.bounds_max)
+                        .collect::<Vec<_>>();
+                    eprintln!(
+                        "ANIM_BOUNDS min={:?} max={:?} bones={} nonfinite={} camera_target={:?} camera_distance={:.1} rest={:?}",
+                        min,
+                        max,
+                        skin.len(),
+                        bad,
+                        self.camera.target,
+                        self.camera.distance,
+                        rest
+                    );
+                }
+            }
         }
         self.renderer.set_pose(&skin);
         if self.show_skeleton {
@@ -896,6 +1002,218 @@ impl UModelApp {
         }
         cx.notify();
     }
+
+    fn load_animations(&mut self, cx: &mut Context<Self>) {
+        if self.animation_loading || self.loading {
+            return;
+        }
+        let Some(mesh_index) = self.current_mesh else {
+            self.status = "Load a mesh before loading animations".to_string();
+            cx.notify();
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.animation_loading = true;
+        self.status = "Loading animations…".to_string();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (session, infos, count) = cx
+                .background_executor()
+                .spawn(async move {
+                    session.load_character_animations(mesh_index as i32, 0);
+                    let count = session.animation_count(mesh_index as i32).max(0);
+                    let mut infos = Vec::with_capacity(count as usize);
+                    for i in 0..count {
+                        infos.push(AnimationInfo {
+                            name: session.animation_name(mesh_index as i32, i),
+                            frames: session.animation_frame_count(mesh_index as i32, i),
+                            rate: session.animation_rate(mesh_index as i32, i),
+                            additive: session.animation_additive(mesh_index as i32, i),
+                        });
+                    }
+                    (session, infos, count)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.session = Some(session);
+                this.animation_loading = false;
+                this.animations = infos;
+                this.status = format!("Loaded {count} animations");
+                if count > 0 && std::env::var("UMODEL_ANIM_AUTOPLAY").is_ok() {
+                    let wanted = std::env::var("UMODEL_ANIM_NAME").ok();
+                    let index = wanted
+                        .as_deref()
+                        .and_then(|needle| {
+                            this.animations
+                                .iter()
+                                .position(|anim| anim.name.contains(needle))
+                        })
+                        .unwrap_or(0);
+                    this.selected_animation = Some(index);
+                    this.animation_time = std::env::var("UMODEL_ANIM_TIME")
+                        .ok()
+                        .and_then(|value| value.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    if std::env::var("UMODEL_ANIM_TIME").is_ok() {
+                        this.animation_speed = 0.0;
+                    }
+                    this.animation_playing = true;
+                    this.last_animation_tick = Some(Instant::now());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn select_animation(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.animations.len() {
+            return;
+        }
+        self.selected_animation = Some(index);
+        self.animation_time = 0.0;
+        self.status = format!("Animation: {}", self.animations[index].name);
+        self.apply_animation_pose(cx);
+    }
+
+    fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_animation.is_none() {
+            self.status = "Select an animation first".to_string();
+            cx.notify();
+            return;
+        }
+        self.animation_playing = !self.animation_playing;
+        if self.animation_playing {
+            self.last_animation_tick = Some(Instant::now());
+            self.start_animation_loop(window, cx);
+            self.status = "Playing".to_string();
+        } else {
+            self.status = "Paused".to_string();
+        }
+        cx.notify();
+    }
+
+    fn start_animation_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.animation_loop_running {
+            return;
+        }
+        self.animation_loop_running = true;
+        schedule_animation_tick(window, cx.entity());
+    }
+
+    fn tick_animation(&mut self, cx: &mut Context<Self>) {
+        if !self.animation_playing {
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_animation_tick
+            .map(|last| now.duration_since(last).as_secs_f32())
+            .unwrap_or(0.0)
+            .min(0.1);
+        self.last_animation_tick = Some(now);
+        let Some(index) = self.selected_animation else {
+            return;
+        };
+        let duration = self
+            .animations
+            .get(index)
+            .map(|anim| anim.duration())
+            .unwrap_or(0.0)
+            .max(0.001);
+        self.animation_time =
+            (self.animation_time + dt * self.animation_speed).rem_euclid(duration);
+        self.apply_animation_pose(cx);
+    }
+
+    fn apply_animation_pose(&mut self, cx: &mut Context<Self>) {
+        let (Some(object_index), Some(anim_index)) = (self.current_mesh, self.selected_animation)
+        else {
+            self.bone_local.clear();
+            self.apply_pose(cx);
+            return;
+        };
+        let additive = self
+            .animations
+            .get(anim_index)
+            .map(|anim| anim.additive)
+            .unwrap_or(0);
+        let mut locals = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            session.sample_animation(object_index as i32, anim_index as i32, self.animation_time)
+        };
+        if locals.len() != self.bones.len() {
+            return;
+        }
+        if additive != 0 {
+            // WuWa's exposed sequences are additive local-space ribbon/secondary
+            // tracks: each key is a delta from the reference pose. Compose the
+            // delta onto the bind rotation and keep the reference translation
+            // (the additive base pose itself is not shipped with these assets).
+            for (index, local) in locals.iter_mut().enumerate() {
+                if let Some(bone) = self.bones.get(index) {
+                    let reference = normalize_quat(bone.orientation);
+                    let delta = normalize_quat(local.orientation);
+                    let composed = reference * delta;
+                    local.orientation = [composed.x, composed.y, composed.z, composed.w];
+                    local.position = bone.position;
+                }
+            }
+        }
+        self.bone_local = locals;
+        self.apply_pose(cx);
+    }
+
+    fn seek_animation(&mut self, delta_seconds: f32, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_animation else {
+            return;
+        };
+        let duration = self
+            .animations
+            .get(index)
+            .map(|anim| anim.duration())
+            .unwrap_or(0.0)
+            .max(0.001);
+        self.animation_time = (self.animation_time + delta_seconds).rem_euclid(duration);
+        self.apply_animation_pose(cx);
+    }
+
+    fn cycle_animation_speed(&mut self, cx: &mut Context<Self>) {
+        self.animation_speed = if self.animation_speed < 0.75 {
+            1.0
+        } else if self.animation_speed < 1.25 {
+            1.5
+        } else if self.animation_speed < 1.75 {
+            2.0
+        } else {
+            0.5
+        };
+        cx.notify();
+    }
+
+    fn clear_animation(&mut self, cx: &mut Context<Self>) {
+        self.animation_playing = false;
+        self.selected_animation = None;
+        self.animation_time = 0.0;
+        self.bone_local.clear();
+        self.apply_pose(cx);
+    }
+}
+
+fn schedule_animation_tick(window: &mut Window, entity: Entity<UModelApp>) {
+    window.on_next_frame(move |window, app| {
+        if !entity.read(app).animation_playing {
+            entity.update(app, |this, _| this.animation_loop_running = false);
+            return;
+        }
+        entity.update(app, |this, cx| this.tick_animation(cx));
+        schedule_animation_tick(window, entity);
+    });
 }
 
 fn pan_camera(camera: &mut OrbitCamera, dx: f32, dy: f32) {
@@ -912,21 +1230,32 @@ fn pan_camera(camera: &mut OrbitCamera, dx: f32, dy: f32) {
     camera.target += up * (dy * scale);
 }
 
-fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
+fn normalize_quat(values: [f32; 4]) -> Quat {
+    let raw = Quat::from_xyzw(values[0], values[1], values[2], values[3]);
+    if raw.length_squared() > 1e-8 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Compose local bone transforms into world matrices. `locals` holds sampled
+/// animation transforms (empty = use the mesh reference pose); `extra_pose`
+/// holds manual rotations layered on top.
+fn compute_bone_worlds(bones: &[BoneInfo], locals: &[BonePose], extra_pose: &[Quat]) -> Vec<Mat4> {
     let mut worlds = vec![Mat4::IDENTITY; bones.len()];
     for (index, bone) in bones.iter().enumerate() {
-        let raw = Quat::from_xyzw(
-            bone.orientation[0],
-            bone.orientation[1],
-            bone.orientation[2],
-            bone.orientation[3],
-        );
-        let base = if raw.length_squared() > 1e-8 {
-            raw.normalize()
-        } else {
-            Quat::IDENTITY
+        let (position, base) = match locals.get(index) {
+            Some(local) => (
+                Vec3::from_array(local.position),
+                normalize_quat(local.orientation),
+            ),
+            None => (
+                Vec3::from_array(bone.position),
+                normalize_quat(bone.orientation),
+            ),
         };
-        let extra = pose.get(index).copied().unwrap_or(Quat::IDENTITY);
+        let extra = extra_pose.get(index).copied().unwrap_or(Quat::IDENTITY);
         let parent = bone.parent_index;
         let has_parent = parent >= 0 && (parent as usize) < index;
         let (parent_axis, parent_origin) = if has_parent {
@@ -944,7 +1273,7 @@ fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
             (extra * base).conjugate()
         };
         let axis = Mat3::from_quat(local_rotation) * parent_axis;
-        let origin = parent_origin + parent_axis.transpose() * Vec3::from_array(bone.position);
+        let origin = parent_origin + parent_axis.transpose() * position;
         // CCoords::UnTransformPoint applies the transposed axis.
         worlds[index] = Mat4::from_translation(origin) * Mat4::from_mat3(axis.transpose());
     }
@@ -985,6 +1314,26 @@ fn render_image(
         pixel.swap(0, 2);
     }
     let (width, height) = renderer.size();
+    if let Ok(path) = std::env::var("UMODEL_ANIM_SNAPSHOT") {
+        static SNAPSHOT_START: OnceLock<Instant> = OnceLock::new();
+        static SNAPSHOT_TAKEN: AtomicBool = AtomicBool::new(false);
+        let start = SNAPSHOT_START.get_or_init(Instant::now);
+        let delay_ms = std::env::var("UMODEL_ANIM_SNAPSHOT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(12000);
+        if start.elapsed().as_millis() as u64 >= delay_ms
+            && !SNAPSHOT_TAKEN.swap(true, Ordering::SeqCst)
+        {
+            let mut rgb = rgba.clone();
+            for pixel in rgb.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            if let Some(buffer) = image::RgbaImage::from_raw(width, height, rgb) {
+                let _ = buffer.save(&path);
+            }
+        }
+    }
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| anyhow::anyhow!("invalid viewport image buffer"))?;
     let frame = image::Frame::new(buffer);
@@ -1152,7 +1501,10 @@ fn ui_badge(label: impl Into<SharedString>) -> Div {
 }
 
 impl Render for UModelApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.animation_playing && !self.animation_loop_running {
+            self.start_animation_loop(window, cx);
+        }
         let packages = self.packages.clone();
         let selected_package = self.selected_package.clone();
         let objects = self.objects.clone();
@@ -1168,6 +1520,21 @@ impl Render for UModelApp {
         let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
         let show_skeleton = self.show_skeleton;
         let colorize_materials = self.colorize_materials;
+        let animations = self.animations.clone();
+        let animation_loading = self.animation_loading;
+        let selected_animation = self.selected_animation;
+        let animation_playing = self.animation_playing;
+        let animation_speed = self.animation_speed;
+        let animation_total = selected_animation
+            .and_then(|index| animations.get(index))
+            .map(|anim| anim.duration())
+            .unwrap_or(0.0);
+        let animation_progress = if animation_total > 0.0 {
+            (self.animation_time / animation_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let animation_time_label = format!("{:.1}s / {:.1}s", self.animation_time, animation_total);
 
         let mut root = div()
             .relative()
@@ -1802,7 +2169,219 @@ impl Render for UModelApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .h(px(190.))
+                                    .h(px(232.))
+                                    .min_h_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(12.))
+                                            .py(px(9.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Icon::new(IconName::Play)
+                                                            .size(px(14.))
+                                                            .text_color(theme::text_secondary()),
+                                                    )
+                                                    .child(
+                                                        Label::new("Animation")
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD),
+                                                    )
+                                                    .child(theme::count_chip(animations.len())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        ui_small_button(
+                                                            "anim-load",
+                                                            if animation_loading {
+                                                                "Loading"
+                                                            } else {
+                                                                "Load"
+                                                            },
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.load_animations(cx)
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        ui_small_button(
+                                                            "anim-play",
+                                                            if animation_playing {
+                                                                "Pause"
+                                                            } else {
+                                                                "Play"
+                                                            },
+                                                            animation_playing,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.toggle_playback(window, cx)
+                                                            },
+                                                        )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .px(px(6.))
+                                            .overflow_y_scrollbar()
+                                            .children(animations.iter().enumerate().map(
+                                                |(i, anim)| {
+                                                    let selected = selected_animation == Some(i);
+                                                    div()
+                                                        .relative()
+                                                        .id(SharedString::from(format!("anim-{i}")))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .mb(px(1.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .cursor_pointer()
+                                                        .bg(if selected {
+                                                            theme::selection()
+                                                        } else {
+                                                            theme::transparent()
+                                                        })
+                                                        .hover(|style| {
+                                                            style.bg(theme::surface_hover())
+                                                        })
+                                                        .children(
+                                                            selected
+                                                                .then(|| theme::selection_pill()),
+                                                        )
+                                                        .child(
+                                                            Label::new(anim.name.clone())
+                                                                .text_xs()
+                                                                .truncate(),
+                                                        )
+                                                        .child(div().flex_1())
+                                                        .child(
+                                                            Label::new(format!(
+                                                                "{:.1}s",
+                                                                anim.duration()
+                                                            ))
+                                                            .text_xs()
+                                                            .text_color(theme::text_tertiary()),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.select_animation(i, cx)
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .border_t_1()
+                                            .border_color(theme::divider())
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w(px(190.))
+                                                            .rounded(px(999.))
+                                                            .bg(theme::surface_soft())
+                                                            .child(
+                                                                div()
+                                                                    .h(px(5.))
+                                                                    .w(px(
+                                                                        190.0 * animation_progress
+                                                                    ))
+                                                                    .rounded(px(999.))
+                                                                    .bg(theme::accent()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Label::new(animation_time_label)
+                                                            .text_xs()
+                                                            .text_color(theme::text_tertiary()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        ui_small_button("anim-back", "-1s", false)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.seek_animation(-1.0, cx)
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        ui_small_button(
+                                                            "anim-forward",
+                                                            "+1s",
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.seek_animation(1.0, cx)
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        ui_small_button(
+                                                            "anim-reset",
+                                                            "Reset",
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_animation(cx)
+                                                        })),
+                                                    )
+                                                    .child(div().flex_1())
+                                                    .child(
+                                                        ui_small_button(
+                                                            "anim-speed",
+                                                            format!("{:.1}x", animation_speed),
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cycle_animation_speed(cx)
+                                                        })),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(div().h(px(1.)).bg(theme::divider()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .h(px(150.))
                                     .min_h_0()
                                     .child(
                                         div()

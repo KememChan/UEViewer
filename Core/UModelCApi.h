@@ -42,6 +42,12 @@ typedef struct UModelBone
 	float       orientation[4]; // x, y, z, w
 } UModelBone;
 
+typedef struct UModelBonePose
+{
+	float position[3];
+	float orientation[4]; // x, y, z, w
+} UModelBonePose;
+
 typedef struct UModelMorphDelta
 {
 	int   vertex_index;
@@ -110,10 +116,28 @@ void umodel_release_texture_data(UModelTextureData* data);
 
 void umodel_debug_imports(UModelSession* session, const char* path);
 void umodel_debug_files(UModelSession* session, const char* pattern);
+void umodel_debug_anim_bones(UModelSession* session, int object_index);
 void umodel_debug_dump_all(UModelSession* session, const char* outPath);
 
 int umodel_get_bone_count(UModelSession* session, int object_index);
 const UModelBone* umodel_get_bones(UModelSession* session, int object_index);
+
+// Animation. Sequences are collected on the mesh's skeleton from every
+// AnimSequence package loaded for the mesh's character. Time is in seconds.
+int umodel_get_animation_count(UModelSession* session, int object_index);
+const char* umodel_get_animation_name(UModelSession* session, int object_index, int anim_index);
+int umodel_get_animation_frame_count(UModelSession* session, int object_index, int anim_index);
+float umodel_get_animation_rate(UModelSession* session, int object_index, int anim_index);
+// Additive type: 0 = none, 1 = local-space base, 2 = rotation offset (mesh-space).
+int umodel_get_animation_additive(UModelSession* session, int object_index, int anim_index);
+int umodel_get_animation_bone_count(UModelSession* session, int object_index);
+// Sample a sequence at time_seconds into local bone transforms (same layout as
+// umodel_get_bones). Returns the number of bones written, or 0 on failure.
+int umodel_sample_animation(UModelSession* session, int object_index, int anim_index, float time_seconds, UModelBonePose* out, int max_bones);
+// Load up to max_packages AnimSequence packages belonging to the mesh's
+// character so their sequences attach to its skeleton. 0 = no limit.
+// Returns the number of animation packages handled.
+int umodel_load_character_animations(UModelSession* session, int object_index, int max_packages);
 
 int umodel_get_morph_count(UModelSession* session, int object_index);
 const char* umodel_get_morph_name(UModelSession* session, int object_index, int morph_index);

@@ -102,6 +102,14 @@ Override them with:
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   Show/Hide toggles a skeleton line overlay, and LOD cycles the mesh LODs
   (the Lili test mesh has 367 bones and 5 LODs).
+- Animation: after a skeletal mesh loads, the app finds and loads the
+  character's `AnimSequence4` packages (Lili: 285 sequences) on a background
+  thread. The Animation panel lists them with durations, supports selection,
+  Play/Pause, ±1s seek, a 0.5x/1x/1.5x/2x speed cycle, a progress bar, and
+  Reset. Playback is frame-synced via `Window::on_next_frame`.
+  Wuthering Waves exposes these as additive local-space ribbon/secondary
+  tracks, so they are composed onto the bind pose; the primary body animation
+  is a custom Kuro system and is not a standard UE asset.
 - Morph targets are wired up. Click a `MorphTarget` entry in the object
   list to toggle it; active entries are highlighted and their vertex deltas are
   summed. Clear Morph restores the base mesh.
@@ -130,8 +138,11 @@ different game.
 - The viewport still copies pixels back to the CPU before handing them to
   GPUI. True zero-copy interop is blocked by the different GPUI forks used by
   `gpui-kit` and `gpui_interop`.
-- Animation playback is not implemented; the Wuthering Waves package index
-  does not expose per-character animation assets.
+- The standard `AnimSequence4` assets WuWa ships are additive
+  ribbon/secondary-motion overlays. They load, sample and play, and drive the
+  rig, but standalone playback is approximate because the additive base pose
+  (the primary body animation) is provided by the game's custom animation
+  system, not by these packages.
 
 ## Export
 

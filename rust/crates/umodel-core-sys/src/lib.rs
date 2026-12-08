@@ -79,6 +79,19 @@ pub struct UModelBone {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UModelBonePose {
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct BonePose {
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+}
+
+#[repr(C)]
 pub struct UModelMorphDelta {
     pub vertex_index: c_int,
     pub position_delta: [f32; 3],
@@ -164,6 +177,46 @@ unsafe extern "C" {
     pub fn umodel_release_texture_data(data: *mut UModelTextureData);
     pub fn umodel_get_bone_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_bones(session: *mut UModelSession, object_index: c_int) -> *const UModelBone;
+
+    pub fn umodel_get_animation_count(session: *mut UModelSession, object_index: c_int) -> c_int;
+    pub fn umodel_get_animation_name(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+    ) -> *const c_char;
+    pub fn umodel_get_animation_frame_count(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+    ) -> c_int;
+    pub fn umodel_get_animation_rate(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+    ) -> f32;
+    pub fn umodel_get_animation_additive(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+    ) -> c_int;
+    pub fn umodel_get_animation_bone_count(
+        session: *mut UModelSession,
+        object_index: c_int,
+    ) -> c_int;
+    pub fn umodel_sample_animation(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+        time_seconds: f32,
+        out: *mut UModelBonePose,
+        max_bones: c_int,
+    ) -> c_int;
+    pub fn umodel_load_character_animations(
+        session: *mut UModelSession,
+        object_index: c_int,
+        max_packages: c_int,
+    ) -> c_int;
+
     pub fn umodel_get_morph_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_morph_name(
         session: *mut UModelSession,
@@ -484,6 +537,81 @@ impl Session {
                 orientation: bone.orientation,
             })
             .collect()
+    }
+
+    pub fn animation_count(&self, object_index: i32) -> i32 {
+        unsafe { umodel_get_animation_count(self.raw, object_index) }.max(0)
+    }
+
+    pub fn animation_name(&self, object_index: i32, anim_index: i32) -> String {
+        let ptr = unsafe { umodel_get_animation_name(self.raw, object_index, anim_index) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn animation_frame_count(&self, object_index: i32, anim_index: i32) -> i32 {
+        unsafe { umodel_get_animation_frame_count(self.raw, object_index, anim_index) }.max(0)
+    }
+
+    pub fn animation_rate(&self, object_index: i32, anim_index: i32) -> f32 {
+        unsafe { umodel_get_animation_rate(self.raw, object_index, anim_index) }
+    }
+
+    pub fn animation_additive(&self, object_index: i32, anim_index: i32) -> i32 {
+        unsafe { umodel_get_animation_additive(self.raw, object_index, anim_index) }.max(0)
+    }
+
+    pub fn animation_bone_count(&self, object_index: i32) -> i32 {
+        unsafe { umodel_get_animation_bone_count(self.raw, object_index) }.max(0)
+    }
+
+    /// Sample a sequence at 'time_seconds', returning local bone transforms.
+    pub fn sample_animation(
+        &self,
+        object_index: i32,
+        anim_index: i32,
+        time_seconds: f32,
+    ) -> Vec<BonePose> {
+        let count = self.animation_bone_count(object_index);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut raw = vec![
+            UModelBonePose {
+                position: [0.0; 3],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            };
+            count as usize
+        ];
+        let written = unsafe {
+            umodel_sample_animation(
+                self.raw,
+                object_index,
+                anim_index,
+                time_seconds,
+                raw.as_mut_ptr(),
+                count,
+            )
+        };
+        if written <= 0 {
+            return Vec::new();
+        }
+        raw.truncate(written as usize);
+        raw.into_iter()
+            .map(|pose| BonePose {
+                position: pose.position,
+                orientation: pose.orientation,
+            })
+            .collect()
+    }
+
+    /// Load AnimSequence packages that belong to the mesh's character.
+    pub fn load_character_animations(&self, object_index: i32, max_packages: i32) -> i32 {
+        unsafe { umodel_load_character_animations(self.raw, object_index, max_packages) }.max(0)
     }
 
     pub fn morph_names(&self, object_index: i32) -> Vec<String> {

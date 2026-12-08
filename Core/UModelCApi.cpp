@@ -317,6 +317,8 @@ int umodel_load_package(UModelSession* session, const char* path)
 }
 
 static const UObject* GetObject(UModelSession* session, int index);
+static const CAnimSet* GetAnimSet(UModelSession* session, int object_index);
+static const CSkeletalMesh* GetSkeletalMesh(UModelSession* session, int object_index);
 
 static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const CMeshVertex* verts, int stride, int lodIndex, UModelMeshData* out, bool skeletal)
 {
@@ -793,6 +795,64 @@ void umodel_release_texture_data(UModelTextureData* data)
 	memset(data, 0, sizeof(*data));
 }
 
+void umodel_debug_anim_bones(UModelSession* session, int object_index)
+{
+	const CAnimSet* set = GetAnimSet(session, object_index);
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!set || !mesh)
+	{
+		appPrintf("no animset/mesh\n");
+		return;
+	}
+	appPrintf("mesh bones=%d track names=%d\n", mesh->RefSkeleton.Num(), set->TrackBoneNames.Num());
+	int matched = 0;
+	TArray<const char*> unmatchedMesh;
+	for (int i = 0; i < mesh->RefSkeleton.Num(); i++)
+	{
+		bool found = false;
+		for (int j = 0; j < set->TrackBoneNames.Num(); j++)
+		{
+			if (set->TrackBoneNames[j] == mesh->RefSkeleton[i].Name) { found = true; break; }
+		}
+		if (found) matched++;
+		else if (unmatchedMesh.Num() < 12) unmatchedMesh.Add(*mesh->RefSkeleton[i].Name);
+	}
+	appPrintf("matched=%d unmatched mesh=%d\n", matched, mesh->RefSkeleton.Num() - matched);
+	for (const char* name : unmatchedMesh) appPrintf("  unmatched mesh bone: %s\n", name);
+
+	// Compare mesh bind pose with the animation skeleton's reference pose.
+	int shown = 0;
+	for (int i = 0; i < mesh->RefSkeleton.Num() && shown < 6; i++)
+	{
+		const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
+		for (int j = 0; j < set->TrackBoneNames.Num(); j++)
+		{
+			if (set->TrackBoneNames[j] != meshBone.Name) continue;
+			if (set->BonePositions.IsValidIndex(j))
+			{
+				const CSkeletonBonePosition& sb = set->BonePositions[j];
+				appPrintf("  ref[%s] mesh pos=(%g %g %g) quat=(%g %g %g %g) | skel pos=(%g %g %g) quat=(%g %g %g %g)\n",
+					*meshBone.Name,
+					meshBone.Position.v[0], meshBone.Position.v[1], meshBone.Position.v[2],
+					meshBone.Orientation.X, meshBone.Orientation.Y, meshBone.Orientation.Z, meshBone.Orientation.W,
+					sb.Position.v[0], sb.Position.v[1], sb.Position.v[2],
+					sb.Orientation.X, sb.Orientation.Y, sb.Orientation.Z, sb.Orientation.W);
+			}
+			shown++;
+			break;
+		}
+	}
+
+	if (set->Sequences.Num())
+	{
+		const CAnimSequence* seq = set->Sequences[0];
+		const UAnimSequence4* orig = static_cast<const UAnimSequence4*>(seq->OriginalSequence);
+		if (orig)
+			appPrintf("seq '%s' RefPoseType=%d RefFrameIndex=%d RefPoseSeq=%s\n", *seq->Name,
+				(int)orig->RefPoseType, orig->RefFrameIndex, orig->RefPoseSeq ? orig->RefPoseSeq->Name : "(null)");
+	}
+}
+
 void umodel_debug_files(UModelSession* session, const char* pattern)
 {
 	TArray<const CGameFileInfo*> files;
@@ -1020,6 +1080,193 @@ const UModelBone* umodel_get_bones(UModelSession* session, int object_index)
 
 	return session->Bones.GetData();
 }
+
+static const CAnimSet* GetAnimSet(UModelSession* session, int object_index)
+{
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj || !obj->IsA("SkeletalMesh4")) return NULL;
+	const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+	if (mesh->Skeleton && mesh->Skeleton->ConvertedAnim)
+		return mesh->Skeleton->ConvertedAnim;
+	if (mesh->ConvertedMesh)
+		return mesh->ConvertedMesh->Anim;
+	return NULL;
+}
+
+static const CAnimSequence* GetAnimSequence(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSet* set = GetAnimSet(session, object_index);
+	if (!set || !set->Sequences.IsValidIndex(anim_index)) return NULL;
+	return set->Sequences[anim_index];
+}
+
+int umodel_get_animation_count(UModelSession* session, int object_index)
+{
+	const CAnimSet* set = GetAnimSet(session, object_index);
+	return set ? set->Sequences.Num() : 0;
+}
+
+const char* umodel_get_animation_name(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSequence* seq = GetAnimSequence(session, object_index, anim_index);
+	return seq ? *seq->Name : "";
+}
+
+int umodel_get_animation_frame_count(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSequence* seq = GetAnimSequence(session, object_index, anim_index);
+	return seq ? seq->NumFrames : 0;
+}
+
+float umodel_get_animation_rate(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSequence* seq = GetAnimSequence(session, object_index, anim_index);
+	return seq ? seq->Rate : 0.0f;
+}
+
+int umodel_get_animation_additive(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSequence* seq = GetAnimSequence(session, object_index, anim_index);
+	if (!seq) return 0;
+	return seq->bAdditive ? (seq->AdditiveType ? seq->AdditiveType : 1) : 0;
+}
+
+int umodel_get_animation_bone_count(UModelSession* session, int object_index)
+{
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	return mesh ? mesh->RefSkeleton.Num() : 0;
+}
+
+int umodel_sample_animation(UModelSession* session, int object_index, int anim_index, float time_seconds, UModelBonePose* out, int max_bones)
+{
+	if (!session || !out || max_bones <= 0) return 0;
+	const CAnimSet* set = GetAnimSet(session, object_index);
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	if (!set || !mesh)
+	{
+		session->LastError = "no animation set";
+		return 0;
+	}
+	if (!set->Sequences.IsValidIndex(anim_index))
+	{
+		session->LastError = "invalid animation index";
+		return 0;
+	}
+	const CAnimSequence* seq = set->Sequences[anim_index];
+
+	int count = mesh->RefSkeleton.Num();
+	if (set->TrackBoneNames.Num() < count) count = set->TrackBoneNames.Num();
+	if (count > max_bones) count = max_bones;
+
+	const float rate = seq->Rate > 0.0f ? seq->Rate : 30.0f;
+	const float numFrames = (float)seq->NumFrames;
+	float frame = time_seconds * rate;
+	if (numFrames >= 1.0f)
+	{
+		frame = fmodf(frame, numFrames);
+		if (frame < 0.0f) frame += numFrames;
+	}
+	else
+	{
+		frame = 0.0f;
+	}
+
+	// The mesh's RefSkeleton order is not guaranteed to match the animation
+	// skeleton's TrackBoneNames order, so match tracks to bones by name.
+	for (int i = 0; i < count; i++)
+	{
+		const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
+		CVec3 pos = meshBone.Position;
+		CQuat quat = meshBone.Orientation;
+
+		int trackIndex = -1;
+		for (int j = 0; j < set->TrackBoneNames.Num(); j++)
+		{
+			if (set->TrackBoneNames[j] == meshBone.Name)
+			{
+				trackIndex = j;
+				break;
+			}
+		}
+		if (trackIndex >= 0 && trackIndex < seq->Tracks.Num() && seq->Tracks[trackIndex])
+			seq->Tracks[trackIndex]->GetBonePosition(frame, numFrames, true, pos, quat);
+
+		out[i].position[0] = pos.v[0];
+		out[i].position[1] = pos.v[1];
+		out[i].position[2] = pos.v[2];
+		out[i].orientation[0] = quat.X;
+		out[i].orientation[1] = quat.Y;
+		out[i].orientation[2] = quat.Z;
+		out[i].orientation[3] = quat.W;
+	}
+	session->LastError.Empty();
+	return count;
+}
+
+int umodel_load_character_animations(UModelSession* session, int object_index, int max_packages)
+{
+	if (!session) return 0;
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj || !obj->IsA("SkeletalMesh4"))
+	{
+		session->LastError = "not a skeletal mesh";
+		return 0;
+	}
+	const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+	if (!mesh->Skeleton)
+	{
+		session->LastError = "mesh has no skeleton";
+		return 0;
+	}
+
+	// AnimSequence packages live next to the mesh under the same character
+	// directory (e.g. .../R2T1LiliMd10011/Model/... and .../RibbonAnim/...).
+	FString pkgPath = mesh->Package ? mesh->Package->GetFilename() : FString();
+	char charRoot[1024];
+	appStrncpyz(charRoot, *pkgPath, ARRAY_COUNT(charRoot));
+	const char* model = appStristr(charRoot, "/Model/");
+	if (model)
+	{
+		charRoot[model - charRoot] = 0;
+	}
+	else
+	{
+		char* slash = strrchr(charRoot, '/');
+		if (slash) *slash = 0;
+	}
+	if (!charRoot[0])
+	{
+		session->LastError = "cannot determine character directory";
+		return 0;
+	}
+
+	TArray<const CGameFileInfo*> files;
+	appFindGameFiles("Rib_*", files);
+
+	int handled = 0;
+	for (const CGameFileInfo* file : files)
+	{
+		if (max_packages > 0 && handled >= max_packages) break;
+		FString relative = file->GetRelativeName();
+		if (!appStristr(*relative, charRoot)) continue;
+		if (file->Package)
+		{
+			handled++;
+			continue;
+		}
+		TRY {
+			UnPackage* package = UnPackage::LoadPackage(file);
+			if (package && LoadWholePackage(package))
+				handled++;
+		} CATCH {
+			if (GError.HasError()) GError.Reset();
+		}
+	}
+
+	session->LastError.Empty();
+	return handled;
+}
+
 int umodel_get_object_count(UModelSession* session)
 {
 	return UObject::GObjObjects.Num();
