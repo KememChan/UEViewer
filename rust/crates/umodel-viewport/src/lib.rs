@@ -13,17 +13,19 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
-    bone_indices: [u16; 4],
-    bone_weights: [f32; 4],
+    bone_indices: [u16; 8],
+    bone_weights: [f32; 8],
 }
 
 impl Vertex {
-    const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x2,
         3 => Uint16x4,
-        4 => Float32x4
+        4 => Uint16x4,
+        5 => Float32x4,
+        6 => Float32x4
     ];
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -414,8 +416,8 @@ impl ViewportRenderer {
         normals: &[[f32; 3]],
         uvs: &[[f32; 2]],
         indices: &[u32],
-        bone_indices: &[[u16; 4]],
-        bone_weights: &[[f32; 4]],
+        bone_indices: &[[u16; 8]],
+        bone_weights: &[[f32; 8]],
         sections: &[ViewportSection],
     ) -> Result<()> {
         self.set_mesh_impl(
@@ -473,7 +475,7 @@ impl ViewportRenderer {
         normals: &[[f32; 3]],
         uvs: &[[f32; 2]],
         indices: &[u32],
-        bone_data: Option<(&[[u16; 4]], &[[f32; 4]])>,
+        bone_data: Option<(&[[u16; 8]], &[[f32; 8]])>,
         sections: &[ViewportSection],
     ) -> Result<()> {
         if positions.is_empty() || indices.is_empty() {
@@ -493,7 +495,7 @@ impl ViewportRenderer {
                 {
                     let mut indices = bone_indices[i];
                     let mut weights = bone_weights[i];
-                    for slot in 0..4 {
+                    for slot in 0..8 {
                         if indices[slot] as usize >= MAX_BONES {
                             indices[slot] = 0;
                             weights[slot] = 0.0;
@@ -501,7 +503,7 @@ impl ViewportRenderer {
                     }
                     (indices, weights)
                 }
-                _ => ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                _ => ([0; 8], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
             };
             verts.push(Vertex {
                 position: p,
@@ -793,57 +795,57 @@ fn create_cube(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
             position: [-1.0, -1.0, -1.0],
             normal: [0.0, 0.0, -1.0],
             uv: [0.0, 0.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [1.0, -1.0, -1.0],
             normal: [0.0, 0.0, -1.0],
             uv: [1.0, 0.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [1.0, 1.0, -1.0],
             normal: [0.0, 0.0, -1.0],
             uv: [1.0, 1.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [-1.0, 1.0, -1.0],
             normal: [0.0, 0.0, -1.0],
             uv: [0.0, 1.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [-1.0, -1.0, 1.0],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [1.0, -1.0, 1.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 0.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [1.0, 1.0, 1.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 1.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
         Vertex {
             position: [-1.0, 1.0, 1.0],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 1.0],
-            bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_indices: [0; 8],
+            bone_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         },
     ];
     let indices: [u32; 36] = [

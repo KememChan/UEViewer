@@ -63,6 +63,7 @@ pub struct UModelMeshData {
     pub normals: *const f32,
     pub uvs: *const f32,
     pub indices: *const u32,
+    pub bone_influences: c_int,
     pub bone_indices: *const i16,
     pub bone_weights: *const u8,
     pub bounds_min: [f32; 3],
@@ -99,14 +100,16 @@ pub struct BoneInfo {
     pub orientation: [f32; 4],
 }
 
+pub const MESH_INFLUENCES: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
-    pub bone_indices: Vec<[u16; 4]>,
-    pub bone_weights: Vec<[f32; 4]>,
+    pub bone_indices: Vec<[u16; MESH_INFLUENCES]>,
+    pub bone_weights: Vec<[f32; MESH_INFLUENCES]>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }
@@ -293,6 +296,7 @@ impl Session {
             normals: std::ptr::null(),
             uvs: std::ptr::null(),
             indices: std::ptr::null(),
+            bone_influences: 0,
             bone_indices: std::ptr::null(),
             bone_weights: std::ptr::null(),
             bounds_min: [0.0; 3],
@@ -317,31 +321,30 @@ impl Session {
             .collect();
         let indices =
             unsafe { std::slice::from_raw_parts(raw.indices, raw.index_count as usize) }.to_vec();
-        let bone_indices = if !raw.bone_indices.is_null() {
-            unsafe { std::slice::from_raw_parts(raw.bone_indices, n * 4) }
-                .chunks_exact(4)
+        let influences = raw.bone_influences.max(0) as usize;
+        let bone_indices = if !raw.bone_indices.is_null() && influences > 0 {
+            unsafe { std::slice::from_raw_parts(raw.bone_indices, n * influences) }
+                .chunks_exact(influences)
                 .map(|c| {
-                    [
-                        c[0].max(0) as u16,
-                        c[1].max(0) as u16,
-                        c[2].max(0) as u16,
-                        c[3].max(0) as u16,
-                    ]
+                    let mut out = [0u16; MESH_INFLUENCES];
+                    for (slot, value) in out.iter_mut().zip(c.iter()) {
+                        *slot = (*value).max(0) as u16;
+                    }
+                    out
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let bone_weights = if !raw.bone_weights.is_null() {
-            unsafe { std::slice::from_raw_parts(raw.bone_weights, n * 4) }
-                .chunks_exact(4)
+        let bone_weights = if !raw.bone_weights.is_null() && influences > 0 {
+            unsafe { std::slice::from_raw_parts(raw.bone_weights, n * influences) }
+                .chunks_exact(influences)
                 .map(|c| {
-                    [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        c[3] as f32 / 255.0,
-                    ]
+                    let mut out = [0.0f32; MESH_INFLUENCES];
+                    for (slot, value) in out.iter_mut().zip(c.iter()) {
+                        *slot = *value as f32 / 255.0;
+                    }
+                    out
                 })
                 .collect()
         } else {

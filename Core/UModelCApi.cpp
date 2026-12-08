@@ -326,8 +326,8 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 	session->MeshPositions.Empty(lod.NumVerts * 3);
 	session->MeshNormals.Empty(lod.NumVerts * 3);
 	session->MeshUVs.Empty(lod.NumVerts * 2);
-	session->MeshBoneIndices.Empty(lod.NumVerts * 4);
-	session->MeshBoneWeights.Empty(lod.NumVerts * 4);
+	session->MeshBoneIndices.Empty(lod.NumVerts * 8);
+	session->MeshBoneWeights.Empty(lod.NumVerts * 8);
 
 	int totalIndices = 0;
 	for (const CMeshSection& section : lod.Sections)
@@ -362,20 +362,50 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 
 		if (skeletal)
 		{
-			const CSkelMeshVertex* sv = (const CSkelMeshVertex*)v;
-			uint32 packed = sv->PackedWeights;
-			for (int j = 0; j < 4; j++)
+			// UE4 meshes can store up to 8 influences per vertex. Prefer the
+			// unrenormalized raw influences (they keep all 8); fall back to the
+			// canonical 4-influence vertex data when the raw stream is absent.
+			const CSkelMeshLod& skelLod = static_cast<const CSkelMeshLod&>(lod);
+			const CSkelMeshInfluence* raw = skelLod.RawInfluences
+				? skelLod.RawInfluences + (size_t)i * MAX_MESH_INFLUENCES
+				: NULL;
+			if (raw)
 			{
-				int16 bone = sv->Bone[j];
-				session->MeshBoneIndices.Add(bone < 0 ? 0 : bone);
-				session->MeshBoneWeights.Add((packed >> (j * 8)) & 0xFF);
+				float sum = 0.0f;
+				for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+					sum += raw[j].Weight;
+				for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+				{
+					int bone = raw[j].Bone;
+					int weight = (sum > 0.0f)
+						? (int)(raw[j].Weight * 255.0f / sum + 0.5f)
+						: 0;
+					session->MeshBoneIndices.Add(bone < 0 ? 0 : bone);
+					session->MeshBoneWeights.Add((uint8)weight);
+				}
+			}
+			else
+			{
+				const CSkelMeshVertex* sv = (const CSkelMeshVertex*)v;
+				uint32 packed = sv->PackedWeights;
+				for (int j = 0; j < 4; j++)
+				{
+					int16 bone = sv->Bone[j];
+					session->MeshBoneIndices.Add(bone < 0 ? 0 : bone);
+					session->MeshBoneWeights.Add((packed >> (j * 8)) & 0xFF);
+				}
+				for (int j = 4; j < MAX_MESH_INFLUENCES; j++)
+				{
+					session->MeshBoneIndices.Add(0);
+					session->MeshBoneWeights.Add(0);
+				}
 			}
 		}
 		else
 		{
 			session->MeshBoneIndices.Add(0);
 			session->MeshBoneWeights.Add(255);
-			for (int j = 1; j < 4; j++)
+			for (int j = 1; j < MAX_MESH_INFLUENCES; j++)
 			{
 				session->MeshBoneIndices.Add(0);
 				session->MeshBoneWeights.Add(0);
@@ -397,6 +427,7 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 	out->normals = session->MeshNormals.GetData();
 	out->uvs = session->MeshUVs.GetData();
 	out->indices = session->MeshIndices.GetData();
+	out->bone_influences = skeletal ? MAX_MESH_INFLUENCES : 0;
 	out->bone_indices = session->MeshBoneIndices.GetData();
 	out->bone_weights = session->MeshBoneWeights.GetData();
 	out->bounds_min[0] = minX; out->bounds_min[1] = minY; out->bounds_min[2] = minZ;

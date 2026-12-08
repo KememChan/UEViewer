@@ -27,8 +27,9 @@ typedef struct UModelMeshData
 	const float* normals;     // 3 floats per vertex
 	const float* uvs;         // 2 floats per vertex
 	const uint32_t* indices;  // 3 uint32 per triangle
-	const int16_t* bone_indices; // 4 per vertex (skeletal meshes)
-	const uint8_t* bone_weights; // 4 per vertex, 0..255 (skeletal meshes)
+	int          bone_influences; // influences per vertex: 8 for skeletal, 0 for static
+	const int16_t* bone_indices; // bone_influences per vertex (skeletal meshes)
+	const uint8_t* bone_weights; // bone_influences per vertex, 0..255 (skeletal meshes)
 	float        bounds_min[3];
 	float        bounds_max[3];
 } UModelMeshData;

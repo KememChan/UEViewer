@@ -17,8 +17,10 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) bone_indices: vec4<u32>,
-    @location(4) bone_weights: vec4<f32>,
+    @location(3) bone_indices_0: vec4<u32>,
+    @location(4) bone_indices_1: vec4<u32>,
+    @location(5) bone_weights_0: vec4<f32>,
+    @location(6) bone_weights_1: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -31,15 +33,24 @@ struct VertexOutput {
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
 
+    let bone_indices = array<u32, 8>(
+        in.bone_indices_0.x, in.bone_indices_0.y, in.bone_indices_0.z, in.bone_indices_0.w,
+        in.bone_indices_1.x, in.bone_indices_1.y, in.bone_indices_1.z, in.bone_indices_1.w,
+    );
+    let bone_weights = array<f32, 8>(
+        in.bone_weights_0.x, in.bone_weights_0.y, in.bone_weights_0.z, in.bone_weights_0.w,
+        in.bone_weights_1.x, in.bone_weights_1.y, in.bone_weights_1.z, in.bone_weights_1.w,
+    );
+
     var skinned_position = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     var skinned_normal = vec3<f32>(0.0, 0.0, 0.0);
     var total_weight = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let weight = in.bone_weights[i];
+    for (var i = 0; i < 8; i++) {
+        let weight = bone_weights[i];
         if (weight <= 0.0) {
             continue;
         }
-        let bone = uniforms.bones[in.bone_indices[i]];
+        let bone = uniforms.bones[bone_indices[i]];
         let rotated_normal = mat3x3<f32>(
             bone[0].xyz,
             bone[1].xyz,
