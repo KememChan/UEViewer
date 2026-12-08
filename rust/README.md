@@ -141,8 +141,19 @@ different game.
   `UHD`) pak sets next to `Paks`. Scan `Client\Content` to mount them; if only
   `Paks` is scanned, materials fall back to the neutral grey section colors.
 - The viewport still copies pixels back to the CPU before handing them to
-  GPUI. True zero-copy interop is blocked by the different GPUI forks used by
-  `gpui-kit` and `gpui_interop`.
+  GPUI. Zero-copy was investigated on 2026-12-09 and is still blocked:
+  - `gpui_interop` 0.2.1 targets the `bite-gpui` / `bite-gp-engine` fork and
+    presents a shared texture into a `bite-gpui` window. `gpui-kit` runs on
+    `gpui-pre` + `gpui-fast`, a different window/renderer stack.
+  - `gpui-fast` on Windows renders with D3D11 only (there is no wgpu/D3D12
+    backend crate), while the viewport renders with wgpu on DX12. wgpu has no
+    safe API to import a D3D11 shared NT-handle texture across devices.
+  - `gpui-fast`'s `DynamicTexture::new_gpu` only registers textures owned by
+    a renderer on the same device; cross-device sharing is not exposed.
+  Concrete routes: (a) port the shell to `bite-gpui` + `gpui_interop` (drops
+  `gpui-kit`), or (b) write a D3D11 viewport renderer that shares GPUI's
+  device. Both are large rewrites; for now the readback buffer is allocated
+  once and reused instead of per frame.
 - The standard `AnimSequence4` assets WuWa ships are additive
   ribbon/secondary-motion overlays. They load, sample and play, and drive the
   rig, but standalone playback is approximate because the additive base pose

@@ -116,6 +116,7 @@ pub struct ViewportRenderer {
     wire_pipeline: Option<wgpu::RenderPipeline>,
     show_wireframe: bool,
     grid_visible: bool,
+    readback_buffer: Option<(u64, wgpu::Buffer)>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -391,6 +392,7 @@ impl ViewportRenderer {
             wire_pipeline,
             show_wireframe: false,
             grid_visible: true,
+            readback_buffer: None,
             vertex_buffer,
             index_buffer,
             index_count,
@@ -757,12 +759,23 @@ impl ViewportRenderer {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
         let output_buffer_size = (padded_bytes_per_row * self.height) as u64;
-        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("umodel-viewport readback"),
-            size: output_buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        if self
+            .readback_buffer
+            .as_ref()
+            .map(|(size, _)| *size != output_buffer_size)
+            .unwrap_or(true)
+        {
+            self.readback_buffer = Some((
+                output_buffer_size,
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("umodel-viewport readback"),
+                    size: output_buffer_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+            ));
+        }
+        let output_buffer = self.readback_buffer.as_ref().unwrap().1.clone();
 
         let mut encoder = self
             .device
