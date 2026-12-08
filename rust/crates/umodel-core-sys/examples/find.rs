@@ -5,7 +5,7 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "R2T1Lili".to_string());
     let root = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
-        r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
+        r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content".to_string()
     });
     let game = std::env::var("UMODEL_GAME")
         .ok()

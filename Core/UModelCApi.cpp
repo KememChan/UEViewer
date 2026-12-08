@@ -3,6 +3,8 @@
 #include "UnObject.h"
 #include "UnrealPackage/UnPackage.h"
 #include "UnrealPackage/PackageUtils.h"
+#include "FileSystem/GameFileSystem.h"
+#include "FileSystem/UnArchivePak.h"
 #include "Mesh/MeshCommon.h"
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
@@ -210,6 +212,33 @@ int umodel_set_root(UModelSession* session, const char* path)
 		if (session) session->LastError = "empty root path";
 		return 0;
 	}
+
+	// Wuthering Waves splits its pak files across sibling folders:
+	//   Client/Content/Paks  (base packages)
+	//   Client/Content/SD    (standard-definition texture paks)
+	//   Client/Content/UHD   (high-definition texture paks)
+	// Pointing the scanner at "Paks" would miss the SD/UHD texture paks, so widen
+	// such a root to its "Content" parent. This keeps existing saved settings and
+	// command-line usage working while mounting every pak set at once.
+	char rootBuf[1024];
+	appStrncpyz(rootBuf, path, ARRAY_COUNT(rootBuf));
+	int rootLen = (int)strlen(rootBuf);
+	while (rootLen > 1 && (rootBuf[rootLen - 1] == '/' || rootBuf[rootLen - 1] == '\\'))
+		rootBuf[--rootLen] = 0;
+	const char* lastSlash = strrchr(rootBuf, '/');
+	const char* lastBack = strrchr(rootBuf, '\\');
+	if (lastBack && (!lastSlash || lastBack > lastSlash)) lastSlash = lastBack;
+	if (lastSlash && !stricmp(lastSlash + 1, "Paks"))
+	{
+		int parentLen = (int)(lastSlash - rootBuf);
+		if (parentLen > 0)
+		{
+			rootBuf[parentLen] = 0;
+			appPrintf("UModel core: widening Paks root to %s to include SD/UHD paks\n", rootBuf);
+		}
+	}
+	path = rootBuf;
+
 	GCoreRootPath = path;
 	appPrintf("UModel core: setting root with GForceGame=%d\n", GForceGame);
 	LoadCoreAesKeys(path);
@@ -559,6 +588,17 @@ static const UTexture3* FindDiffuseTexture(const UUnrealMaterial* mat, int depth
 	if (strstr(cls, "MaterialInstance"))
 	{
 		const UMaterialInstance* mi = static_cast<const UMaterialInstance*>(mat);
+		if (getenv("UMODEL_DEBUG_MATERIALS"))
+		{
+			appPrintf("  MI '%s' parent='%s' texparams=%d\n", mat->Name,
+				mi->Parent ? mi->Parent->Name : "(null)", mi->TextureParameterValues.Num());
+			for (int i = 0; i < mi->TextureParameterValues.Num(); i++)
+			{
+				const FTextureParameterValue& p = mi->TextureParameterValues[i];
+				appPrintf("    param[%d] '%s' -> '%s'\n", i, p.GetName(),
+					p.ParameterValue ? p.ParameterValue->Name : "(null)");
+			}
+		}
 		const UTexture3* best = NULL;
 		const UTexture3* firstUsable = NULL;
 		int bestScore = 0;
@@ -720,6 +760,57 @@ void umodel_release_texture_data(UModelTextureData* data)
 {
 	if (!data) return;
 	memset(data, 0, sizeof(*data));
+}
+
+void umodel_debug_files(UModelSession* session, const char* pattern)
+{
+	TArray<const CGameFileInfo*> files;
+	appFindGameFiles(pattern, files);
+	appPrintf("FILES matching '%s': %d\n", pattern, files.Num());
+	for (const CGameFileInfo* f : files)
+	{
+		FString path = f->GetRelativeName();
+		appPrintf("  %s\n", *path);
+	}
+}
+
+void umodel_debug_dump_all(UModelSession* session, const char* outPath)
+{
+	TArray<const CGameFileInfo*> files;
+	appFindGameFiles("*", files);
+	FILE* fp = fopen(outPath, "wb");
+	if (!fp) { appPrintf("cannot open %s\n", outPath); return; }
+	for (const CGameFileInfo* f : files)
+	{
+		FString path = f->GetRelativeName();
+		const char* pak = f->FileSystem ? f->FileSystem->GetVfsName() : "";
+		if (!pak) pak = "";
+		fprintf(fp, "%s\t%s\n", pak, *path);
+	}
+	fclose(fp);
+	appPrintf("dumped %d files to %s\n", files.Num(), outPath);
+}
+
+void umodel_debug_imports(UModelSession* session, const char* path)
+{
+	UnPackage* pkg = UnPackage::LoadPackage(path);
+	if (!pkg)
+	{
+		appPrintf("cannot load %s\n", path);
+		return;
+	}
+	appPrintf("IMPORTS of %s: %d exports=%d\n", path, pkg->Summary.ImportCount, pkg->Summary.ExportCount);
+	for (int i = 0; i < pkg->Summary.ImportCount; i++)
+	{
+		FObjectImport& imp = pkg->GetImport(i);
+		appPrintf("  [%d] %s (%s) pkgIdx=%d missing=%d\n", i,
+			*imp.ObjectName, *imp.ClassName, imp.PackageIndex, imp.Missing ? 1 : 0);
+	}
+	for (int i = 0; i < pkg->Summary.ExportCount; i++)
+	{
+		FObjectExport& exp = pkg->GetExport(i);
+		appPrintf("  EXP[%d] %s classIdx=%d pkgIdx=%d\n", i, *exp.ObjectName, exp.ClassIndex, exp.PackageIndex);
+	}
 }
 
 //-----------------------------------------------------------------------------

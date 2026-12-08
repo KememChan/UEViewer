@@ -34,6 +34,9 @@ public:
 	// Open a file from VFS.
 	virtual FArchive* CreateReader(int index) = 0;
 
+	// Diagnostic name of this VFS (pak filename), or NULL.
+	virtual const char* GetVfsName() const { return NULL; }
+
 	// Reserve space for 'count' files
 	void Reserve(int count);
 

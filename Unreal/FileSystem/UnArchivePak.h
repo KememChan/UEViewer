@@ -202,6 +202,16 @@ public:
 		return MountPoint;
 	}
 
+	const FString& GetFilename() const
+	{
+		return Filename;
+	}
+
+	const char* GetVfsName() const override
+	{
+		return *Filename;
+	}
+
 protected:
 	FString				Filename;
 	FArchive*			Reader;

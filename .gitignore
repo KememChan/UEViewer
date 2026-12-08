@@ -84,3 +84,4 @@ Core/umodel_core.lib
 # Local mesh exports
 exported/
 exported_*/
+keys.json.bak

@@ -107,6 +107,10 @@ const UModelMaterialInfo* umodel_get_materials(UModelSession* session, int objec
 int umodel_get_material_texture(UModelSession* session, int object_index, int lod, int material_index, int slot, UModelTextureData* out);
 void umodel_release_texture_data(UModelTextureData* data);
 
+void umodel_debug_imports(UModelSession* session, const char* path);
+void umodel_debug_files(UModelSession* session, const char* pattern);
+void umodel_debug_dump_all(UModelSession* session, const char* outPath);
+
 int umodel_get_bone_count(UModelSession* session, int object_index);
 const UModelBone* umodel_get_bones(UModelSession* session, int object_index);
 

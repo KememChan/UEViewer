@@ -76,7 +76,7 @@ impl UModelApp {
         let camera = renderer.default_camera();
         let image = render_image(&mut renderer, camera)?;
         let root_text = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
-            r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
+            r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content".to_string()
         });
         let package_text =
             std::env::var("UMODEL_PACKAGE").unwrap_or_else(|_| "R2T1LiliMd10011".to_string());
@@ -993,7 +993,7 @@ fn render_image(
 
 fn load_default() -> LoadedState {
     let root = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
-        r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks".to_string()
+        r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content".to_string()
     });
     let package = std::env::var("UMODEL_PACKAGE").unwrap_or_else(|_| "R2T1LiliMd10011".to_string());
     let search = std::env::var("UMODEL_SEARCH").unwrap_or_else(|_| "R2T1Lili".to_string());

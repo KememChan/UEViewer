@@ -59,12 +59,18 @@ UI stays responsive instead of freezing for 30-60 seconds before appearing.
 
 Default asset:
 
-- game directory: C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content\Paks
+- game directory: C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content
 - package: R2T1LiliMd10011
+
+Point the scanner at `Client\Content` (not `Client\Content\Paks`) so the
+base `Paks` set and the sibling `SD`/`UHD` texture sets are mounted together.
+Wuthering Waves keeps character textures in `Client\Content\SD`; scanning
+only `Paks` misses them. Passing a `...\Paks` path is widened to its
+`Content` parent automatically.
 
 Override them with:
 
-    $env:UMODEL_GAME_PATH = 'C:\...\Client\Content\Paks'
+    $env:UMODEL_GAME_PATH = 'C:\...\Client\Content'
     $env:UMODEL_PACKAGE = 'R2T1LiliMd10011'
     $env:UMODEL_SEARCH = 'R2T1Lili'   # initial package search
     rust\target\debug\umodel-gpui.exe
@@ -82,8 +88,11 @@ Override them with:
 - C ABI exposes game scan, package search/load, object enumeration, mesh
   position/normal/UV/index extraction, bone influences, skeletons, mesh
   sections, material info, and diffuse texture decoding (RGBA8).
-- The viewport draws one textured sub-draw per mesh section. Textures that
-  cannot be resolved stay on a neutral fallback material.
+- The viewport draws one textured sub-draw per mesh section. Diffuse textures
+  are decoded from the mounted pak sets (RGBA8) and sampled per section; the
+  Lili test mesh resolves all 8 material textures (512x512 body/hair/cloth,
+  256x256 face/eye). Sections whose texture cannot be resolved stay on a
+  neutral fallback material.
 - The Materials panel lists each mesh section's material class and detected
   diffuse texture, which makes unresolved texture references easy to spot.
   Color/Grey switches untextured sections to stable per-material colors.
@@ -115,11 +124,9 @@ different game.
 
 ## Known limitations
 
-- Some Wuthering Waves texture packages are not exposed by the mounted pak
-  index (the Lili texture names still do not resolve even after adding the
-  3.7/3.8 pak keys), so that model falls back to the neutral grey material.
-  The material/texture ABI is implemented; meshes whose textures resolve will
-  render them.
+- Texture packages in Wuthering Waves live in the separate `SD` (and optional
+  `UHD`) pak sets next to `Paks`. Scan `Client\Content` to mount them; if only
+  `Paks` is scanned, materials fall back to the neutral grey section colors.
 - The viewport still copies pixels back to the CPU before handing them to
   GPUI. True zero-copy interop is blocked by the different GPUI forks used by
   `gpui-kit` and `gpui_interop`.
