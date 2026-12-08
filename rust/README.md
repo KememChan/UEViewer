@@ -84,6 +84,7 @@ Override them with:
   cannot be resolved stay on a neutral fallback material.
 - The Materials panel lists each mesh section's material class and detected
   diffuse texture, which makes unresolved texture references easy to spot.
+  Color/Grey switches untextured sections to stable per-material colors.
 - Camera controls: left-drag to orbit, right-drag to pan, scroll to zoom.
   Reset Cam re-frames the mesh; Rotate does a fixed turntable step.
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's

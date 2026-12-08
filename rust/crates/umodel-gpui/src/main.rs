@@ -49,6 +49,7 @@ struct UModelApp {
     morph_names: Vec<String>,
     active_morphs: Vec<usize>,
     materials: Vec<MaterialInfo>,
+    colorize_materials: bool,
     lod: i32,
     lod_count: i32,
     show_skeleton: bool,
@@ -104,6 +105,7 @@ impl UModelApp {
             morph_names: Vec::new(),
             active_morphs: Vec::new(),
             materials: Vec::new(),
+            colorize_materials: false,
             lod: 0,
             lod_count: 1,
             show_skeleton: false,
@@ -329,6 +331,7 @@ impl UModelApp {
         self.morph_names = morph_names;
         self.active_morphs.clear();
         self.materials = materials.clone();
+        let view_sections = self.view_sections();
         self.bones = bones;
         self.bone_pose = vec![Quat::IDENTITY; self.bones.len()];
         self.bone_ref_world = compute_bone_worlds(&self.bones, &self.bone_pose);
@@ -344,7 +347,7 @@ impl UModelApp {
                 &mesh.indices,
                 &mesh.bone_indices,
                 &mesh.bone_weights,
-                &sections,
+                &view_sections,
             )
         } else {
             self.renderer.set_mesh_sections(
@@ -352,7 +355,7 @@ impl UModelApp {
                 &mesh.normals,
                 &mesh.uvs,
                 &mesh.indices,
-                &sections,
+                &view_sections,
             )
         };
         if let Err(error) = mesh_result {
@@ -435,7 +438,7 @@ impl UModelApp {
         let Some(base) = self.base_mesh.clone() else {
             return;
         };
-        let sections = self.mesh_sections.clone();
+        let sections = self.view_sections();
         if let Err(error) = self.renderer.set_mesh_sections_skinned(
             positions,
             normals,
@@ -752,6 +755,46 @@ impl UModelApp {
         points
     }
 
+    fn view_sections(&self) -> Vec<ViewportSection> {
+        self.mesh_sections
+            .iter()
+            .enumerate()
+            .map(|(index, section)| {
+                if section.texture.is_some() || !self.colorize_materials {
+                    section.clone()
+                } else {
+                    let name = self
+                        .materials
+                        .get(index)
+                        .map(|material| material.name.as_str())
+                        .unwrap_or("");
+                    ViewportSection {
+                        first_index: section.first_index,
+                        index_count: section.index_count,
+                        texture: Some(ViewportTexture {
+                            width: 1,
+                            height: 1,
+                            rgba: material_color(name).to_vec(),
+                        }),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn toggle_material_colors(&mut self, cx: &mut Context<Self>) {
+        self.colorize_materials = !self.colorize_materials;
+        let Some(base) = self.base_mesh.clone() else {
+            return;
+        };
+        self.status = if self.colorize_materials {
+            "Material colors on".to_string()
+        } else {
+            "Material colors off".to_string()
+        };
+        self.upload_vertices(&base.positions, &base.normals, cx);
+    }
+
     fn toggle_skeleton(&mut self, cx: &mut Context<Self>) {
         self.show_skeleton = !self.show_skeleton;
         if self.show_skeleton {
@@ -867,6 +910,30 @@ fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
         worlds[index] = Mat4::from_translation(origin) * Mat4::from_mat3(axis.transpose());
     }
     worlds
+}
+
+const MATERIAL_PALETTE: [[u8; 4]; 12] = [
+    [188, 112, 112, 255],
+    [112, 160, 188, 255],
+    [150, 188, 112, 255],
+    [188, 164, 112, 255],
+    [160, 112, 188, 255],
+    [112, 188, 168, 255],
+    [188, 132, 160, 255],
+    [132, 148, 188, 255],
+    [176, 176, 112, 255],
+    [140, 176, 140, 255],
+    [188, 132, 112, 255],
+    [132, 164, 176, 255],
+];
+
+fn material_color(name: &str) -> [u8; 4] {
+    let mut hash: u32 = 2166136261;
+    for byte in name.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    MATERIAL_PALETTE[(hash as usize) % MATERIAL_PALETTE.len()]
 }
 
 fn render_image(
@@ -1292,7 +1359,28 @@ impl Render for UModelApp {
                                     .border_t_1()
                                     .border_color(rgb(0x30343a))
                                     .p_1()
-                                    .child(Label::new(format!("Materials ({})", materials.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new(format!(
+                                                "Materials ({})",
+                                                materials.len()
+                                            )))
+                                            .child(
+                                                Button::new("toggle-material-colors")
+                                                    .label(if self.colorize_materials {
+                                                        "Grey"
+                                                    } else {
+                                                        "Color"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_material_colors(cx)
+                                                    })),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex()
