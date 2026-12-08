@@ -77,63 +77,89 @@ Override them with:
 
 ## Current status
 
-- Dark Fluent-style GPUI shell (inspired by rustyfiles): ember accent, rounded
-  cards, translucent surfaces, accent selection pills, and a framed viewport.
-- GPUI Kit shell with a package search/list, object list, and a wgpu-rendered
-  mesh viewport presented through a native zero-readback overlay swapchain
-  (CPU readback is only a fallback).
-- Startup loading and package loads run on a background thread; the window
-  stays interactive while the game is scanned or a package is loaded.
-- Performance: the Objects, Skeleton and Animation lists are virtualized with
-  GPUI's `uniform_list`, so only visible rows are laid out. The 3D overlay
-  presents independently of GPUI's UI rebuild, camera drags render without
-  rebuilding the panel, and the animation timeline refreshes the panel at
-  ~11 Hz while the 3D runs at display rate. The overlay swapchain uses
-  Mailbox/Immediate presentation so presenting never blocks the UI thread.
-- Settings lets you edit the game root, default package, and package search
-  without environment variables. Apply re-scans and reloads in the background.
-- C ABI exposes game scan, package search/load, object enumeration, mesh
-  position/normal/UV/index extraction, bone influences, skeletons, mesh
-  sections, material info, and diffuse texture decoding (RGBA8).
-- The viewport draws one textured sub-draw per mesh section. Diffuse textures
-  are decoded from the mounted pak sets (RGBA8) and sampled per section; the
-  Lili test mesh resolves all 8 material textures (512x512 body/hair/cloth,
-  256x256 face/eye). Sections whose texture cannot be resolved stay on a
-  neutral fallback material.
-- The Materials panel lists each mesh section's material class and detected
-  diffuse texture, which makes unresolved texture references easy to spot.
-  Color/Grey switches untextured sections to stable per-material colors.
-- Camera controls: left-drag to orbit, right-drag to pan, scroll to zoom.
-  Reset Cam re-frames the mesh; Rotate does a fixed turntable step.
-- Viewport overlays: a subtle ground grid (accent axis lines) and a GPU
-  wireframe pass (`POLYGON_MODE_LINE`, skinned, so it follows the pose).
-  `Wire` and `Grid` toggles float at the top-right of the viewport.
-- Click a joint in the viewport to select that bone (nearest projected joint);
-  the Skeleton list stays available for precise selection.
-- GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
-  bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
-  Show/Hide toggles a skeleton line overlay, and LOD cycles the mesh LODs
-  (the Lili test mesh has 367 bones and 5 LODs).
-- Animation: after a skeletal mesh loads, the app loads the character's
-  full-body `AnimSequence4` clips from `CommonAnim`/`Body` (Lili: 43
-  non-additive sequences including idle, attacks, skills) plus the additive
-  ribbon/hair layers under `RibbonAnim`. Tracks are matched to mesh bones by
-  name, non-additive clips are used as absolute local poses, and locational
-  root motion is stripped so the character animates in place. The Animation
-  panel lists the full-body clips with durations, supports selection,
-  Play/Pause, ±1s seek, a 0.5x/1x/1.5x/2x speed cycle, a progress bar, and
-  Reset. Playback is frame-synced via `Window::on_next_frame`. Selecting a
-  clip frames the camera to that pose so attacks stay visible, and Reset Cam
-  re-frames the current pose. Additive-only ribbon clips are not listed on
-  their own because they need a base pose.
-- Morph targets are wired up. Click a `MorphTarget` entry in the object
-  list to toggle it; active entries are highlighted and their vertex deltas are
-  summed. Clear Morph restores the base mesh.
-- Export writes the selected mesh through the existing C++ exporters.
-  The format is configured in Settings (or `UMODEL_EXPORT_FORMAT`):
-  `uemodel`, `gltf`, `psk`, or `md5`.
-- Next: a directory picker for export and full parity with the ImGui
-  frontend.
+### App shell
+
+- A file-manager-style shell inspired by rustyfiles: a left navigation rail
+  (Workspace / Assets / Security), a command bar, a status bar, and a maximized
+  window titled "UEViewer · Unreal Asset Studio".
+- Five first-class views reachable from the rail: **Home**, **Browser**,
+  **Model viewer**, **AES keys**, and **Exports**. A Workspace settings modal
+  covers the game root, package, search pattern and export format.
+- The complete Lucide icon catalog is bundled through
+  `gpui_kit::assets::AllAssets`, so every rail, tab, action and toolbar icon
+  renders (the default component bundle only ships a small subset).
+
+### Home / workspace
+
+- Game card with the detected game, content path, AES-key/package/object
+  counts, a Wuthering Waves profile chip, a native folder picker, and quick
+  actions (open viewer, browse assets, change folder).
+- Session card with live counts (packages, objects, bones, animations,
+  materials, keys, export format) and a status line.
+- Recent packages list (click to load) and quick links to keys, export, and
+  settings.
+- The selected root, package, search and export format persist in
+  `ueviewer.ini` next to the executable; environment variables still
+  override.
+
+### Browser
+
+- Breadcrumb (`Workspace › package › Objects`), package search, live object
+  filter, and All / Meshes / Morphs filters.
+- Package list, a full-width object table with right-aligned type pills, and a
+  Details pane with mesh stats and "Open in viewer" / "Export mesh" actions.
+- A single click selects and loads an object; the current mesh stays
+  highlighted.
+
+### Model viewer
+
+- Full-bleed GPU viewport with the zero-readback overlay swapchain, floating
+  mesh/LOD badges, Wire/Grid toggles, orbit/pan/zoom, bone picking, and
+  Spin/Bone/Pose/Morph tools.
+- Right inspector with Objects, Skeleton, Animation, and Materials tabs. Lists
+  are virtualized; Animation includes Load/Play, ±1 s seek, Reset, speed and a
+  live progress bar.
+- Inspector tab selection is mirrored in the left rail; the viewport stays
+  independent of UI rebuilds, so playback and camera drags stay smooth.
+
+### AES keys
+
+- Dedicated key-ring view with the main key and the dynamic keys (525 total
+  for the Lili workspace). Values are masked by default and can be
+  revealed/copied per row.
+- Add key (name + `0x…` value, validated), delete, import another
+  `keys.json`, and **Save & reload**. Saving writes `keys.json` next to the
+  app, reloads the process-wide core key ring through the new
+  `umodel_reload_aes_keys` C ABI, and rescans the mounted game.
+- Unsaved-change indicator; the key count is shown in the command bar and the
+  rail badge.
+
+### Export
+
+- Format cards for `uemodel`, glTF, PSK and MD5, a destination field with
+  native Browse/Open actions, and a selected-mesh summary.
+- Export runs on a background thread, so the UI stays responsive. The panel
+  shows an "Exporting…" state, then a success/failure banner; the status bar
+  reports the destination and the button is disabled while busy.
+
+### Rendering / input
+
+- The wgpu overlay presents into a click-through popup; hardware skinning
+  (8 influences), textured sections, GPU wireframe, ground grid and bone
+  picking are unchanged.
+- Full-body animations play in place with root motion stripped; selecting a
+  clip frames the camera to the pose.
+- Accessibility: labels created inside shared helpers now receive scoped
+  element ids, eliminating the duplicate-a11y-node panic that could fire when
+  Windows accessibility was active.
+- The window starts maximized and is titled; the app starts on Home. Set
+  `UMODEL_START_VIEW` to `browser`, `viewer`, `keys` or `exports` to open a
+  view directly.
+
+### Next
+
+- More export options (textures, animations, batch export) and additional
+  game profiles.
 
 ## Package discovery
 

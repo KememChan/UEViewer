@@ -89,6 +89,10 @@ void           umodel_session_destroy(UModelSession* session);
 const char* umodel_version(void);
 const char* umodel_get_last_error(UModelSession* session);
 
+// Replace the process-wide AES key list with the keys found in a keys.json
+// file. Returns the number of keys now loaded.
+int umodel_reload_aes_keys(const char* filename);
+
 int umodel_set_game_override(UModelSession* session, int game);
 int umodel_set_root(UModelSession* session, const char* path);
 int umodel_load_package(UModelSession* session, const char* path);

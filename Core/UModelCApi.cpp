@@ -197,6 +197,15 @@ const char* umodel_version(void)
 	return "0.1";
 }
 
+int umodel_reload_aes_keys(const char* filename)
+{
+	GAesKeys.Empty();
+	if (filename && *filename)
+		LoadAesKeysFromFile(filename);
+	appPrintf("UModel core: reloaded %d AES key(s)\n", GAesKeys.Num());
+	return GAesKeys.Num();
+}
+
 const char* umodel_get_last_error(UModelSession* session)
 {
 	return session ? *session->LastError : "";

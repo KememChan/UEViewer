@@ -137,6 +137,7 @@ unsafe extern "C" {
     pub fn umodel_session_destroy(session: *mut UModelSession);
     pub fn umodel_version() -> *const c_char;
     pub fn umodel_get_last_error(session: *mut UModelSession) -> *const c_char;
+    pub fn umodel_reload_aes_keys(filename: *const c_char) -> c_int;
     pub fn umodel_set_game_override(session: *mut UModelSession, game: c_int) -> c_int;
     pub fn umodel_set_root(session: *mut UModelSession, path: *const c_char) -> c_int;
     pub fn umodel_load_package(session: *mut UModelSession, path: *const c_char) -> c_int;
@@ -698,5 +699,14 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe { umodel_session_destroy(self.raw) }
+    }
+}
+
+/// Replace the process-wide AES key list from a `keys.json` file.
+/// Returns the number of keys loaded.
+pub fn reload_aes_keys(path: &str) -> i32 {
+    match CString::new(path) {
+        Ok(path) => unsafe { umodel_reload_aes_keys(path.as_ptr()) },
+        Err(_) => 0,
     }
 }

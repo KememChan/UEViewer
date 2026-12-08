@@ -113,6 +113,12 @@ impl OverlayWindow {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.visible = true;
             }
+            if std::env::var("UMODEL_OVERLAY_DEBUG").is_ok() {
+                eprintln!(
+                    "overlay place: logical={:?} scale={scale:.3} physical=({x},{y},{w},{h})",
+                    rect
+                );
+            }
             (w as u32, h as u32)
         }
     }
