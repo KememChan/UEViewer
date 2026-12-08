@@ -9,6 +9,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 pollster = "0.4"
+raw-window-handle = "0.6"
 wgpu = "30.0.1"
 
 [dev-dependencies]

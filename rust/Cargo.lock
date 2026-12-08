@@ -7050,10 +7050,12 @@ dependencies = [
  "glam",
  "gpui-kit",
  "image",
+ "raw-window-handle",
  "rfd",
  "smallvec",
  "umodel-core-sys",
  "umodel-viewport",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -7065,6 +7067,7 @@ dependencies = [
  "glam",
  "image",
  "pollster 0.4.0",
+ "raw-window-handle",
  "wgpu",
 ]
 

@@ -7,6 +7,22 @@ use wgpu::util::DeviceExt;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_BONES: usize = 512;
 
+/// Minimal display handle so wgpu permits creating a surface on Windows.
+#[derive(Debug)]
+struct WindowsDisplay;
+
+impl raw_window_handle::HasDisplayHandle for WindowsDisplay {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        let raw = raw_window_handle::RawDisplayHandle::Windows(
+            raw_window_handle::WindowsDisplayHandle::new(),
+        );
+        unsafe { Ok(raw_window_handle::DisplayHandle::borrow_raw(raw)) }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vertex {
@@ -104,9 +120,20 @@ struct DrawSection {
     bind_group: usize,
 }
 
+struct OverlayTarget {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    depth: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
 pub struct ViewportRenderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    overlay: Option<OverlayTarget>,
     pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     line_vertex_buffer: wgpu::Buffer,
@@ -146,7 +173,7 @@ impl ViewportRenderer {
             flags: wgpu::InstanceFlags::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             backend_options: wgpu::BackendOptions::default(),
-            display: None,
+            display: Some(Box::new(WindowsDisplay)),
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -381,8 +408,11 @@ impl ViewportRenderer {
         let (vertex_buffer, index_buffer, index_count) = create_cube(&device);
         let (color_texture, color_view, depth_view) = create_targets(&device, width, height);
         let mut renderer = Self {
+            instance,
+            adapter,
             device,
             queue,
+            overlay: None,
             pipeline,
             line_pipeline,
             line_vertex_buffer,
@@ -411,7 +441,7 @@ impl ViewportRenderer {
             center: Vec3::ZERO,
             radius: 1.8,
         };
-        renderer.update_uniforms(OrbitCamera::default());
+        renderer.update_uniforms(OrbitCamera::default(), width as f32 / height as f32);
         Ok(renderer)
     }
 
@@ -520,7 +550,11 @@ impl ViewportRenderer {
 
     /// View-projection matrix used by the renderer for the given camera.
     pub fn view_projection(&self, camera: OrbitCamera) -> Mat4 {
-        let aspect = self.width as f32 / self.height as f32;
+        self.view_projection_for(camera, self.width as f32 / self.height as f32)
+    }
+
+    /// View-projection matrix for a custom target aspect ratio.
+    pub fn view_projection_for(&self, camera: OrbitCamera, aspect: f32) -> Mat4 {
         let proj = Mat4::perspective_rh(
             45.0_f32.to_radians(),
             aspect,
@@ -719,8 +753,7 @@ impl ViewportRenderer {
         Ok(())
     }
 
-    fn update_uniforms(&mut self, camera: OrbitCamera) {
-        let aspect = self.width as f32 / self.height as f32;
+    fn update_uniforms(&mut self, camera: OrbitCamera, aspect: f32) {
         let proj = Mat4::perspective_rh(
             45.0_f32.to_radians(),
             aspect,
@@ -751,9 +784,190 @@ impl ViewportRenderer {
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
+    fn record_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("umodel-viewport pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.06,
+                        b: 0.08,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if self.grid_visible && self.grid_vertex_count > 0 {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.default_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.grid_vertex_buffer.slice(..));
+            pass.draw(0..self.grid_vertex_count, 0..1);
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for section in &self.draw_sections {
+            if section.index_count == 0 {
+                continue;
+            }
+            let bind_group = if section.bind_group == 0 {
+                &self.default_bind_group
+            } else {
+                &self.section_bind_groups[section.bind_group - 1]
+            };
+            pass.set_bind_group(0, bind_group, &[]);
+            let end = section.first_index + section.index_count;
+            pass.draw_indexed(section.first_index..end, 0, 0..1);
+        }
+        if self.show_wireframe {
+            if let Some(wire) = &self.wire_pipeline {
+                pass.set_pipeline(wire);
+                pass.set_bind_group(0, &self.default_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                for section in &self.draw_sections {
+                    if section.index_count == 0 {
+                        continue;
+                    }
+                    let bind_group = if section.bind_group == 0 {
+                        &self.default_bind_group
+                    } else {
+                        &self.section_bind_groups[section.bind_group - 1]
+                    };
+                    pass.set_bind_group(0, bind_group, &[]);
+                    let end = section.first_index + section.index_count;
+                    pass.draw_indexed(section.first_index..end, 0, 0..1);
+                }
+            }
+        }
+        if self.line_vertex_count > 0 {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.default_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
+            pass.draw(0..self.line_vertex_count, 0..1);
+        }
+    }
+
+    /// Attach a native window surface for direct GPU presentation.
+    pub fn attach_overlay(
+        &mut self,
+        window_handle: raw_window_handle::RawWindowHandle,
+    ) -> Result<()> {
+        let surface = unsafe {
+            self.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: None,
+                    raw_window_handle: window_handle,
+                })?
+        };
+        let caps = surface.get_capabilities(&self.adapter);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        if !caps.formats.contains(&format) {
+            return Err(anyhow::anyhow!(
+                "overlay surface does not support Rgba8UnormSrgb; available: {:?}",
+                caps.formats
+            ));
+        }
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: self.width,
+            height: self.height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&self.device, &config);
+        let depth = create_depth_view(&self.device, config.width, config.height);
+        self.overlay = Some(OverlayTarget {
+            surface,
+            config,
+            depth,
+            width: self.width,
+            height: self.height,
+        });
+        Ok(())
+    }
+
+    pub fn overlay_attached(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Render and present directly to the attached overlay surface.
+    pub fn render_overlay(&mut self, camera: OrbitCamera, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.update_uniforms(camera, width as f32 / height as f32);
+        let Some(mut overlay) = self.overlay.take() else {
+            return Err(anyhow::anyhow!("no overlay surface attached"));
+        };
+        if overlay.width != width || overlay.height != height {
+            overlay.width = width;
+            overlay.height = height;
+            overlay.config.width = width;
+            overlay.config.height = height;
+            overlay.surface.configure(&self.device, &overlay.config);
+            overlay.depth = create_depth_view(&self.device, width, height);
+        }
+        let frame = match overlay.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.overlay = Some(overlay);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                overlay.surface.configure(&self.device, &overlay.config);
+                self.overlay = Some(overlay);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation => {
+                self.overlay = Some(overlay);
+                return Err(anyhow::anyhow!("overlay surface was lost"));
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("umodel-viewport overlay encoder"),
+            });
+        self.record_pass(&mut encoder, &view, &overlay.depth);
+        self.queue.submit(Some(encoder.finish()));
+        self.queue.present(frame);
+        self.overlay = Some(overlay);
+        Ok(())
+    }
+
     /// Render one frame with the given orbit camera and return RGBA8 pixels.
     pub fn render_rgba(&mut self, camera: OrbitCamera) -> Result<Vec<u8>> {
-        self.update_uniforms(camera);
+        self.update_uniforms(camera, self.width as f32 / self.height as f32);
         let bytes_per_pixel = 4u32;
         let unpadded_bytes_per_row = self.width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1088,4 +1302,22 @@ fn create_targets(
     });
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     (color, color_view, depth_view)
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("umodel-viewport overlay depth"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    depth.create_view(&wgpu::TextureViewDescriptor::default())
 }

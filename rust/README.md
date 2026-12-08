@@ -80,7 +80,8 @@ Override them with:
 - Dark Fluent-style GPUI shell (inspired by rustyfiles): ember accent, rounded
   cards, translucent surfaces, accent selection pills, and a framed viewport.
 - GPUI Kit shell with a package search/list, object list, and a wgpu-rendered
-  mesh viewport (CPU readback path).
+  mesh viewport presented through a native zero-readback overlay swapchain
+  (CPU readback is only a fallback).
 - Startup loading and package loads run on a background thread; the window
   stays interactive while the game is scanned or a package is loaded.
 - Settings lets you edit the game root, default package, and package search
@@ -121,8 +122,8 @@ Override them with:
 - Export writes the selected mesh through the existing C++ exporters.
   The format is configured in Settings (or `UMODEL_EXPORT_FORMAT`):
   `uemodel`, `gltf`, `psk`, or `md5`.
-- Next: animation playback, true zero-copy GPUI interop, a directory picker
-  for export, and full parity with the ImGui frontend.
+- Next: a directory picker for export and full parity with the ImGui
+  frontend.
 
 ## Package discovery
 
@@ -140,20 +141,17 @@ different game.
 - Texture packages in Wuthering Waves live in the separate `SD` (and optional
   `UHD`) pak sets next to `Paks`. Scan `Client\Content` to mount them; if only
   `Paks` is scanned, materials fall back to the neutral grey section colors.
-- The viewport still copies pixels back to the CPU before handing them to
-  GPUI. Zero-copy was investigated on 2026-12-09 and is still blocked:
-  - `gpui_interop` 0.2.1 targets the `bite-gpui` / `bite-gp-engine` fork and
-    presents a shared texture into a `bite-gpui` window. `gpui-kit` runs on
-    `gpui-pre` + `gpui-fast`, a different window/renderer stack.
-  - `gpui-fast` on Windows renders with D3D11 only (there is no wgpu/D3D12
-    backend crate), while the viewport renders with wgpu on DX12. wgpu has no
-    safe API to import a D3D11 shared NT-handle texture across devices.
-  - `gpui-fast`'s `DynamicTexture::new_gpu` only registers textures owned by
-    a renderer on the same device; cross-device sharing is not exposed.
-  Concrete routes: (a) port the shell to `bite-gpui` + `gpui_interop` (drops
-  `gpui-kit`), or (b) write a D3D11 viewport renderer that shares GPUI's
-  device. Both are large rewrites; for now the readback buffer is allocated
-  once and reused instead of per frame.
+- Zero-copy presentation is implemented with a native GPU overlay
+  swapchain: the viewport's wgpu device renders and presents directly into a
+  click-through popup window owned by the GPUI window, so there is no CPU
+  readback and no `RenderImage` re-upload. The overlay is inset inside the
+  viewport card so GPUI-drawn badges/toggles/hint stay visible, hides while
+  the Settings sheet is open, and falls back to the CPU readback path if the
+  surface cannot be created.
+  True shared-texture compositing inside GPUI's own swapchain is still not
+  exposed: `gpui-pre`/the Windows backend is D3D11 while the viewport is
+  wgpu/DX12, and there is no public cross-device texture import. The overlay
+  removes the readback/upload cost without sharing GPUI's device.
 - The standard `AnimSequence4` assets WuWa ships are additive
   ribbon/secondary-motion overlays. They load, sample and play, and drive the
   rig, but standalone playback is approximate because the additive base pose

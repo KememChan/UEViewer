@@ -1,4 +1,5 @@
 use glam::{Mat3, Mat4, Quat, Vec3};
+mod overlay;
 mod theme;
 
 use gpui_kit::assets::IconName;
@@ -21,6 +22,26 @@ use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTe
 
 const VIEWPORT_WIDTH: u32 = 1100;
 const VIEWPORT_HEIGHT: u32 = 700;
+
+// The native GPU overlay sits above the GPUI window, so reserve thin strips
+// of the viewport card for GPUI-drawn badges, toggles and the control hint.
+const OVERLAY_TOP_INSET: f32 = 44.0;
+const OVERLAY_BOTTOM_INSET: f32 = 40.0;
+const OVERLAY_SIDE_INSET: f32 = 1.0;
+
+fn overlay_view_rect(rect: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let width = rect.2 - OVERLAY_SIDE_INSET * 2.0;
+    let height = rect.3 - OVERLAY_TOP_INSET - OVERLAY_BOTTOM_INSET;
+    if width < 8.0 || height < 8.0 {
+        return None;
+    }
+    Some((
+        rect.0 + OVERLAY_SIDE_INSET,
+        rect.1 + OVERLAY_TOP_INSET,
+        width,
+        height,
+    ))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragMode {
@@ -54,6 +75,8 @@ impl AnimationInfo {
 
 struct UModelApp {
     renderer: ViewportRenderer,
+    overlay: Option<overlay::OverlayWindow>,
+    overlay_active: bool,
     image: Arc<RenderImage>,
     camera: OrbitCamera,
     drag_mode: Option<DragMode>,
@@ -112,6 +135,18 @@ impl UModelApp {
         renderer.set_grid_visible(show_grid);
         let camera = renderer.default_camera();
         let image = render_image(&mut renderer, camera)?;
+        let mut overlay_window = None;
+        let mut overlay_active = false;
+        match overlay::OverlayWindow::create(&*window) {
+            Ok(candidate) => match renderer.attach_overlay(candidate.raw_window_handle()) {
+                Ok(()) => {
+                    overlay_active = renderer.overlay_attached();
+                    overlay_window = Some(candidate);
+                }
+                Err(error) => eprintln!("zero-copy overlay unavailable: {error:#}"),
+            },
+            Err(error) => eprintln!("overlay window creation failed: {error:#}"),
+        }
         let root_text = std::env::var("UMODEL_GAME_PATH").unwrap_or_else(|_| {
             r"C:\Program Files\Wuthering Waves\Wuthering Waves Game\Client\Content".to_string()
         });
@@ -128,6 +163,8 @@ impl UModelApp {
             cx.new(|cx| InputState::new(window, cx).default_value(export_format_text.clone()));
         Ok(Self {
             renderer,
+            overlay: overlay_window,
+            overlay_active,
             image,
             camera,
             drag_mode: None,
@@ -436,10 +473,7 @@ impl UModelApp {
             self.renderer.set_skeleton_lines(&[]);
         }
         self.camera = self.renderer.default_camera();
-        match render_image(&mut self.renderer, self.camera) {
-            Ok(image) => self.image = image,
-            Err(error) => eprintln!("viewport render failed: {error:#}"),
-        }
+        self.present_viewport(cx);
         if let Some((name, class)) = self.objects.get(object_index) {
             self.status = format!(
                 "{name} ({class})  {} verts / {} tris  |  LOD {}/{}  |  {} bones  |  {} mats, {} tex",
@@ -468,12 +502,42 @@ impl UModelApp {
         self.redraw(cx);
     }
 
-    fn redraw(&mut self, cx: &mut Context<Self>) {
-        match render_image(&mut self.renderer, self.camera) {
-            Ok(image) => self.image = image,
-            Err(error) => eprintln!("viewport render failed: {error:#}"),
+    fn present_viewport(&mut self, cx: &mut Context<Self>) {
+        if self.overlay_active {
+            self.refresh_overlay();
+        } else {
+            match render_image(&mut self.renderer, self.camera) {
+                Ok(image) => self.image = image,
+                Err(error) => eprintln!("viewport render failed: {error:#}"),
+            }
         }
         cx.notify();
+    }
+
+    /// Place the native overlay over the viewport and present a GPU frame.
+    fn refresh_overlay(&mut self) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if self.show_settings {
+            overlay.hide();
+            return;
+        }
+        let Some(rect) = *self.viewport_rect.borrow() else {
+            overlay.hide();
+            return;
+        };
+        let Some(view) = overlay_view_rect(rect) else {
+            overlay.hide();
+            return;
+        };
+        let (width, height) = overlay.place(view);
+        if let Err(error) = self.renderer.render_overlay(self.camera, width, height) {
+            eprintln!("overlay render failed: {error:#}");
+        }
+    }
+    fn redraw(&mut self, cx: &mut Context<Self>) {
+        self.present_viewport(cx);
     }
 
     fn select_bone(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -525,11 +589,7 @@ impl UModelApp {
             return;
         }
         if self.bones.is_empty() {
-            match render_image(&mut self.renderer, self.camera) {
-                Ok(image) => self.image = image,
-                Err(error) => eprintln!("viewport render failed: {error:#}"),
-            }
-            cx.notify();
+            self.present_viewport(cx);
         } else {
             self.apply_pose(cx);
         }
@@ -954,22 +1014,41 @@ impl UModelApp {
         if rw <= 0.0 || rh <= 0.0 || self.bones.is_empty() {
             return;
         }
-        let (image_w, image_h) = self.renderer.size();
-        let image_w = image_w as f32;
-        let image_h = image_h as f32;
-        let scale = (rw / image_w).min(rh / image_h);
-        let content_w = image_w * scale;
-        let content_h = image_h * scale;
-        let offset_x = (rw - content_w) * 0.5;
-        let offset_y = (rh - content_h) * 0.5;
-        let local_x = f32::from(position.x) - rx - offset_x;
-        let local_y = f32::from(position.y) - ry - offset_y;
-        if local_x < 0.0 || local_y < 0.0 || local_x > content_w || local_y > content_h {
-            return;
-        }
-        let u = local_x / content_w;
-        let v = local_y / content_h;
-        let view_proj = self.renderer.view_projection(self.camera);
+        let (u, v, view_proj) = if self.overlay_active {
+            let Some(view) = overlay_view_rect((rx, ry, rw, rh)) else {
+                return;
+            };
+            let local_x = f32::from(position.x) - view.0;
+            let local_y = f32::from(position.y) - view.1;
+            if local_x < 0.0 || local_y < 0.0 || local_x > view.2 || local_y > view.3 {
+                return;
+            }
+            (
+                local_x / view.2,
+                local_y / view.3,
+                self.renderer
+                    .view_projection_for(self.camera, view.2 / view.3),
+            )
+        } else {
+            let (image_w, image_h) = self.renderer.size();
+            let image_w = image_w as f32;
+            let image_h = image_h as f32;
+            let scale = (rw / image_w).min(rh / image_h);
+            let content_w = image_w * scale;
+            let content_h = image_h * scale;
+            let offset_x = (rw - content_w) * 0.5;
+            let offset_y = (rh - content_h) * 0.5;
+            let local_x = f32::from(position.x) - rx - offset_x;
+            let local_y = f32::from(position.y) - ry - offset_y;
+            if local_x < 0.0 || local_y < 0.0 || local_x > content_w || local_y > content_h {
+                return;
+            }
+            (
+                local_x / content_w,
+                local_y / content_h,
+                self.renderer.view_projection(self.camera),
+            )
+        };
         let worlds = compute_bone_worlds(&self.bones, &self.bone_local, &self.bone_pose);
         let mut best: Option<(usize, f32)> = None;
         for (index, world) in worlds.iter().enumerate() {
@@ -1100,11 +1179,7 @@ impl UModelApp {
             let lines = self.skeleton_lines();
             self.renderer.set_skeleton_lines(&lines);
         }
-        match render_image(&mut self.renderer, self.camera) {
-            Ok(image) => self.image = image,
-            Err(error) => eprintln!("viewport render failed: {error:#}"),
-        }
-        cx.notify();
+        self.present_viewport(cx);
     }
 
     fn load_animations(&mut self, cx: &mut Context<Self>) {
@@ -1609,6 +1684,9 @@ impl Render for UModelApp {
         if self.animation_playing && !self.animation_loop_running {
             self.start_animation_loop(window, cx);
         }
+        if self.overlay_active {
+            self.refresh_overlay();
+        }
         if std::env::var("UMODEL_FORCE_REDRAW").is_ok() {
             match render_image(&mut self.renderer, self.camera) {
                 Ok(image) => self.image = image,
@@ -1638,6 +1716,7 @@ impl Render for UModelApp {
         let show_grid = self.show_grid;
         let animations = self.animations.clone();
         let viewport_rect = self.viewport_rect.clone();
+        let viewport_entity = cx.entity();
         let animation_loading = self.animation_loading;
         let selected_animation = self.selected_animation;
         let animation_playing = self.animation_playing;
@@ -1915,14 +1994,26 @@ impl Render for UModelApp {
                                 linear_color_stop(theme::viewport_top(), 0.0),
                                 linear_color_stop(theme::viewport_bottom(), 1.0),
                             ))
-                            .on_children_prepainted(move |bounds, _, _| {
+                            .on_children_prepainted(move |bounds, _, app| {
                                 if let Some(bounds) = bounds.first() {
-                                    *viewport_rect.borrow_mut() = Some((
+                                    let next = (
                                         f32::from(bounds.origin.x),
                                         f32::from(bounds.origin.y),
                                         f32::from(bounds.size.width),
                                         f32::from(bounds.size.height),
-                                    ));
+                                    );
+                                    let changed = {
+                                        let mut slot = viewport_rect.borrow_mut();
+                                        let changed = *slot != Some(next);
+                                        *slot = Some(next);
+                                        changed
+                                    };
+                                    if changed {
+                                        viewport_entity.update(app, |this, cx| {
+                                            this.refresh_overlay();
+                                            cx.notify();
+                                        });
+                                    }
                                 }
                             })
                             .on_mouse_down(
@@ -2004,20 +2095,19 @@ impl Render for UModelApp {
                                     (this.camera.distance * factor).clamp(0.05, 10000.0);
                                 this.redraw(cx);
                             }))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
+                            .child({
+                                let base = div().absolute().inset_0();
+                                if self.overlay_active {
+                                    base
+                                } else {
+                                    base.flex().items_center().justify_center().child(
                                         img(self.image.clone())
                                             .object_fit(ObjectFit::Contain)
                                             .w_full()
                                             .h_full(),
-                                    ),
-                            )
+                                    )
+                                }
+                            })
                             .child(
                                 div()
                                     .absolute()
