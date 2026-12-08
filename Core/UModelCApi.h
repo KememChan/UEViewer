@@ -86,6 +86,7 @@ int umodel_set_game_override(UModelSession* session, int game);
 int umodel_set_root(UModelSession* session, const char* path);
 int umodel_load_package(UModelSession* session, const char* path);
 
+int umodel_get_mesh_lod_count(UModelSession* session, int object_index);
 int umodel_get_mesh_data(UModelSession* session, int object_index, int lod, UModelMeshData* out);
 void umodel_release_mesh_data(UModelMeshData* data);
 

@@ -88,7 +88,8 @@ Override them with:
   Reset Cam re-frames the mesh; Rotate does a fixed turntable step.
 - GPU linear-blend skinning is active. The Skeleton panel lists the mesh's
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
-  The Lili test mesh has 367 bones.
+  Show/Hide toggles a skeleton line overlay, and LOD cycles the mesh LODs
+  (the Lili test mesh has 367 bones and 5 LODs).
 - Morph targets are wired up. Click a `MorphTarget` entry in the object
   list to toggle it; active entries are highlighted and their vertex deltas are
   summed. Clear Morph restores the base mesh.

@@ -375,6 +375,23 @@ static bool FillMeshData(UModelSession* session, const CBaseMeshLod& lod, const 
 	return true;
 }
 
+int umodel_get_mesh_lod_count(UModelSession* session, int object_index)
+{
+	const UObject* obj = GetObject(session, object_index);
+	if (!obj) return 0;
+	if (obj->IsA("SkeletalMesh4"))
+	{
+		const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
+		return mesh->ConvertedMesh ? mesh->ConvertedMesh->Lods.Num() : 0;
+	}
+	if (obj->IsA("StaticMesh4"))
+	{
+		const UStaticMesh4* mesh = static_cast<const UStaticMesh4*>(obj);
+		return mesh->ConvertedMesh ? mesh->ConvertedMesh->Lods.Num() : 0;
+	}
+	return 0;
+}
+
 int umodel_get_mesh_data(UModelSession* session, int object_index, int lodIndex, UModelMeshData* out)
 {
 	if (!session || !out) return 0;
@@ -859,11 +876,9 @@ const UModelBone* umodel_get_bones(UModelSession* session, int object_index)
 		info.orientation[3] = bone.Orientation.W;
 		session->Bones.Add(info);
 	}
+
 	return session->Bones.GetData();
 }
-
-
-
 int umodel_get_object_count(UModelSession* session)
 {
 	return UObject::GObjObjects.Num();

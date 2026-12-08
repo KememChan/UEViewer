@@ -184,6 +184,7 @@ unsafe extern "C" {
         object_index: c_int,
         directory: *const c_char,
     ) -> c_int;
+    pub fn umodel_get_mesh_lod_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_mesh_data(
         session: *mut UModelSession,
         object_index: c_int,
@@ -353,6 +354,10 @@ impl Session {
             bounds_min,
             bounds_max,
         })
+    }
+
+    pub fn mesh_lod_count(&self, object_index: i32) -> i32 {
+        unsafe { umodel_get_mesh_lod_count(self.raw, object_index) }.max(0)
     }
 
     pub fn mesh_sections(&self, object_index: i32, lod: i32) -> Vec<MeshSection> {

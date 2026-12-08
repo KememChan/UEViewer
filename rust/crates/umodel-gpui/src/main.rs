@@ -1,4 +1,4 @@
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -49,6 +49,9 @@ struct UModelApp {
     morph_names: Vec<String>,
     active_morphs: Vec<usize>,
     materials: Vec<MaterialInfo>,
+    lod: i32,
+    lod_count: i32,
+    show_skeleton: bool,
     show_settings: bool,
     settings_root: Entity<InputState>,
     settings_package: Entity<InputState>,
@@ -95,6 +98,9 @@ impl UModelApp {
             morph_names: Vec::new(),
             active_morphs: Vec::new(),
             materials: Vec::new(),
+            lod: 0,
+            lod_count: 1,
+            show_skeleton: false,
             show_settings: false,
             settings_root,
             settings_package,
@@ -218,11 +224,18 @@ impl UModelApp {
     }
 
     fn load_mesh(&mut self, object_index: usize, cx: &mut Context<Self>) {
+        self.lod = 0;
+        self.load_mesh_lod(object_index, cx);
+    }
+
+    fn load_mesh_lod(&mut self, object_index: usize, cx: &mut Context<Self>) {
         let fetched = {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
-            let mesh = match session.mesh_data(object_index as i32, 0) {
+            let lod_count = session.mesh_lod_count(object_index as i32).max(1);
+            let lod = self.lod.clamp(0, lod_count - 1);
+            let mesh = match session.mesh_data(object_index as i32, lod) {
                 Some(mesh) => mesh,
                 None => {
                     let error = session.last_error();
@@ -231,15 +244,15 @@ impl UModelApp {
                     return;
                 }
             };
-            let raw_sections = session.mesh_sections(object_index as i32, 0);
-            let materials = session.materials(object_index as i32, 0);
+            let raw_sections = session.mesh_sections(object_index as i32, lod);
+            let materials = session.materials(object_index as i32, lod);
             let bones = session.bones(object_index as i32);
             let morph_names = session.morph_names(object_index as i32);
             let mut sections = Vec::with_capacity(raw_sections.len());
             let mut textured = 0;
             for section in &raw_sections {
                 let texture = session
-                    .material_texture(object_index as i32, 0, section.material_index, 0)
+                    .material_texture(object_index as i32, lod, section.material_index, 0)
                     .and_then(|texture| {
                         let expected = texture.width as usize * texture.height as usize * 4;
                         if texture.width == 0
@@ -279,18 +292,30 @@ impl UModelApp {
                     texture: None,
                 });
             }
-            Ok::<_, String>((mesh, sections, materials, textured, bones, morph_names))
+            Ok::<_, String>((
+                mesh,
+                sections,
+                materials,
+                textured,
+                bones,
+                morph_names,
+                lod,
+                lod_count,
+            ))
         };
-        let (mesh, sections, materials, textured, bones, morph_names) = match fetched {
-            Ok(value) => value,
-            Err(error) => {
-                self.status = format!("Mesh failed: {error}");
-                cx.notify();
-                return;
-            }
-        };
+        let (mesh, sections, materials, textured, bones, morph_names, lod, lod_count) =
+            match fetched {
+                Ok(value) => value,
+                Err(error) => {
+                    self.status = format!("Mesh failed: {error}");
+                    cx.notify();
+                    return;
+                }
+            };
 
         self.current_mesh = Some(object_index);
+        self.lod = lod;
+        self.lod_count = lod_count;
         self.base_mesh = Some(mesh.clone());
         self.mesh_sections = sections.clone();
         self.morph_names = morph_names;
@@ -328,6 +353,12 @@ impl UModelApp {
             return;
         }
         self.renderer.set_pose(&[]);
+        if self.show_skeleton {
+            let lines = self.skeleton_lines();
+            self.renderer.set_skeleton_lines(&lines);
+        } else {
+            self.renderer.set_skeleton_lines(&[]);
+        }
         self.camera = self.renderer.default_camera();
         match render_image(&mut self.renderer, self.camera) {
             Ok(image) => self.image = image,
@@ -335,9 +366,11 @@ impl UModelApp {
         }
         if let Some((name, class)) = self.objects.get(object_index) {
             self.status = format!(
-                "{name} ({class})  {} verts / {} tris  |  {} bones  |  {} mats, {} tex",
+                "{name} ({class})  {} verts / {} tris  |  LOD {}/{}  |  {} bones  |  {} mats, {} tex",
                 mesh.positions.len(),
                 mesh.indices.len() / 3,
+                lod + 1,
+                lod_count,
                 self.bones.len(),
                 materials.len(),
                 textured
@@ -639,6 +672,81 @@ impl UModelApp {
             )
     }
 
+    fn skeleton_lines(&self) -> Vec<[f32; 3]> {
+        if self.bones.is_empty() {
+            return Vec::new();
+        }
+        let worlds = compute_bone_worlds(&self.bones, &self.bone_pose);
+        let bounds = self.base_mesh.as_ref().map(|mesh| {
+            let min = Vec3::from_array(mesh.bounds_min);
+            let max = Vec3::from_array(mesh.bounds_max);
+            ((min + max) * 0.5, (max - min).length() * 0.5)
+        });
+        let limit = bounds.map(|(_, radius)| radius * 1.8);
+        let center = bounds.map(|(center, _)| center);
+        let has_biped_prefix = self
+            .bones
+            .iter()
+            .any(|bone| bone.name.starts_with("Bip001"));
+        let mut points = Vec::with_capacity(self.bones.len() * 2);
+        for (index, bone) in self.bones.iter().enumerate() {
+            let parent = bone.parent_index;
+            if parent < 0 || parent as usize >= worlds.len() {
+                continue;
+            }
+            if has_biped_prefix
+                && (!bone.name.starts_with("Bip001")
+                    || !self.bones[parent as usize].name.starts_with("Bip001"))
+            {
+                continue;
+            }
+            if has_biped_prefix
+                && (!bone.name.starts_with("Bip001")
+                    || !self.bones[parent as usize].name.starts_with("Bip001"))
+            {
+                continue;
+            }
+            let start = worlds[parent as usize].transform_point3(Vec3::ZERO);
+            let end = worlds[index].transform_point3(Vec3::ZERO);
+            if let (Some(center), Some(limit)) = (center, limit) {
+                if (start - center).length() > limit || (end - center).length() > limit {
+                    continue;
+                }
+            }
+            points.push(start.to_array());
+            points.push(end.to_array());
+        }
+        points
+    }
+
+    fn toggle_skeleton(&mut self, cx: &mut Context<Self>) {
+        self.show_skeleton = !self.show_skeleton;
+        if self.show_skeleton {
+            let lines = self.skeleton_lines();
+            self.renderer.set_skeleton_lines(&lines);
+            self.status = "Skeleton overlay on".to_string();
+        } else {
+            self.renderer.set_skeleton_lines(&[]);
+            self.status = "Skeleton overlay off".to_string();
+        }
+        self.redraw(cx);
+    }
+
+    fn next_lod(&mut self, cx: &mut Context<Self>) {
+        let Some(object_index) = self.current_mesh else {
+            self.status = "Load a mesh first".to_string();
+            cx.notify();
+            return;
+        };
+        if self.lod_count <= 1 {
+            self.status = "Mesh has only one LOD".to_string();
+            cx.notify();
+            return;
+        }
+        self.lod = (self.lod + 1) % self.lod_count;
+        self.load_mesh_lod(object_index, cx);
+    }
+
     fn reset_camera(&mut self, cx: &mut Context<Self>) {
         self.camera = self.renderer.default_camera();
         self.status = "Camera reset".to_string();
@@ -663,6 +771,10 @@ impl UModelApp {
             skin.push(*world * reference.inverse());
         }
         self.renderer.set_pose(&skin);
+        if self.show_skeleton {
+            let lines = self.skeleton_lines();
+            self.renderer.set_skeleton_lines(&lines);
+        }
         match render_image(&mut self.renderer, self.camera) {
             Ok(image) => self.image = image,
             Err(error) => eprintln!("viewport render failed: {error:#}"),
@@ -700,14 +812,26 @@ fn compute_bone_worlds(bones: &[BoneInfo], pose: &[Quat]) -> Vec<Mat4> {
             Quat::IDENTITY
         };
         let extra = pose.get(index).copied().unwrap_or(Quat::IDENTITY);
-        let rotation = extra * base;
-        let local = Mat4::from_rotation_translation(rotation, Vec3::from_array(bone.position));
         let parent = bone.parent_index;
-        worlds[index] = if parent >= 0 && (parent as usize) < index {
-            worlds[parent as usize] * local
+        let has_parent = parent >= 0 && (parent as usize) < index;
+        let (parent_axis, parent_origin) = if has_parent {
+            let world = worlds[parent as usize];
+            (Mat3::from_mat4(world).transpose(), world.w_axis.truncate())
         } else {
-            local
+            (Mat3::IDENTITY, Vec3::ZERO)
         };
+
+        // Replicates UEViewer's CCoords: local axis rows, then
+        // A_world = A_local * A_parent and P_world = P_parent + A_parent * P_local.
+        let local_rotation = if has_parent {
+            extra * base
+        } else {
+            (extra * base).conjugate()
+        };
+        let axis = Mat3::from_quat(local_rotation) * parent_axis;
+        let origin = parent_origin + parent_axis.transpose() * Vec3::from_array(bone.position);
+        // CCoords::UnTransformPoint applies the transposed axis.
+        worlds[index] = Mat4::from_translation(origin) * Mat4::from_mat3(axis.transpose());
     }
     worlds
 }
@@ -1056,7 +1180,43 @@ impl Render for UModelApp {
                                     .border_t_1()
                                     .border_color(rgb(0x30343a))
                                     .p_1()
-                                    .child(Label::new(format!("Skeleton ({})", bones.len())))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new(format!(
+                                                "Skeleton ({})",
+                                                bones.len()
+                                            )))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("toggle-skeleton")
+                                                            .label(if self.show_skeleton {
+                                                                "Hide"
+                                                            } else {
+                                                                "Show"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_skeleton(cx)
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("next-lod")
+                                                            .label("LOD")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| this.next_lod(cx),
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex()

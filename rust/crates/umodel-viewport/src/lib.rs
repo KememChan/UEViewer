@@ -37,6 +37,26 @@ impl Vertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct LineVertex {
+    position: [f32; 3],
+    color: [f32; 3],
+}
+
+impl LineVertex {
+    const ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRS,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
@@ -86,6 +106,9 @@ pub struct ViewportRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    line_vertex_buffer: wgpu::Buffer,
+    line_vertex_count: u32,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -241,12 +264,59 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("umodel-viewport line pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(LineVertex::layout())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let line_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("umodel-viewport line vertices"),
+            size: (mem::size_of::<LineVertex>() * 2) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let (vertex_buffer, index_buffer, index_count) = create_cube(&device);
         let (color_texture, color_view, depth_view) = create_targets(&device, width, height);
         let mut renderer = Self {
             device,
             queue,
             pipeline,
+            line_pipeline,
+            line_vertex_buffer,
+            line_vertex_count: 0,
             vertex_buffer,
             index_buffer,
             index_count,
@@ -290,6 +360,7 @@ impl ViewportRenderer {
         self.section_bind_groups.clear();
         self.pose.clear();
         self.pose.push(Mat4::IDENTITY);
+        self.line_vertex_count = 0;
         self.center = Vec3::ZERO;
         self.radius = 1.8;
     }
@@ -355,6 +426,34 @@ impl ViewportRenderer {
             Some((bone_indices, bone_weights)),
             sections,
         )
+    }
+
+    /// Replace the skeleton overlay line list. Points are consecutive pairs.
+    pub fn set_skeleton_lines(&mut self, points: &[[f32; 3]]) {
+        if points.len() < 2 {
+            self.line_vertex_count = 0;
+            return;
+        }
+        let mut vertices = Vec::with_capacity(points.len());
+        for (index, point) in points.iter().enumerate() {
+            let color = if index % 2 == 0 {
+                [0.25, 0.9, 1.0]
+            } else {
+                [1.0, 0.82, 0.25]
+            };
+            vertices.push(LineVertex {
+                position: *point,
+                color,
+            });
+        }
+        self.line_vertex_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("umodel-viewport skeleton lines"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+        self.line_vertex_count = vertices.len() as u32;
     }
 
     /// Set the bone matrices used by the vertex shader. Missing entries are
@@ -565,6 +664,12 @@ impl ViewportRenderer {
                 pass.set_bind_group(0, bind_group, &[]);
                 let end = section.first_index + section.index_count;
                 pass.draw_indexed(section.first_index..end, 0, 0..1);
+            }
+            if self.line_vertex_count > 0 {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.default_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
+                pass.draw(0..self.line_vertex_count, 0..1);
             }
         }
         encoder.copy_texture_to_buffer(
