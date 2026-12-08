@@ -6,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
     Icon,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
 };
 use gpui_kit::*;
@@ -90,6 +90,57 @@ enum ObjectFilter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageCategory {
+    All,
+    Characters,
+    Weapons,
+    Environment,
+    Effects,
+    Ui,
+    Audio,
+}
+
+impl PackageCategory {
+    fn matches(self, path: &str) -> bool {
+        match self {
+            PackageCategory::All => true,
+            PackageCategory::Characters => contains_ignore_ascii_case(path, "/character/"),
+            PackageCategory::Weapons => contains_ignore_ascii_case(path, "/weapon/"),
+            PackageCategory::Environment => {
+                contains_ignore_ascii_case(path, "/environment/")
+                    || contains_ignore_ascii_case(path, "/scene/")
+                    || contains_ignore_ascii_case(path, "/level/")
+                    || contains_ignore_ascii_case(path, "/map/")
+            }
+            PackageCategory::Effects => {
+                contains_ignore_ascii_case(path, "/effect/")
+                    || contains_ignore_ascii_case(path, "/fx/")
+            }
+            PackageCategory::Ui => contains_ignore_ascii_case(path, "/ui/"),
+            PackageCategory::Audio => {
+                contains_ignore_ascii_case(path, "/audio/")
+                    || contains_ignore_ascii_case(path, "wwise")
+                    || contains_ignore_ascii_case(path, "/sound/")
+            }
+        }
+    }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Objects,
     Skeleton,
@@ -126,7 +177,11 @@ struct UModelApp {
     status: String,
     session: Option<Session>,
     query: Entity<InputState>,
-    packages: Vec<(String, String)>, // (short name, path)
+    packages: Rc<Vec<(String, String)>>, // (short name, path)
+    recent_packages: Vec<(String, String)>,
+    package_category: PackageCategory,
+    package_filter_cache: RefCell<(PackageCategory, String, Option<Rc<Vec<usize>>>)>,
+    _subscriptions: Vec<Subscription>,
     selected_package: Option<String>,
     objects: Vec<(String, String)>, // (name, class)
     bones: Vec<BoneInfo>,
@@ -221,10 +276,15 @@ impl UModelApp {
             .ok()
             .or_else(|| (!config.package.is_empty()).then(|| config.package.clone()))
             .unwrap_or_else(|| "R2T1LiliMd10011".to_string());
-        let query_text = std::env::var("UMODEL_SEARCH")
+        let mut query_text = std::env::var("UMODEL_SEARCH")
             .ok()
             .or_else(|| (!config.search.is_empty()).then(|| config.search.clone()))
-            .unwrap_or_else(|| "R2T1Lili".to_string());
+            .unwrap_or_default();
+        // The old Lili-only default used to drive package discovery; with the
+        // full asset browser it would hide every other package.
+        if query_text == "R2T1Lili" {
+            query_text.clear();
+        }
         let export_format_text = std::env::var("UMODEL_EXPORT_FORMAT")
             .ok()
             .or_else(|| (!config.format.is_empty()).then(|| config.format.clone()))
@@ -252,7 +312,11 @@ impl UModelApp {
             _ if std::env::var("UMODEL_ANIM_AUTOPLAY").is_ok() => AppView::Viewer,
             _ => AppView::Home,
         };
-        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_text.clone()));
+        let query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search all packages…")
+                .default_value(query_text.clone())
+        });
         let settings_root =
             cx.new(|cx| InputState::new(window, cx).default_value(root_text.clone()));
         let settings_package =
@@ -271,6 +335,18 @@ impl UModelApp {
                 .placeholder("Export folder")
                 .default_value(export_dir.clone())
         });
+        let subscriptions = vec![
+            cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&asset_query, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
         Ok(Self {
             renderer,
             overlay: overlay_window,
@@ -282,7 +358,11 @@ impl UModelApp {
             status: "Scanning game files…".to_string(),
             session: None,
             query,
-            packages: Vec::new(),
+            packages: Rc::new(Vec::new()),
+            recent_packages: Vec::new(),
+            package_category: PackageCategory::All,
+            package_filter_cache: RefCell::new((PackageCategory::All, String::new(), None)),
+            _subscriptions: subscriptions,
             selected_package: None,
             objects: Vec::new(),
             bones: Vec::new(),
@@ -371,8 +451,16 @@ impl UModelApp {
             status,
         } = loaded;
         self.session = Some(session);
-        self.packages = packages;
+        self.packages = Rc::new(packages);
+        {
+            let mut cache = self.package_filter_cache.borrow_mut();
+            cache.1.clear();
+            cache.2 = None;
+        }
         self.selected_package = selected_package;
+        if let Some(path) = self.selected_package.clone() {
+            self.remember_package(&path);
+        }
         self.objects = objects;
         self.loading = false;
         match mesh_index {
@@ -388,29 +476,66 @@ impl UModelApp {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
-            return;
-        }
         let query = self.query.read(cx).value().to_string();
-        let result = {
-            let Some(session) = self.session.as_ref() else {
-                return;
-            };
-            session.find_packages(&query)
+        let shown = self
+            .visible_packages(&query)
+            .map_or(self.packages.len(), |matching| matching.len());
+        self.status = if query.trim().is_empty() && self.package_category == PackageCategory::All {
+            format!("{} packages", self.packages.len())
+        } else {
+            format!("{shown} of {} packages", self.packages.len())
         };
-        self.packages = result
-            .names
-            .into_iter()
-            .zip(result.paths.into_iter())
-            .collect();
-        self.status = format!("{} package(s)", self.packages.len());
         cx.notify();
+    }
+
+    fn remember_package(&mut self, path: &str) {
+        let name = self
+            .packages
+            .iter()
+            .find(|(_, candidate)| candidate == path)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+        self.package_name = name.clone();
+        self.recent_packages
+            .retain(|(_, candidate)| candidate != path);
+        self.recent_packages.insert(0, (name, path.to_string()));
+        self.recent_packages.truncate(8);
+    }
+
+    fn visible_packages(&self, query: &str) -> Option<Rc<Vec<usize>>> {
+        let query = query.trim();
+        if query.is_empty() && self.package_category == PackageCategory::All {
+            return None;
+        }
+        {
+            let cache = self.package_filter_cache.borrow();
+            if cache.0 == self.package_category && cache.1.as_str() == query {
+                return cache.2.clone();
+            }
+        }
+        let category = self.package_category;
+        let matching: Vec<usize> = self
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, path))| {
+                category.matches(path)
+                    && (query.is_empty() || contains_ignore_ascii_case(path, query))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let result = Rc::new(matching);
+        *self.package_filter_cache.borrow_mut() =
+            (category, query.to_string(), Some(result.clone()));
+        Some(result)
     }
 
     fn load_package(&mut self, path: String, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
+        self.remember_package(&path);
+        self.persist_config();
         let Some(session) = self.session.take() else {
             return;
         };
@@ -815,7 +940,7 @@ impl UModelApp {
         self.upload_vertices(&base.positions, &base.normals, cx);
     }
 
-    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.settings_root.read(cx).value().trim().to_string();
         let package = self.settings_package.read(cx).value().trim().to_string();
         let search = self.settings_search.read(cx).value().trim().to_string();
@@ -840,13 +965,10 @@ impl UModelApp {
         } else {
             package
         };
-        let search = if search.is_empty() {
-            self.search_pattern.clone()
-        } else {
-            search
-        };
         self.show_settings = false;
         self.viewport_dirty = true;
+        self.query
+            .update(cx, |state, cx| state.set_value(search.clone(), window, cx));
         self.restart_scan(root, package, search, cx);
     }
 
@@ -855,7 +977,11 @@ impl UModelApp {
             game_id: self.game_id,
             game_name: self.game_name.clone(),
             root: self.root_path.clone(),
-            package: self.package_name.clone(),
+            package: self
+                .package_name
+                .strip_suffix(".uasset")
+                .unwrap_or(&self.package_name)
+                .to_string(),
             search: self.search_pattern.clone(),
             format: self.export_format.clone(),
         });
@@ -1218,7 +1344,7 @@ impl UModelApp {
                     .child(field("settings-package", "Package", &self.settings_package))
                     .child(field(
                         "settings-search",
-                        "Package search",
+                        "Package filter (optional)",
                         &self.settings_search,
                     ))
                     .child(field(
@@ -1242,9 +1368,9 @@ impl UModelApp {
                             )
                             .child(
                                 ui_button("settings-apply", "Apply", true, Some(IconName::Check))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.apply_settings(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_settings(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -2049,6 +2175,11 @@ fn load_config() -> Config {
             _ => {}
         }
     }
+    // The old discovery default filtered everything down to Lili. The browser
+    // now shows the full asset tree by default.
+    if config.search == "R2T1Lili" {
+        config.search.clear();
+    }
     config
 }
 
@@ -2207,7 +2338,7 @@ fn load_default() -> LoadedState {
     load_workspace(&root, &package, &search, game_id)
 }
 
-fn load_workspace(root: &str, package: &str, search: &str, game_id: i32) -> LoadedState {
+fn load_workspace(root: &str, package: &str, _search: &str, game_id: i32) -> LoadedState {
     let session = Session::new().expect("core session");
     // This build of the core targets Wuthering Waves. Never leave the global
     // game override at -1: the WuWa package path is not safe under the generic
@@ -2231,12 +2362,15 @@ fn load_workspace(root: &str, package: &str, search: &str, game_id: i32) -> Load
         };
     }
 
-    let found = session.find_packages(search);
-    let packages: Vec<(String, String)> = found
+    // Mount the whole game, not a single character: the browser searches and
+    // filters all packages in memory.
+    let found = session.find_packages("");
+    let mut packages: Vec<(String, String)> = found
         .names
         .into_iter()
         .zip(found.paths.into_iter())
         .collect();
+    packages.sort_unstable_by(|a, b| a.1.cmp(&b.1));
 
     println!("Loading {package}");
     if !session.load_package(&package) {
@@ -2878,10 +3012,10 @@ impl UModelApp {
         let status = self.status.clone();
         let counts = format!(
             "{} packages · {} objects · {} animations · {} bones",
-            self.packages.len(),
-            self.objects.len(),
-            self.animations.len(),
-            self.bones.len()
+            theme::format_count(self.packages.len()),
+            theme::format_count(self.objects.len()),
+            theme::format_count(self.animations.len()),
+            theme::format_count(self.bones.len())
         );
         let backend = if self.overlay_active {
             if self.view == AppView::Viewer {
@@ -3166,10 +3300,13 @@ impl UModelApp {
                                     },
                                 ))
                                 .child(theme::pill(
-                                    format!("{} packages", packages.len()),
+                                    format!("{} packages", theme::format_count(packages.len())),
                                     theme::info(),
                                 ))
-                                .child(theme::pill(format!("{objects} objects"), theme::accent())),
+                                .child(theme::pill(
+                                    format!("{} objects", theme::format_count(objects)),
+                                    theme::accent(),
+                                )),
                         )
                         .child(
                             div()
@@ -3261,14 +3398,22 @@ impl UModelApp {
             .child(ui_stat_row(
                 "stat-packages",
                 "Packages",
-                packages.len().to_string(),
+                theme::format_count(packages.len()),
             ))
-            .child(ui_stat_row("stat-objects", "Objects", objects.to_string()))
-            .child(ui_stat_row("stat-bones", "Bones", bones.to_string()))
+            .child(ui_stat_row(
+                "stat-objects",
+                "Objects",
+                theme::format_count(objects),
+            ))
+            .child(ui_stat_row(
+                "stat-bones",
+                "Bones",
+                theme::format_count(bones),
+            ))
             .child(ui_stat_row(
                 "stat-animations",
                 "Animations",
-                animations.to_string(),
+                theme::format_count(animations),
             ))
             .child(ui_stat_row(
                 "stat-materials",
@@ -3346,11 +3491,11 @@ impl UModelApp {
                                 .text_color(theme::text_tertiary()),
                         )
                         .child(
-                            Label::new("Packages")
+                            Label::new("Recent packages")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::BOLD),
                         )
-                        .child(theme::count_chip(packages.len())),
+                        .child(theme::count_chip(self.recent_packages.len())),
                 )
                 .child(
                     ui_small_button("home-all-packages", "View all", false).on_click(
@@ -3358,6 +3503,7 @@ impl UModelApp {
                     ),
                 ),
         );
+        let recent_packages = self.recent_packages.clone();
         let recent_rows: Vec<AnyElement> = if packages.is_empty() {
             vec![
                 ui_empty(
@@ -3368,10 +3514,19 @@ impl UModelApp {
                 )
                 .into_any_element(),
             ]
+        } else if recent_packages.is_empty() {
+            vec![
+                ui_empty(
+                    "home-no-recent-packages",
+                    IconName::Package,
+                    "No recent packages",
+                    "Open one from the browser; it will appear here.",
+                )
+                .into_any_element(),
+            ]
         } else {
-            packages
+            recent_packages
                 .iter()
-                .take(6)
                 .enumerate()
                 .map(|(index, (name, path))| {
                     let is_selected = selected_package.as_deref() == Some(path.as_str());
@@ -3469,6 +3624,13 @@ impl UModelApp {
         let lod = self.lod;
         let lod_count = self.lod_count;
         let entity = cx.entity();
+        let package_query = self.query.read(cx).value().to_string();
+        let filtered_packages = self.visible_packages(&package_query);
+        let package_total = packages.len();
+        let package_shown = filtered_packages
+            .as_ref()
+            .map_or(package_total, |matching| matching.len());
+        let category = self.package_category;
 
         let toolbar = div()
             .flex()
@@ -3574,82 +3736,107 @@ impl UModelApp {
                     .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Viewer, cx))),
             );
 
-        let package_rows: Vec<AnyElement> = if packages.is_empty() {
-            vec![
-                ui_empty(
-                    "browser-no-packages",
-                    IconName::Package,
-                    if loading {
-                        "Scanning…"
-                    } else {
-                        "No packages"
-                    },
-                    if loading {
-                        "Mounting the game files."
-                    } else {
-                        "Choose a game folder in the workspace card."
-                    },
-                )
-                .into_any_element(),
-            ]
+        let package_list: AnyElement = if packages.is_empty() {
+            ui_empty(
+                "browser-no-packages",
+                IconName::Package,
+                if loading {
+                    "Scanning…"
+                } else {
+                    "No packages"
+                },
+                if loading {
+                    "Mounting the game files."
+                } else {
+                    "Choose a game folder in the workspace card."
+                },
+            )
+            .into_any_element()
+        } else if package_shown == 0 {
+            ui_empty(
+                "browser-no-package-match",
+                IconName::Search,
+                "No matching packages",
+                "Try another name or category.",
+            )
+            .into_any_element()
         } else {
-            packages
-                .iter()
-                .enumerate()
-                .map(|(index, (name, path))| {
-                    let is_selected = selected_package.as_deref() == Some(path.as_str());
-                    let click_path = path.clone();
-                    div()
-                        .relative()
-                        .id(SharedString::from(format!("bpkg-{index}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(9.))
-                        .py(px(7.))
-                        .mb(px(1.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            theme::selection()
-                        } else {
-                            theme::transparent()
-                        })
-                        .hover(|s| s.bg(theme::surface_hover()))
-                        .children(is_selected.then(|| theme::selection_pill()))
-                        .child(Icon::new(IconName::Package).size(px(14.)).text_color(
-                            if is_selected {
-                                theme::accent()
+            let list_packages = Rc::clone(&packages);
+            let list_filter = filtered_packages.clone();
+            let list_entity = entity.clone();
+            let list_selected = selected_package.clone();
+            uniform_list("browser-packages", package_shown, move |range, _, _| {
+                let packages = list_packages.clone();
+                let filter = list_filter.clone();
+                let entity = list_entity.clone();
+                let selected = list_selected.clone();
+                range
+                    .map(|row| {
+                        let index = filter.as_ref().map_or(row, |matching| matching[row]);
+                        let (name, path) = packages[index].clone();
+                        let is_selected = selected.as_deref() == Some(path.as_str());
+                        let click_path = path.clone();
+                        let entity = entity.clone();
+                        div()
+                            .relative()
+                            .id(SharedString::from(format!("bpkg-{index}")))
+                            .w_full()
+                            .h(px(43.))
+                            .mb(px(1.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(9.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                theme::selection()
                             } else {
-                                theme::text_tertiary()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Label::new(name.clone()).text_size(px(11.5)).truncate())
-                                .child(
-                                    Label::new(path.clone())
-                                        .text_size(px(9.))
-                                        .text_color(theme::text_muted())
-                                        .truncate(),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_package(click_path.clone(), cx)
-                        }))
-                        .into_any_element()
-                })
-                .collect()
+                                theme::transparent()
+                            })
+                            .hover(|s| s.bg(theme::surface_hover()))
+                            .children(is_selected.then(|| theme::selection_pill()))
+                            .child(Icon::new(IconName::Package).size(px(14.)).text_color(
+                                if is_selected {
+                                    theme::accent()
+                                } else {
+                                    theme::text_tertiary()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Label::new(name).text_size(px(11.5)).truncate())
+                                    .child(
+                                        Label::new(path)
+                                            .text_size(px(9.))
+                                            .text_color(theme::text_muted())
+                                            .truncate(),
+                                    ),
+                            )
+                            .on_click(move |_, _, app: &mut App| {
+                                let entity = entity.clone();
+                                let click_path = click_path.clone();
+                                entity
+                                    .update(app, move |this, cx| this.load_package(click_path, cx));
+                            })
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         };
 
         let package_panel = theme::panel()
             .w(px(280.))
             .flex_shrink_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(
@@ -3676,7 +3863,12 @@ impl UModelApp {
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD),
                             )
-                            .child(theme::count_chip(packages.len())),
+                            .child(theme::count_chip(package_shown))
+                            .children((package_shown != package_total).then(|| {
+                                Label::new(format!("/ {}", theme::format_count(package_total)))
+                                    .text_size(px(9.))
+                                    .text_color(theme::text_muted())
+                            })),
                     ),
             )
             .child(theme::divider_line())
@@ -3699,17 +3891,113 @@ impl UModelApp {
                             .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
                     ),
             )
-            .child(theme::divider_line())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(6.))
-                    .overflow_y_scrollbar()
-                    .children(package_rows),
-            );
+                    .gap(px(3.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(3.))
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-all",
+                                    "All",
+                                    category == PackageCategory::All,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::All;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-characters",
+                                    "Characters",
+                                    category == PackageCategory::Characters,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::Characters;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-weapons",
+                                    "Weapons",
+                                    category == PackageCategory::Weapons,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::Weapons;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(3.))
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-env",
+                                    "Env",
+                                    category == PackageCategory::Environment,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::Environment;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-fx",
+                                    "FX",
+                                    category == PackageCategory::Effects,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::Effects;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button("pkgcat-ui", "UI", category == PackageCategory::Ui)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.package_category = PackageCategory::Ui;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui_small_button(
+                                    "pkgcat-audio",
+                                    "Audio",
+                                    category == PackageCategory::Audio,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.package_category = PackageCategory::Audio;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(theme::divider_line())
+            .child(package_list);
 
         let list_objects = objects.clone();
         let objects_panel = theme::panel()

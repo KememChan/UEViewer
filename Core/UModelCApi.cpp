@@ -540,8 +540,9 @@ int umodel_find_packages(UModelSession* session, const char* pattern, UModelPack
 		shortName = shortName ? shortName + 1 : p;
 		session->PackageNames.Add(shortName);
 		session->PackagePaths.Add(path);
-		if (session->PackageNames.Num() >= 500) break;
 	}
+	appPrintf("UModel core: find_packages '%s' -> %d package(s) from %d file(s)\n",
+		pattern, session->PackageNames.Num(), files.Num());
 	for (int i = 0; i < session->PackageNames.Num(); i++)
 	{
 		session->PackageNamePtrs.Add(*session->PackageNames[i]);
@@ -557,6 +558,15 @@ void umodel_release_package_list(UModelPackageList* list)
 {
 	if (!list) return;
 	memset(list, 0, sizeof(*list));
+}
+
+void umodel_clear_packages(UModelSession* session)
+{
+	if (!session) return;
+	session->PackageNames.Empty();
+	session->PackagePaths.Empty();
+	session->PackageNamePtrs.Empty();
+	session->PackagePathPtrs.Empty();
 }
 
 //-----------------------------------------------------------------------------

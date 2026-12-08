@@ -72,7 +72,7 @@ Override them with:
 
     $env:UMODEL_GAME_PATH = 'C:\...\Client\Content'
     $env:UMODEL_PACKAGE = 'R2T1LiliMd10011'
-    $env:UMODEL_SEARCH = 'R2T1Lili'   # initial package search
+    $env:UMODEL_SEARCH = 'Lili'       # optional initial package filter (empty = all)
     rust\target\debug\umodel-gpui.exe
 
 ## Current status
@@ -84,7 +84,8 @@ Override them with:
   window titled "UEViewer · Unreal Asset Studio".
 - Five first-class views reachable from the rail: **Home**, **Browser**,
   **Model viewer**, **AES keys**, and **Exports**. A Workspace settings modal
-  covers the game root, package, search pattern and export format.
+  covers the game root, startup package, initial package filter and export
+  format.
 - The complete Lucide icon catalog is bundled through
   `gpui_kit::assets::AllAssets`, so every rail, tab, action and toolbar icon
   renders (the default component bundle only ships a small subset).
@@ -98,16 +99,23 @@ Override them with:
   materials, keys, export format) and a status line.
 - Recent packages list (click to load) and quick links to keys, export, and
   settings.
-- The selected root, package, search and export format persist in
+- The full asset tree is mounted: Wuthering Waves exposes 534,211 packages.
+  The selected root, startup package, initial filter and export format persist in
   `ueviewer.ini` next to the executable; environment variables still
   override.
 
 ### Browser
 
-- Breadcrumb (`Workspace › package › Objects`), package search, live object
+- The package browser enumerates the whole mounted game (534,211 packages),
+  not a single character. Search matches names and paths in memory as you
+  type, and All / Characters / Weapons / Env / FX / UI / Audio categories
+  narrow the list. The package list and object table are both virtualized.
+- Breadcrumb (`Workspace › package › Objects`), package filter, live object
   filter, and All / Meshes / Morphs filters.
-- Package list, a full-width object table with right-aligned type pills, and a
-  Details pane with mesh stats and "Open in viewer" / "Export mesh" actions.
+- A full-width object table with right-aligned type pills and a Details pane
+  with mesh stats and "Open in viewer" / "Export mesh" actions.
+- Any model package can be loaded; the Lili startup package is just the
+  default. Verified with Changli (193 objects, 254 bones, 44 animations).
 - A single click selects and loads an object; the current mesh stays
   highlighted.
 
@@ -165,14 +173,21 @@ Override them with:
 
 ## Package discovery
 
-A small diagnostic example prints package names matching a pattern:
+The core now enumerates the entire mounted asset tree. `umodel_find_packages`
+no longer caps the result (it used to stop at 500): the Lili workspace exposes
+534,211 packages. The Rust binding copies the list and calls
+`umodel_clear_packages`, so the session does not keep a duplicate of hundreds
+of thousands of name/path strings. The Browser filters the list in memory and
+virtualizes it.
 
-    cargo build -p umodel-core-sys --example find
-    Copy-Item keys.json rust\target\debug\examples\
-    .\rust\target\debug\examples\find.exe "R2T1Lili"
+A diagnostic example prints the totals and a sample of character mesh
+candidates:
 
-Set `UMODEL_GAME_PATH` and `UMODEL_GAME` (the numeric game id) to scan a
-different game.
+    cargo run -q -p umodel-core-sys --example listpackages
+
+Set `UMODEL_GAME_PATH` to scan a different install, `UMODEL_PACKAGE` to
+choose the startup package, and `UMODEL_SEARCH` to pre-fill the package
+filter.
 
 ## Known limitations
 
@@ -190,11 +205,10 @@ different game.
   exposed: `gpui-pre`/the Windows backend is D3D11 while the viewport is
   wgpu/DX12, and there is no public cross-device texture import. The overlay
   removes the readback/upload cost without sharing GPUI's device.
-- The standard `AnimSequence4` assets WuWa ships are additive
-  ribbon/secondary-motion overlays. They load, sample and play, and drive the
-  rig, but standalone playback is approximate because the additive base pose
-  (the primary body animation) is provided by the game's custom animation
-  system, not by these packages.
+- Full-body `AnimSequence4` clips (idle, attacks, skills) play correctly.
+  The additive ribbon/hair layers under `RibbonAnim` are loaded but are not
+  composed over the full-body pose yet; they are hidden from the standalone
+  clip list.
 
 ## Export
 

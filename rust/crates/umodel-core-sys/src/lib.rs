@@ -147,6 +147,7 @@ unsafe extern "C" {
         out: *mut UModelPackageList,
     ) -> c_int;
     pub fn umodel_release_package_list(list: *mut UModelPackageList);
+    pub fn umodel_clear_packages(session: *mut UModelSession);
     pub fn umodel_get_mesh_section_count(
         session: *mut UModelSession,
         object_index: c_int,
@@ -342,7 +343,12 @@ impl Session {
                 paths.push(CStr::from_ptr(path).to_string_lossy().into_owned());
             }
         }
-        unsafe { umodel_release_package_list(&mut raw) };
+        unsafe {
+            umodel_release_package_list(&mut raw);
+            // The Rust vectors own their copies; release the session's
+            // duplicate of hundreds of thousands of name/path strings.
+            umodel_clear_packages(self.raw);
+        }
         PackageList { names, paths }
     }
 

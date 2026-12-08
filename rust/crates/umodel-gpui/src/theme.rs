@@ -160,6 +160,20 @@ pub fn selection_pill() -> Div {
         .bg(accent())
 }
 
+/// Format a count with thousands separators.
+pub fn format_count(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let length = digits.len();
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (length - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(character);
+    }
+    out
+}
+
 pub fn count_chip(count: usize) -> Div {
     div()
         .px(px(7.))
@@ -168,7 +182,7 @@ pub fn count_chip(count: usize) -> Div {
         .bg(surface_soft())
         .text_color(text_tertiary())
         .text_size(px(10.))
-        .child(SharedString::from(count.to_string()))
+        .child(SharedString::from(format_count(count)))
 }
 
 /// Uppercase section label used in the rail and detail panes.

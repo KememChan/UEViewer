@@ -103,6 +103,9 @@ void umodel_release_mesh_data(UModelMeshData* data);
 
 int umodel_find_packages(UModelSession* session, const char* pattern, UModelPackageList* out);
 void umodel_release_package_list(UModelPackageList* list);
+// Free the session-owned package name/path arrays after the caller has copied
+// them. With the full asset tree this is hundreds of thousands of strings.
+void umodel_clear_packages(UModelSession* session);
 
 // Per-LOD mesh sections. first_index/index_count index into the mesh's flat
 // index buffer; material_index matches the array returned by
