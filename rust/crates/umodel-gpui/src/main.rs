@@ -56,6 +56,8 @@ struct UModelApp {
     settings_root: Entity<InputState>,
     settings_package: Entity<InputState>,
     settings_search: Entity<InputState>,
+    settings_export_format: Entity<InputState>,
+    export_format: String,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
@@ -77,6 +79,10 @@ impl UModelApp {
         let settings_root = cx.new(|cx| InputState::new(window, cx).default_value(root_text));
         let settings_package = cx.new(|cx| InputState::new(window, cx).default_value(package_text));
         let settings_search = cx.new(|cx| InputState::new(window, cx).default_value(query_text));
+        let export_format_text =
+            std::env::var("UMODEL_EXPORT_FORMAT").unwrap_or_else(|_| "uemodel".to_string());
+        let settings_export_format =
+            cx.new(|cx| InputState::new(window, cx).default_value(export_format_text.clone()));
         Ok(Self {
             renderer,
             image,
@@ -105,6 +111,8 @@ impl UModelApp {
             settings_root,
             settings_package,
             settings_search,
+            settings_export_format,
+            export_format: export_format_text,
             current_mesh: None,
             export_dir: std::env::var("UMODEL_EXPORT_DIR")
                 .unwrap_or_else(|_| "exported".to_string()),
@@ -562,14 +570,26 @@ impl UModelApp {
             cx.notify();
             return;
         }
+        let format = match self.export_format.to_lowercase().as_str() {
+            "gltf" | "glb" => 1,
+            "psk" => 2,
+            "md5" => 3,
+            _ => 0,
+        };
+        let format_name = match format {
+            1 => "glTF",
+            2 => "PSK",
+            3 => "MD5",
+            _ => "uemodel",
+        };
         let exported = {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
-            session.export_mesh(index as i32, &directory)
+            session.export_mesh_format(index as i32, &directory, format)
         };
         if exported {
-            self.status = format!("Exported mesh to {directory}");
+            self.status = format!("Exported {format_name} to {directory}");
         } else {
             let error = self
                 .session
@@ -585,6 +605,17 @@ impl UModelApp {
         let root = self.settings_root.read(cx).value().trim().to_string();
         let package = self.settings_package.read(cx).value().trim().to_string();
         let search = self.settings_search.read(cx).value().trim().to_string();
+        let export_format = self
+            .settings_export_format
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        self.export_format = if export_format.is_empty() {
+            "uemodel".to_string()
+        } else {
+            export_format
+        };
         if root.is_empty() {
             self.status = "Game root cannot be empty".to_string();
             cx.notify();
@@ -648,6 +679,8 @@ impl UModelApp {
                     .child(Input::new(&self.settings_package).w_full())
                     .child(Label::new("Package search"))
                     .child(Input::new(&self.settings_search).w_full())
+                    .child(Label::new("Export format (uemodel / gltf / psk / md5)"))
+                    .child(Input::new(&self.settings_export_format).w_full())
                     .child(
                         div()
                             .flex()

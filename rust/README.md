@@ -93,8 +93,9 @@ Override them with:
 - Morph targets are wired up. Click a `MorphTarget` entry in the object
   list to toggle it; active entries are highlighted and their vertex deltas are
   summed. Clear Morph restores the base mesh.
-- Export writes the selected mesh as `.uemodel` (and materials when the
-  exporter supports them) through the existing C++ exporter.
+- Export writes the selected mesh through the existing C++ exporters.
+  The format is configured in Settings (or `UMODEL_EXPORT_FORMAT`):
+  `uemodel`, `gltf`, `psk`, or `md5`.
 - Next: animation playback, true zero-copy GPUI interop, a directory picker
   for export, and full parity with the ImGui frontend.
 
@@ -130,6 +131,7 @@ the package path from the game:
 
     exported/Game/Aki/Character/.../R2T1LiliMd10011.uemodel
 
-Set a fixed directory with:
+Set a fixed directory and format with:
 
     $env:UMODEL_EXPORT_DIR = 'D:\UEViewerExports'
+    $env:UMODEL_EXPORT_FORMAT = 'gltf'   # or uemodel / psk / md5

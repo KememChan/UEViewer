@@ -184,6 +184,12 @@ unsafe extern "C" {
         object_index: c_int,
         directory: *const c_char,
     ) -> c_int;
+    pub fn umodel_export_mesh_format(
+        session: *mut UModelSession,
+        object_index: c_int,
+        directory: *const c_char,
+        format: c_int,
+    ) -> c_int;
     pub fn umodel_get_mesh_lod_count(session: *mut UModelSession, object_index: c_int) -> c_int;
     pub fn umodel_get_mesh_data(
         session: *mut UModelSession,
@@ -444,11 +450,15 @@ impl Session {
     }
 
     pub fn export_mesh(&self, object_index: i32, directory: &str) -> bool {
+        self.export_mesh_format(object_index, directory, 0)
+    }
+
+    pub fn export_mesh_format(&self, object_index: i32, directory: &str, format: i32) -> bool {
         let path = match CString::new(directory) {
             Ok(path) => path,
             Err(_) => return false,
         };
-        unsafe { umodel_export_mesh(self.raw, object_index, path.as_ptr()) != 0 }
+        unsafe { umodel_export_mesh_format(self.raw, object_index, path.as_ptr(), format) != 0 }
     }
 
     pub fn bones(&self, object_index: i32) -> Vec<BoneInfo> {

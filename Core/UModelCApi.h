@@ -115,9 +115,10 @@ const char* umodel_get_morph_name(UModelSession* session, int object_index, int 
 int umodel_get_morph_delta_count(UModelSession* session, int object_index, int morph_index, int lod);
 const UModelMorphDelta* umodel_get_morph_deltas(UModelSession* session, int object_index, int morph_index, int lod);
 
-// Export a mesh as .uemodel (plus materials/textures when supported). The
-// directory is created if needed. Returns 1 on success.
+// Export a mesh. format: 0 = uemodel, 1 = glTF, 2 = PSK, 3 = MD5.
+// The directory is created if needed. Returns 1 on success.
 int umodel_export_mesh(UModelSession* session, int object_index, const char* directory);
+int umodel_export_mesh_format(UModelSession* session, int object_index, const char* directory, int format);
 
 int umodel_get_object_count(UModelSession* session);
 const char* umodel_get_object_name(UModelSession* session, int index);

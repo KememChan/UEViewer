@@ -83,3 +83,4 @@ Core/umodel_core.lib
 
 # Local mesh exports
 exported/
+exported_*/

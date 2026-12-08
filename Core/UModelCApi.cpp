@@ -792,7 +792,13 @@ int umodel_get_bone_count(UModelSession* session, int object_index)
 }
 
 
+
 int umodel_export_mesh(UModelSession* session, int object_index, const char* directory)
+{
+	return umodel_export_mesh_format(session, object_index, directory, 0);
+}
+
+int umodel_export_mesh_format(UModelSession* session, int object_index, const char* directory, int format)
 {
 	if (!session || !directory || !*directory)
 	{
@@ -810,27 +816,40 @@ int umodel_export_mesh(UModelSession* session, int object_index, const char* dir
 		if (obj->IsA("SkeletalMesh4"))
 		{
 			const USkeletalMesh4* mesh = static_cast<const USkeletalMesh4*>(obj);
-			if (mesh->ConvertedMesh)
+			const CSkeletalMesh* converted = mesh->ConvertedMesh;
+			if (!converted)
 			{
-				ExportSkeletalMeshUEModel(mesh->ConvertedMesh);
-				result = 1;
+				session->LastError = "skeletal mesh has no converted data";
 			}
 			else
 			{
-				session->LastError = "skeletal mesh has no converted data";
+				switch (format)
+				{
+				case 0: ExportSkeletalMeshUEModel(converted); result = 1; break;
+				case 1: ExportSkeletalMeshGLTF(converted); result = 1; break;
+				case 2: ExportPsk(converted); result = 1; break;
+				case 3: ExportMd5Mesh(converted); result = 1; break;
+				default: session->LastError = "unknown export format"; break;
+				}
 			}
 		}
 		else if (obj->IsA("StaticMesh4"))
 		{
 			const UStaticMesh4* mesh = static_cast<const UStaticMesh4*>(obj);
-			if (mesh->ConvertedMesh)
+			const CStaticMesh* converted = mesh->ConvertedMesh;
+			if (!converted)
 			{
-				ExportStaticMeshUEModel(mesh->ConvertedMesh);
-				result = 1;
+				session->LastError = "static mesh has no converted data";
 			}
 			else
 			{
-				session->LastError = "static mesh has no converted data";
+				switch (format)
+				{
+				case 0: ExportStaticMeshUEModel(converted); result = 1; break;
+				case 1: ExportStaticMeshGLTF(converted); result = 1; break;
+				case 2: ExportStaticMesh(converted); result = 1; break;
+				default: session->LastError = "format not supported for static meshes"; break;
+				}
 			}
 		}
 		else
