@@ -114,14 +114,16 @@ Override them with:
   bones; select one and use Rotate Bone (20 degrees per press) or Reset Pose.
   Show/Hide toggles a skeleton line overlay, and LOD cycles the mesh LODs
   (the Lili test mesh has 367 bones and 5 LODs).
-- Animation: after a skeletal mesh loads, the app finds and loads the
-  character's `AnimSequence4` packages (Lili: 285 sequences) on a background
-  thread. The Animation panel lists them with durations, supports selection,
+- Animation: after a skeletal mesh loads, the app loads the character's
+  full-body `AnimSequence4` clips from `CommonAnim`/`Body` (Lili: 43
+  non-additive sequences including idle, attacks, skills) plus the additive
+  ribbon/hair layers under `RibbonAnim`. Tracks are matched to mesh bones by
+  name, non-additive clips are used as absolute local poses, and locational
+  root motion is stripped so the character animates in place. The Animation
+  panel lists the full-body clips with durations, supports selection,
   Play/Pause, ±1s seek, a 0.5x/1x/1.5x/2x speed cycle, a progress bar, and
-  Reset. Playback is frame-synced via `Window::on_next_frame`.
-  Wuthering Waves exposes these as additive local-space ribbon/secondary
-  tracks, so they are composed onto the bind pose; the primary body animation
-  is a custom Kuro system and is not a standard UE asset.
+  Reset. Playback is frame-synced via `Window::on_next_frame`. Additive-only
+  ribbon clips are not listed on their own because they need a base pose.
 - Morph targets are wired up. Click a `MorphTarget` entry in the object
   list to toggle it; active entries are highlighted and their vertex deltas are
   summed. Clear Morph restores the base mesh.

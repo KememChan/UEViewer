@@ -131,6 +131,7 @@ float umodel_get_animation_rate(UModelSession* session, int object_index, int an
 // Additive type: 0 = none, 1 = local-space base, 2 = rotation offset (mesh-space).
 int umodel_get_animation_additive(UModelSession* session, int object_index, int anim_index);
 int umodel_get_animation_bone_count(UModelSession* session, int object_index);
+void umodel_debug_anim_tracks(UModelSession* session, int object_index, int anim_index);
 // Sample a sequence at time_seconds into local bone transforms (same layout as
 // umodel_get_bones). Returns the number of bones written, or 0 on failure.
 int umodel_sample_animation(UModelSession* session, int object_index, int anim_index, float time_seconds, UModelBonePose* out, int max_bones);

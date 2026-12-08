@@ -1182,6 +1182,23 @@ impl UModelApp {
                         self.camera.distance,
                         rest
                     );
+                    for label in [
+                        "Root",
+                        "Bip001",
+                        "Bip001Pelvis",
+                        "Bip001Spine2",
+                        "Bip001Head",
+                        "Bip001LHand",
+                    ] {
+                        if let Some(index) = self.bones.iter().position(|b| b.name == label) {
+                            let p = posed[index].transform_point3(Vec3::ZERO);
+                            let r = self.bone_ref_world[index].transform_point3(Vec3::ZERO);
+                            eprintln!(
+                                "  BONE {label} world=({:.1},{:.1},{:.1}) rest=({:.1},{:.1},{:.1})",
+                                p.x, p.y, p.z, r.x, r.y, r.z
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1229,8 +1246,15 @@ impl UModelApp {
             this.update(cx, |this, cx| {
                 this.session = Some(session);
                 this.animation_loading = false;
+                let mut infos = infos;
+                // Only full-body (non-additive) clips are complete animations.
+                // The additive ribbon/hair tracks are secondary layers that
+                // require a base pose, so they are not listed on their own.
+                infos.retain(|anim| anim.additive == 0);
+                infos.sort_by(|a, b| a.name.cmp(&b.name));
+                let full_body = infos.len();
                 this.animations = infos;
-                this.status = format!("Loaded {count} animations");
+                this.status = format!("Loaded {full_body} full-body animations");
                 if count > 0 && std::env::var("UMODEL_ANIM_AUTOPLAY").is_ok() {
                     let wanted = std::env::var("UMODEL_ANIM_NAME").ok();
                     let index = wanted
@@ -1241,6 +1265,12 @@ impl UModelApp {
                                 .position(|anim| anim.name.contains(needle))
                         })
                         .unwrap_or(0);
+                    if std::env::var("UMODEL_ANIM_DEBUG").is_ok() {
+                        eprintln!(
+                            "autoplay selected index={} name={} additive={}",
+                            index, this.animations[index].name, this.animations[index].additive
+                        );
+                    }
                     this.selected_animation = Some(index);
                     this.animation_time = std::env::var("UMODEL_ANIM_TIME")
                         .ok()
@@ -1364,6 +1394,16 @@ impl UModelApp {
         };
         if locals.len() != self.bones.len() {
             return;
+        }
+        // Keep the character in place: strip locational root motion (the game
+        // applies it through code/motion warping, which a viewer does not run).
+        for (index, bone) in self.bones.iter().enumerate() {
+            let is_root = bone.parent_index < 0 || bone.parent_index as usize >= index;
+            if is_root {
+                if let Some(local) = locals.get_mut(index) {
+                    local.position = bone.position;
+                }
+            }
         }
         if additive != 0 {
             // WuWa's exposed sequences are additive local-space ribbon/secondary

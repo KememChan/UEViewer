@@ -1136,6 +1136,38 @@ int umodel_get_animation_additive(UModelSession* session, int object_index, int 
 	return seq->bAdditive ? (seq->AdditiveType ? seq->AdditiveType : 1) : 0;
 }
 
+void umodel_debug_anim_tracks(UModelSession* session, int object_index, int anim_index)
+{
+	const CAnimSet* set = GetAnimSet(session, object_index);
+	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
+	const CAnimSequence* seq = GetAnimSequence(session, object_index, anim_index);
+	if (!set || !mesh || !seq)
+	{
+		appPrintf("anim tracks: missing data\n");
+		return;
+	}
+	int count = mesh->RefSkeleton.Num();
+	int keyed = 0, shown = 0;
+	for (int i = 0; i < count; i++)
+	{
+		const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
+		int trackIndex = -1;
+		for (int j = 0; j < set->TrackBoneNames.Num(); j++)
+			if (set->TrackBoneNames[j] == meshBone.Name) { trackIndex = j; break; }
+		const CAnimTrack* track =
+			(trackIndex >= 0 && trackIndex < seq->Tracks.Num()) ? seq->Tracks[trackIndex] : NULL;
+		bool hasKeys = track && track->HasKeys();
+		if (hasKeys) keyed++;
+		if (hasKeys && shown < 40)
+		{
+			appPrintf("  keyed %s: quat=%d pos=%d\n", *meshBone.Name, track->KeyQuat.Num(), track->KeyPos.Num());
+			shown++;
+		}
+	}
+	appPrintf("anim '%s': keyed bones=%d/%d, tracks=%d, additive=%d\n",
+		*seq->Name, keyed, count, seq->Tracks.Num(), seq->bAdditive ? 1 : 0);
+}
+
 int umodel_get_animation_bone_count(UModelSession* session, int object_index)
 {
 	const CSkeletalMesh* mesh = GetSkeletalMesh(session, object_index);
@@ -1202,15 +1234,39 @@ int umodel_sample_animation(UModelSession* session, int object_index, int anim_i
 		session->AnimTrackMapSet = (const void*)set;
 	}
 
+	const bool additive = seq->bAdditive;
 	for (int i = 0; i < count; i++)
 	{
 		const CSkelMeshBone& meshBone = mesh->RefSkeleton[i];
-		CVec3 pos = meshBone.Position;
-		CQuat quat = meshBone.Orientation;
+		// Additive tracks are deltas from the reference pose. A bone with no
+		// keys (or an empty track) has a zero delta, not the reference pose;
+		// returning the reference there made callers compose ref*ref and
+		// stretch the limbs.
+		CVec3 pos;
+		CQuat quat;
+		if (additive)
+		{
+			pos.Set(0, 0, 0);
+			quat.Set(0, 0, 0, 1);
+		}
+		else
+		{
+			pos = meshBone.Position;
+			quat = meshBone.Orientation;
+		}
 
 		int trackIndex = session->AnimTrackMap[i];
-		if (trackIndex >= 0 && trackIndex < seq->Tracks.Num() && seq->Tracks[trackIndex])
+		bool keyed = false;
+		if (trackIndex >= 0 && trackIndex < seq->Tracks.Num() && seq->Tracks[trackIndex] &&
+			seq->Tracks[trackIndex]->HasKeys())
+		{
 			seq->Tracks[trackIndex]->GetBonePosition(frame, numFrames, true, pos, quat);
+			keyed = true;
+		}
+		// Non-additive tracks already store absolute local rotations in the
+		// mesh bone convention; do not conjugate them. (The skeleton's
+		// reference pose is stored in a different convention, but the track
+		// quaternions are not.)
 
 		out[i].position[0] = pos.v[0];
 		out[i].position[1] = pos.v[1];
@@ -1240,10 +1296,11 @@ int umodel_load_character_animations(UModelSession* session, int object_index, i
 		return 0;
 	}
 
-	// AnimSequence packages live next to the mesh under the same character
-	// directory (e.g. .../R2T1LiliMd10011/Model/... and .../RibbonAnim/...).
-	FString pkgPath = mesh->Package ? mesh->Package->GetFilename() : FString();
+	// AnimSequence packages live around the mesh: full-body clips under the
+	// character's CommonAnim/Body folders, secondary additive clips under
+	// RibbonAnim, and the mesh's own folder.
 	char charRoot[1024];
+	FString pkgPath = mesh->Package ? mesh->Package->GetFilename() : FString();
 	appStrncpyz(charRoot, *pkgPath, ARRAY_COUNT(charRoot));
 	const char* model = appStristr(charRoot, "/Model/");
 	if (model)
@@ -1260,16 +1317,29 @@ int umodel_load_character_animations(UModelSession* session, int object_index, i
 		session->LastError = "cannot determine character directory";
 		return 0;
 	}
+	// charBase is the shared character directory (e.g. .../FemaleMS/Lili) that
+	// holds CommonAnim and Body; charRoot may add the model set folder.
+	char charBase[1024];
+	appStrncpyz(charBase, charRoot, ARRAY_COUNT(charBase));
+	{
+		char* slash = strrchr(charBase, '/');
+		if (slash && slash != charBase) *slash = 0;
+	}
 
 	TArray<const CGameFileInfo*> files;
-	appFindGameFiles("Rib_*", files);
+	appFindGameFiles("*", files);
 
 	int handled = 0;
 	for (const CGameFileInfo* file : files)
 	{
 		if (max_packages > 0 && handled >= max_packages) break;
 		FString relative = file->GetRelativeName();
-		if (!appStristr(*relative, charRoot)) continue;
+		const char* path = *relative;
+		if (!appStristr(path, charBase)) continue;
+		// Only load animation folders, not meshes/materials.
+		if (!appStristr(path, "/CommonAnim/") && !appStristr(path, "/Body/") &&
+			!appStristr(path, "/RibbonAnim/"))
+			continue;
 		if (file->Package)
 		{
 			handled++;

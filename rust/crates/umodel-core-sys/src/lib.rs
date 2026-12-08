@@ -203,6 +203,11 @@ unsafe extern "C" {
         session: *mut UModelSession,
         object_index: c_int,
     ) -> c_int;
+    pub fn umodel_debug_anim_tracks(
+        session: *mut UModelSession,
+        object_index: c_int,
+        anim_index: c_int,
+    );
     pub fn umodel_sample_animation(
         session: *mut UModelSession,
         object_index: c_int,
@@ -563,6 +568,10 @@ impl Session {
 
     pub fn animation_additive(&self, object_index: i32, anim_index: i32) -> i32 {
         unsafe { umodel_get_animation_additive(self.raw, object_index, anim_index) }.max(0)
+    }
+
+    pub fn debug_animation_tracks(&self, object_index: i32, anim_index: i32) {
+        unsafe { umodel_debug_anim_tracks(self.raw, object_index, anim_index) }
     }
 
     pub fn animation_bone_count(&self, object_index: i32) -> i32 {
