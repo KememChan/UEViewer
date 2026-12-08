@@ -84,6 +84,12 @@ Override them with:
   (CPU readback is only a fallback).
 - Startup loading and package loads run on a background thread; the window
   stays interactive while the game is scanned or a package is loaded.
+- Performance: the Objects, Skeleton and Animation lists are virtualized with
+  GPUI's `uniform_list`, so only visible rows are laid out. The 3D overlay
+  presents independently of GPUI's UI rebuild, camera drags render without
+  rebuilding the panel, and the animation timeline refreshes the panel at
+  ~11 Hz while the 3D runs at display rate. The overlay swapchain uses
+  Mailbox/Immediate presentation so presenting never blocks the UI thread.
 - Settings lets you edit the game root, default package, and package search
   without environment variables. Apply re-scans and reloads in the background.
 - C ABI exposes game scan, package search/load, object enumeration, mesh
