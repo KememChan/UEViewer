@@ -799,13 +799,14 @@ impl UModelApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let field = |title: &'static str, input: &Entity<InputState>| {
+        let field = |id: &'static str, title: &'static str, input: &Entity<InputState>| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(
                     Label::new(title)
+                        .id(id)
                         .text_xs()
                         .text_color(theme::text_secondary()),
                 )
@@ -849,10 +850,15 @@ impl UModelApp {
                                     .text_color(theme::text_tertiary()),
                             ),
                     )
-                    .child(field("Game root", &self.settings_root))
-                    .child(field("Package", &self.settings_package))
-                    .child(field("Package search", &self.settings_search))
+                    .child(field("settings-root", "Game root", &self.settings_root))
+                    .child(field("settings-package", "Package", &self.settings_package))
                     .child(field(
+                        "settings-search",
+                        "Package search",
+                        &self.settings_search,
+                    ))
+                    .child(field(
+                        "settings-format",
                         "Export format (uemodel / gltf / psk / md5)",
                         &self.settings_export_format,
                     ))
@@ -1791,8 +1797,9 @@ fn ui_small_button(
         .child(Label::new(label).text_xs())
 }
 
-fn ui_badge(label: impl Into<SharedString>) -> Div {
+fn ui_badge(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
+        .id(id)
         .px(px(9.))
         .py(px(4.))
         .rounded(px(6.))
@@ -2256,8 +2263,8 @@ impl Render for UModelApp {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(ui_badge(mesh_label))
-                                    .child(ui_badge(lod_label)),
+                                    .child(ui_badge("mesh-badge", mesh_label))
+                                    .child(ui_badge("lod-badge", lod_label)),
                             )
                             .child(
                                 div()
