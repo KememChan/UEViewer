@@ -12,6 +12,7 @@ use gpui_kit::component::{
     spinner::Spinner,
 };
 use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -23,6 +24,8 @@ use umodel_core_sys::{
     BoneInfo, BonePose, MaterialInfo, MeshData, PackageMeta, ScanProgress, Session,
 };
 use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SW_RESTORE, ShowWindow};
 
 const VIEWPORT_WIDTH: u32 = 1100;
 const VIEWPORT_HEIGHT: u32 = 700;
@@ -893,8 +896,9 @@ impl UModelApp {
                     cx.notify();
                 }
             }),
-            cx.observe_window_bounds(window, |this, window, _cx| {
+            cx.observe_window_bounds(window, |this, window, cx| {
                 this.window_bounds = Some(window.window_bounds());
+                cx.notify();
             }),
         ];
         Ok(Self {
@@ -2205,7 +2209,7 @@ impl UModelApp {
         .detach();
     }
 
-    fn render_startup_options(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_startup_options(&self, cx: &mut Context<Self>, full_screen: bool) -> AnyElement {
         let standalone = self.startup_visible;
         let loading = self.loading;
         let keys = self.keys_total();
@@ -2439,9 +2443,7 @@ impl UModelApp {
                 .on_click(cx.listener(|this, _, _, cx| this.enter_browser(cx))),
             );
 
-        div()
-            .absolute()
-            .inset_0()
+        let screen = div()
             .flex()
             .items_center()
             .justify_center()
@@ -2458,55 +2460,23 @@ impl UModelApp {
                     .max_h(relative(0.94))
                     .flex()
                     .flex_col()
-                    .child(
+                    .children((!standalone).then(|| {
                         div()
                             .flex_shrink_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.))
-                            .px(px(26.))
-                            .py(px(15.))
-                            .border_b_1()
-                            .border_color(theme::divider())
+                            .justify_end()
+                            .px(px(12.))
+                            .py(px(6.))
                             .child(
-                                div()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(linear_gradient(
-                                        135.0,
-                                        linear_color_stop(theme::accent(), 0.0),
-                                        linear_color_stop(theme::accent_warm(), 1.0),
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Label::new("U")
-                                            .text_size(px(18.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::accent_text()),
-                                    ),
-                            )
-                            .child(
-                                div().flex().flex_col().child(
-                                    Label::new("UE Viewer · Startup Options")
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
-                            )
-                            .child(theme::pill("Wuthering Waves", theme::info()))
-                            .child(div().flex_1())
-                            .children((!standalone).then(|| {
                                 ui_icon_button("startup-close", IconName::X, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.show_settings = false;
                                         this.viewport_dirty = true;
                                         cx.notify();
                                     }),
-                                )
-                            })),
-                    )
+                                ),
+                            )
+                    }))
                     .child(body)
                     .children(loading.then(|| {
                         div().flex_shrink_0().px(px(26.)).py(px(4.)).child(
@@ -2522,8 +2492,25 @@ impl UModelApp {
                             .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
                         |this, delta| this.opacity(delta),
                     ),
-            )
-            .into_any_element()
+            );
+        if full_screen {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(screen)
+                .into_any_element()
+        } else {
+            div()
+                .absolute()
+                .top(px(theme::TITLEBAR_H))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .flex()
+                .child(screen)
+                .into_any_element()
+        }
     }
 
     fn skeleton_lines(&self) -> Vec<[f32; 3]> {
@@ -4251,7 +4238,8 @@ impl UModelApp {
                 size(px(1280.), px(860.)),
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("{title_name} · UEViewer Viewer").into()),
+                title: Some(title_name.clone().into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             window_min_size: Some(size(px(900.), px(640.))),
@@ -4279,7 +4267,8 @@ impl UModelApp {
     }
 
     fn install_viewer_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let subscription = cx.observe_window_bounds(window, |this, _, cx| {
+        let subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_bounds = Some(window.window_bounds());
             this.viewport_dirty = true;
             cx.notify();
         });
@@ -4607,14 +4596,106 @@ impl UModelApp {
             .into_any_element()
     }
 
+    fn window_control_button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        area: WindowControlArea,
+        close: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let base = div()
+            .id(id)
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_secondary())
+            .child(Icon::new(icon).size(px(11.)));
+        let styled = if close {
+            base.hover(|style| style.bg(theme::danger()).text_color(theme::accent_text()))
+        } else {
+            base.hover(|style| style.bg(theme::surface_hover()))
+        };
+        styled.on_click(cx.listener(move |this, _, window, _cx| match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => toggle_window_maximize(window),
+            WindowControlArea::Close => {
+                if this.standalone {
+                    VIEWER_OPEN.store(false, Ordering::Relaxed);
+                } else {
+                    this.persist_config();
+                }
+                window.remove_window();
+            }
+            WindowControlArea::Drag => {}
+        }))
+    }
+
+    fn render_window_titlebar(&self, title: String, cx: &mut Context<Self>) -> AnyElement {
+        let maximized = self
+            .window_bounds
+            .as_ref()
+            .map(|bounds| matches!(bounds, WindowBounds::Maximized(_)))
+            .unwrap_or(false);
+        let max_icon = if maximized {
+            IconName::Copy
+        } else {
+            IconName::Square
+        };
+        div()
+            .h(px(theme::TITLEBAR_H))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::divider())
+            .child(
+                div()
+                    .id("window-drag-region")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .pl(px(12.))
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        Label::new(title)
+                            .text_size(px(10.5))
+                            .text_color(theme::text_secondary())
+                            .truncate(),
+                    ),
+            )
+            .child(self.window_control_button(
+                "window-minimize",
+                IconName::Minus,
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(self.window_control_button(
+                "window-maximize",
+                max_icon,
+                WindowControlArea::Max,
+                false,
+                cx,
+            ))
+            .child(self.window_control_button(
+                "window-close",
+                IconName::X,
+                WindowControlArea::Close,
+                true,
+                cx,
+            ))
+            .into_any_element()
+    }
+
     fn render_viewer_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mesh_label = self
-            .current_mesh
-            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
-            .unwrap_or_else(|| self.package_name.clone());
         let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
-        let package_label = self.package_name.clone();
-        let show_package = package_label != mesh_label;
         div()
             .h(px(44.))
             .flex_shrink_0()
@@ -4626,44 +4707,6 @@ impl UModelApp {
             .border_b_1()
             .border_color(theme::divider())
             .bg(theme::surface())
-            .child(
-                div()
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(theme::accent(), 0.0),
-                        linear_color_stop(theme::accent_warm(), 1.0),
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Label::new("U")
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_text()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        Label::new(mesh_label)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
-                    )
-                    .children(show_package.then(|| {
-                        Label::new(package_label)
-                            .text_size(px(9.))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                    })),
-            )
-            .child(div().flex_1())
             .child(
                 ui_icon_button("viewer-wire", IconName::Box, self.wireframe)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_wireframe(cx))),
@@ -4692,6 +4735,7 @@ impl UModelApp {
                 ui_button("viewer-export", "Export", true, Some(IconName::Download))
                     .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
             )
+            .child(div().flex_1())
             .child(
                 ui_icon_button(
                     "viewer-toggle-inspector",
@@ -6542,7 +6586,7 @@ impl UModelApp {
         };
 
         let header = div()
-            .h(px(52.))
+            .h(px(44.))
             .flex_shrink_0()
             .flex()
             .flex_row()
@@ -6552,41 +6596,6 @@ impl UModelApp {
             .border_b_1()
             .border_color(theme::divider())
             .bg(theme::surface())
-            .child(
-                div()
-                    .size(px(28.))
-                    .rounded(px(7.))
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(theme::accent(), 0.0),
-                        linear_color_stop(theme::accent_warm(), 1.0),
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Label::new("U")
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_text()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        Label::new("UEViewer")
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new("Package Explorer")
-                            .text_size(px(8.5))
-                            .text_color(theme::text_muted()),
-                    ),
-            )
-            .child(div().w(px(1.)).h(px(22.)).bg(theme::divider()))
             .child(
                 ui_icon_button("browser-back", IconName::ArrowLeft, false)
                     .on_click(cx.listener(|this, _, _, cx| this.browser_back(cx))),
@@ -6998,7 +7007,8 @@ impl UModelApp {
             );
 
         div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .bg(linear_gradient(
@@ -7046,7 +7056,10 @@ impl UModelApp {
     fn render_keys_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
-            .inset_0()
+            .top(px(theme::TITLEBAR_H))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
             .flex()
             .items_center()
             .justify_center()
@@ -7078,7 +7091,10 @@ impl UModelApp {
     fn render_export_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
-            .inset_0()
+            .top(px(theme::TITLEBAR_H))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
             .bg(rgba(0x05060866))
             .flex()
             .justify_end()
@@ -8633,6 +8649,29 @@ impl UModelApp {
     }
 }
 
+fn toggle_window_maximize(window: &mut Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let hwnd = if root.0.is_null() { hwnd } else { root };
+        let zoomed = window.is_maximized();
+        if std::env::var("UMODEL_WINDOW_DEBUG").is_ok() {
+            eprintln!("window toggle: hwnd={hwnd:?} zoomed={zoomed}");
+        }
+        if zoomed {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            window.zoom_window();
+        }
+    }
+}
+
 impl Render for UModelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.animation_playing && !self.animation_loop_running {
@@ -8678,6 +8717,15 @@ impl Render for UModelApp {
             });
         }
 
+        let window_title = if self.standalone {
+            self.current_mesh
+                .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
+                .unwrap_or_else(|| self.package_name.clone())
+        } else if self.startup_visible {
+            "Startup Options".to_string()
+        } else {
+            "Package Explorer".to_string()
+        };
         let mut root = div()
             .relative()
             .size_full()
@@ -8688,7 +8736,8 @@ impl Render for UModelApp {
                 linear_color_stop(theme::window_top(), 0.0),
                 linear_color_stop(theme::window_bottom(), 1.0),
             ))
-            .text_color(theme::text());
+            .text_color(theme::text())
+            .child(self.render_window_titlebar(window_title, cx));
 
         if self.standalone {
             root = root
@@ -8702,14 +8751,14 @@ impl Render for UModelApp {
                 root = root.child(self.render_export_drawer(cx));
             }
             if self.show_settings {
-                root = root.child(self.render_startup_options(cx));
+                root = root.child(self.render_startup_options(cx, false));
             }
         } else if self.startup_visible {
-            root = root.child(self.render_startup_options(cx));
+            root = root.child(self.render_startup_options(cx, true));
         } else {
             root = root.child(self.render_browser_page(cx));
             if self.show_settings {
-                root = root.child(self.render_startup_options(cx));
+                root = root.child(self.render_startup_options(cx, false));
             }
             if self.show_keys {
                 root = root.child(self.render_keys_sheet(cx));
@@ -8771,7 +8820,8 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("UEViewer".into()),
+                        title: Some("Package Explorer".into()),
+                        appears_transparent: true,
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(1100.), px(720.))),

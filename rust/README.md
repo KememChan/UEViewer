@@ -83,6 +83,10 @@ Override them with:
 
 ### App shell
 
+- A **custom titlebar** replaces the native Windows chrome on every window:
+  drag the bar to move, double-click to maximize, and use the integrated
+  minimize, maximize/restore and close buttons. Duplicate logo and brand
+  blocks were removed from all screens.
 - **Startup Options** is the first screen. It is Wuthering Waves-only, shows
   the auto-detected game folder, lets you choose asset types, and has one
   action: **Open Game**.
@@ -107,8 +111,8 @@ Override them with:
 
 ### Package Explorer
 
-- File-Explorer layout: brand + back/forward/up + breadcrumb, search, details
-  toggle and settings in the header; **Pinned** and **Folders** in the sidebar;
+- File-Explorer layout: back/forward/up + breadcrumb, search, details toggle
+  and settings in the header; **Pinned** and **Folders** in the sidebar;
   a virtualized package table; and a right-side details pane.
 - **Pinned** holds favourite folders and packages. Star a package row, a folder
   row or the details pane to pin it; the star removes it again. Pinned folders
