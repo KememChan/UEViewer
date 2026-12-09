@@ -182,6 +182,13 @@ impl AssetTypes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BrowserMode {
+    Flat,
+    FolderRecursive,
+    Explorer,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackageSort {
     Name,
@@ -191,6 +198,12 @@ enum PackageSort {
     Static,
     Animations,
     Textures,
+}
+
+#[derive(Clone, Copy)]
+enum BrowserRow {
+    Folder(usize),
+    Package(usize),
 }
 
 #[derive(Clone)]
@@ -594,8 +607,8 @@ struct UModelApp {
     folder_tree: Option<Arc<FolderTree>>,
     expanded_folders: HashSet<usize>,
     selected_folder: Option<usize>,
-    include_subfolders: bool,
-    flat_view: bool,
+    browser_mode: BrowserMode,
+    browser_folder_highlight: Option<usize>,
     package_sort: PackageSort,
     package_sort_ascending: bool,
     package_query_debounced: String,
@@ -688,7 +701,7 @@ struct PackageFilterKey {
     query: String,
     category: PackageCategory,
     folder: Option<usize>,
-    include_subfolders: bool,
+    browser_mode: BrowserMode,
     sort: PackageSort,
     ascending: bool,
     asset_types: AssetTypes,
@@ -812,6 +825,11 @@ impl UModelApp {
         } else {
             360.0
         };
+        let browser_mode = match std::env::var("UMODEL_BROWSER_MODE").as_deref() {
+            Ok("flat") => BrowserMode::Flat,
+            Ok("explorer") => BrowserMode::Explorer,
+            _ => BrowserMode::FolderRecursive,
+        };
         let library_collapsed = config.library_collapsed;
         let inspector_collapsed = config.inspector_collapsed;
         let timeline_open = config.timeline_open;
@@ -911,8 +929,8 @@ impl UModelApp {
             folder_tree: None,
             expanded_folders: HashSet::new(),
             selected_folder: None,
-            include_subfolders: true,
-            flat_view: false,
+            browser_mode,
+            browser_folder_highlight: None,
             package_sort: PackageSort::Name,
             package_sort_ascending: true,
             package_query_debounced: query_text.clone(),
@@ -1173,11 +1191,14 @@ impl UModelApp {
 
     fn visible_packages(&self, query: &str) -> Option<Rc<Vec<usize>>> {
         let query = query.trim();
+        let mode = self.browser_mode;
         let key = PackageFilterKey {
             query: query.to_string(),
             category: self.package_category,
-            folder: self.selected_folder,
-            include_subfolders: self.include_subfolders,
+            folder: (mode != BrowserMode::Flat)
+                .then_some(self.selected_folder)
+                .flatten(),
+            browser_mode: mode,
             sort: self.package_sort,
             ascending: self.package_sort_ascending,
             asset_types: self.asset_types,
@@ -1197,11 +1218,15 @@ impl UModelApp {
             .split_whitespace()
             .map(|term| term.to_ascii_lowercase())
             .collect();
-        let folder = self
-            .selected_folder
-            .and_then(|folder| self.folder_tree.as_ref().map(|tree| (folder, tree)));
+        let folder = (mode != BrowserMode::Flat)
+            .then(|| {
+                self.selected_folder
+                    .and_then(|folder| self.folder_tree.as_ref().map(|tree| (folder, tree)))
+            })
+            .flatten();
         let category = self.package_category;
-        let include_subfolders = self.include_subfolders;
+        let include_subfolders = mode == BrowserMode::FolderRecursive;
+        let explorer_root = mode == BrowserMode::Explorer && self.selected_folder.is_none();
         let asset_types = self.asset_types;
         let packages = &self.packages;
 
@@ -1243,6 +1268,11 @@ impl UModelApp {
                     return false;
                 }
             }
+            if explorer_root
+                && !directory_of(packages[package_index].path.trim_start_matches('/')).is_empty()
+            {
+                return false;
+            }
             if let Some((folder_index, tree)) = folder {
                 let folder_path = &tree.nodes[folder_index].path;
                 if !folder_path.is_empty() {
@@ -1274,6 +1304,7 @@ impl UModelApp {
             && sort == PackageSort::Name
             && ascending
             && !asset_filter_active
+            && mode != BrowserMode::Explorer
         {
             let result = Rc::new(index.name_order.clone());
             if std::env::var("UMODEL_SEARCH_DEBUG").is_ok() {
@@ -1398,6 +1429,7 @@ impl UModelApp {
             && sort == PackageSort::Path
             && ascending
             && !asset_filter_active
+            && mode != BrowserMode::Explorer
         {
             None
         } else {
@@ -3956,12 +3988,32 @@ impl UModelApp {
         }
     }
 
+    fn set_browser_mode(&mut self, mode: BrowserMode, cx: &mut Context<Self>) {
+        if self.browser_mode == mode {
+            return;
+        }
+        self.browser_mode = mode;
+        self.browser_folder_highlight = None;
+        *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
+        cx.notify();
+    }
+
     fn navigate_folder(&mut self, folder: Option<usize>, cx: &mut Context<Self>) {
-        if self.selected_folder == folder && !self.flat_view {
+        if self.selected_folder == folder && self.browser_mode != BrowserMode::Flat {
+            self.browser_folder_highlight = None;
             return;
         }
         self.selected_folder = folder;
-        self.flat_view = false;
+        self.browser_selected = None;
+        self.browser_folder_highlight = None;
+        if let Some(mut folder) = folder {
+            if let Some(tree) = &self.folder_tree {
+                while let Some(parent) = tree.nodes.get(folder).and_then(|node| node.parent) {
+                    self.expanded_folders.insert(parent);
+                    folder = parent;
+                }
+            }
+        }
         self.browser_history.truncate(self.browser_history_pos + 1);
         if self.browser_history.last().copied() != Some(folder) {
             self.browser_history.push(folder);
@@ -3975,7 +4027,7 @@ impl UModelApp {
         if self.browser_history_pos > 0 {
             self.browser_history_pos -= 1;
             self.selected_folder = self.browser_history[self.browser_history_pos];
-            self.flat_view = false;
+            self.browser_folder_highlight = None;
             *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
             cx.notify();
         }
@@ -3985,7 +4037,7 @@ impl UModelApp {
         if self.browser_history_pos + 1 < self.browser_history.len() {
             self.browser_history_pos += 1;
             self.selected_folder = self.browser_history[self.browser_history_pos];
-            self.flat_view = false;
+            self.browser_folder_highlight = None;
             *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
             cx.notify();
         }
@@ -3996,7 +4048,8 @@ impl UModelApp {
             .selected_folder
             .and_then(|folder| self.folder_tree.as_ref().map(|tree| (folder, tree)))
             .map(|(folder, tree)| tree.nodes[folder].parent)
-            .flatten();
+            .flatten()
+            .filter(|parent| *parent != 0);
         self.navigate_folder(parent, cx);
     }
 
@@ -4014,7 +4067,10 @@ impl UModelApp {
                 .and_then(|tree| tree.nodes.iter().position(|node| node.path == directory));
             if folder.is_some() {
                 self.selected_folder = folder;
-                self.flat_view = false;
+                if self.browser_mode == BrowserMode::Flat {
+                    self.browser_mode = BrowserMode::Explorer;
+                }
+                self.browser_folder_highlight = None;
                 *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
             }
         }
@@ -5304,8 +5360,10 @@ impl UModelApp {
         let folder_tree = self.folder_tree.clone();
         let expanded = self.expanded_folders.clone();
         let selected_folder = self.selected_folder;
-        let include_subfolders = self.include_subfolders;
-        let flat_view = self.flat_view;
+        let mode = self.browser_mode;
+        let flat_view = mode == BrowserMode::Flat;
+        let explorer = mode == BrowserMode::Explorer;
+        let folder_highlight = self.browser_folder_highlight;
         let scanning = self.scanning;
         let scan_done = self.scan_done;
         let scan_total = self.scan_total;
@@ -5316,6 +5374,24 @@ impl UModelApp {
                 .as_ref()
                 .map(|tree| tree.flatten(&expanded, &folder_query))
                 .unwrap_or_default()
+        };
+        let child_folders: Vec<usize> = if explorer {
+            folder_tree
+                .as_ref()
+                .map(|tree| {
+                    tree.nodes
+                        .get(selected_folder.unwrap_or(0))
+                        .map(|node| node.children.clone())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let display_count = if explorer {
+            child_folders.len() + shown
+        } else {
+            shown
         };
         let location = match (flat_view, selected_folder, folder_tree.as_ref()) {
             (true, _, _) => "All packages".to_string(),
@@ -5340,7 +5416,188 @@ impl UModelApp {
                 .map(|favorite| favorite.path.clone())
                 .collect(),
         );
-        let results: AnyElement = if shown == 0 {
+        let explorer_rows: Option<Rc<Vec<BrowserRow>>> = if explorer {
+            let mut rows = Vec::with_capacity(child_folders.len() + shown);
+            rows.extend(child_folders.iter().copied().map(BrowserRow::Folder));
+            for row in 0..shown {
+                let package = filtered.as_ref().map_or(row, |matching| matching[row]);
+                rows.push(BrowserRow::Package(package));
+            }
+            Some(Rc::new(rows))
+        } else {
+            None
+        };
+        let results: AnyElement = if let Some(rows) = explorer_rows {
+            if rows.is_empty() {
+                ui_empty(
+                    "browser-explorer-empty",
+                    IconName::FolderOpen,
+                    "This folder is empty",
+                    "",
+                )
+                .into_any_element()
+            } else {
+                let list_tree = folder_tree.clone();
+                let list_packages = Rc::clone(&packages);
+                let list_selected = browser_selected;
+                let list_current = current_package.clone();
+                let list_highlight = folder_highlight;
+                let list_entity = entity.clone();
+                uniform_list("browser-explorer-rows", rows.len(), move |range, _, _| {
+                    let tree = list_tree.clone();
+                    let packages = Rc::clone(&list_packages);
+                    let current = list_current.clone();
+                    let entity = list_entity.clone();
+                    range
+                        .map(|row| {
+                            let entity = entity.clone();
+                            match rows[row] {
+                                BrowserRow::Folder(node) => {
+                                    let (name, count) = tree
+                                        .as_ref()
+                                        .and_then(|tree| tree.nodes.get(node))
+                                        .map(|folder| (folder.name.clone(), folder.count))
+                                        .unwrap_or_default();
+                                    let is_highlighted = list_highlight == Some(node);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "browser-explorer-folder-{node}"
+                                        )))
+                                        .h(px(28.))
+                                        .w_full()
+                                        .px(px(8.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(if is_highlighted {
+                                            theme::selection()
+                                        } else {
+                                            theme::transparent()
+                                        })
+                                        .hover(|style| style.bg(theme::surface_hover()))
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size(px(13.))
+                                                .text_color(theme::accent_warm()),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Label::new(name).text_size(px(11.)).truncate(),
+                                            ),
+                                        )
+                                        .child(
+                                            div().w(px(110.)).child(
+                                                Label::new("Folder")
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_tertiary()),
+                                            ),
+                                        )
+                                        .child(
+                                            div().w(px(90.)).flex().justify_end().child(
+                                                Label::new(format!(
+                                                    "{} pkgs",
+                                                    theme::format_count(count)
+                                                ))
+                                                .text_size(px(9.5))
+                                                .text_color(theme::text_tertiary()),
+                                            ),
+                                        )
+                                        .on_click(move |event: &ClickEvent, _, app: &mut App| {
+                                            let double = event.click_count() >= 2;
+                                            let entity = entity.clone();
+                                            entity.update(app, move |this, cx| {
+                                                if double {
+                                                    this.navigate_folder(Some(node), cx);
+                                                } else {
+                                                    this.browser_folder_highlight = Some(node);
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .into_any_element()
+                                }
+                                BrowserRow::Package(index) => {
+                                    let package = &packages[index];
+                                    let is_current =
+                                        current.as_deref() == Some(package.path.as_str());
+                                    let is_selected = list_selected == Some(index);
+                                    let name = package.name.clone();
+                                    let path = package.path.clone();
+                                    let size = format_bytes(package.meta.size);
+                                    let entity = entity.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "browser-explorer-package-{index}"
+                                        )))
+                                        .h(px(28.))
+                                        .w_full()
+                                        .px(px(8.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(if is_selected || is_current {
+                                            theme::selection()
+                                        } else {
+                                            theme::transparent()
+                                        })
+                                        .hover(|style| style.bg(theme::surface_hover()))
+                                        .child(
+                                            Icon::new(IconName::Package).size(px(12.)).text_color(
+                                                if is_current {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::text_muted()
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Label::new(name).text_size(px(11.)).truncate(),
+                                            ),
+                                        )
+                                        .child(
+                                            div().w(px(110.)).child(
+                                                Label::new("Package")
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_tertiary()),
+                                            ),
+                                        )
+                                        .child(
+                                            div().w(px(90.)).flex().justify_end().child(
+                                                Label::new(size)
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_tertiary()),
+                                            ),
+                                        )
+                                        .on_click(move |event: &ClickEvent, _, app: &mut App| {
+                                            let double = event.click_count() >= 2;
+                                            let entity = entity.clone();
+                                            let path = path.clone();
+                                            entity.update(app, move |this, cx| {
+                                                this.browser_selected = Some(index);
+                                                if double {
+                                                    this.open_package_in_viewer(path.clone(), cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .into_any_element()
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            }
+        } else if shown == 0 {
             ui_empty(
                 "browser-no-results",
                 IconName::Search,
@@ -6370,7 +6627,7 @@ impl UModelApp {
                                 this.navigate_folder(None, cx);
                             }))
                             .child(
-                                Label::new("Root")
+                                Label::new("Home")
                                     .text_size(px(10.5))
                                     .text_color(theme::text_secondary()),
                             ),
@@ -6382,17 +6639,13 @@ impl UModelApp {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Label::new(if location == "Root" {
-                                "All packages".to_string()
-                            } else {
-                                location.clone()
-                            })
-                            .text_size(px(10.5))
-                            .text_color(theme::text())
-                            .truncate(),
+                            Label::new(location.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme::text())
+                                .truncate(),
                         ),
                     )
-                    .child(theme::count_chip(shown)),
+                    .child(theme::count_chip(display_count)),
             )
             .child(
                 ui_icon_button(
@@ -6423,28 +6676,29 @@ impl UModelApp {
             .px(px(12.))
             .py(px(8.))
             .child(
-                ui_small_button("browser-flat", "Flat view", flat_view).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.flat_view = !this.flat_view;
-                        if this.flat_view {
-                            this.selected_folder = None;
-                        }
-                        *this.package_filter_cache.borrow_mut() = PackageFilterCache::default();
-                        cx.notify();
-                    },
-                )),
+                ui_small_button("browser-mode-flat", "Flat", mode == BrowserMode::Flat).on_click(
+                    cx.listener(|this, _, _, cx| this.set_browser_mode(BrowserMode::Flat, cx)),
+                ),
             )
             .child(
                 ui_small_button(
-                    "browser-subfolders",
-                    "Include subfolders",
-                    include_subfolders,
+                    "browser-mode-folder",
+                    "All in folder",
+                    mode == BrowserMode::FolderRecursive,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.include_subfolders = !this.include_subfolders;
-                    *this.package_filter_cache.borrow_mut() = PackageFilterCache::default();
-                    cx.notify();
+                    this.set_browser_mode(BrowserMode::FolderRecursive, cx)
                 })),
+            )
+            .child(
+                ui_small_button(
+                    "browser-mode-explorer",
+                    "Explorer",
+                    mode == BrowserMode::Explorer,
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.set_browser_mode(BrowserMode::Explorer, cx)),
+                ),
             )
             .child(
                 ui_small_button("browser-pin-folder", "Pin folder", false).on_click(cx.listener(
@@ -6571,6 +6825,99 @@ impl UModelApp {
                 })),
             );
 
+        let explorer_header = div()
+            .h(px(26.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(theme::divider())
+            .child(
+                div()
+                    .id("browser-explorer-sort-name")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .child(Label::new("NAME").text_size(px(8.5)).text_color(
+                        if sort == PackageSort::Name {
+                            theme::accent_warm()
+                        } else {
+                            theme::text_muted()
+                        },
+                    ))
+                    .children((sort == PackageSort::Name).then(|| {
+                        Icon::new(if ascending {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(8.))
+                        .text_color(theme::accent_warm())
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.package_sort == PackageSort::Name {
+                            this.package_sort_ascending = !this.package_sort_ascending;
+                        } else {
+                            this.package_sort = PackageSort::Name;
+                            this.package_sort_ascending = true;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().w(px(110.)).child(
+                    Label::new("TYPE")
+                        .text_size(px(8.5))
+                        .text_color(theme::text_muted()),
+                ),
+            )
+            .child(
+                div()
+                    .id("browser-explorer-sort-size")
+                    .w(px(90.))
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .child(Label::new("SIZE").text_size(px(8.5)).text_color(
+                        if sort == PackageSort::Size {
+                            theme::accent_warm()
+                        } else {
+                            theme::text_muted()
+                        },
+                    ))
+                    .children((sort == PackageSort::Size).then(|| {
+                        Icon::new(if ascending {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(8.))
+                        .text_color(theme::accent_warm())
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.package_sort == PackageSort::Size {
+                            this.package_sort_ascending = !this.package_sort_ascending;
+                        } else {
+                            this.package_sort = PackageSort::Size;
+                            this.package_sort_ascending = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+
         let table = div()
             .flex_1()
             .min_w_0()
@@ -6606,10 +6953,14 @@ impl UModelApp {
                                 .truncate(),
                         ),
                     )
-                    .child(theme::count_chip(shown)),
+                    .child(theme::count_chip(display_count)),
             )
             .child(scan_bar)
-            .child(table_header)
+            .child(if explorer {
+                explorer_header.into_any_element()
+            } else {
+                table_header.into_any_element()
+            })
             .child(results);
 
         let footer = div()
@@ -6667,7 +7018,7 @@ impl UModelApp {
                     .flex_row()
                     .children((!flat_view).then(|| folder_panel))
                     .child(table)
-                    .children((!flat_view && self.show_browser_details).then(|| {
+                    .children(self.show_browser_details.then(|| {
                         div()
                             .h_full()
                             .child(details_pane)

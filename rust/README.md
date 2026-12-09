@@ -114,11 +114,18 @@ Override them with:
   row or the details pane to pin it; the star removes it again. Pinned folders
   jump straight to that folder, pinned packages select the package (double-click
   opens its viewer).
-- Folder tree: recursive counts, Expand/Collapse, Root, Include Subfolders and
-  Flat view. Folder selections use a binary-searched path slice.
-- Table: Package Name, **Skel / Stat / Anim / Tex**, Size. Click a heading to
-  sort, again to reverse. Category chips (All / Characters / Weapons /
-  Environment / Effects / UI / Audio) combine with folder + text filters.
+- Three view modes:
+  - **Flat**: every package in one list, sidebar hidden.
+  - **All in folder**: packages in the selected folder plus its subfolders.
+  - **Explorer**: file-manager behavior. The middle pane lists child folders
+    and direct packages; double-click a folder to enter it, use back/forward/up
+    and the breadcrumb, and the left tree mirrors the current folder.
+- Folder tree: recursive counts, Expand/Collapse and Root. Folder selections
+  use a binary-searched path slice.
+- Table: Package Name, **Skel / Stat / Anim / Tex**, Size in Flat and folder
+  modes; Name / Type / Size in Explorer. Click a heading to sort, again to
+  reverse. Category chips (All / Characters / Weapons / Environment / Effects /
+  UI / Audio) combine with folder + text filters.
 - Details pane: package path, type, size, mesh/animation/texture counts and
   pin/open actions. The header breadcrumb follows the selected folder.
 - **Scan all / Rescan** runs the core package scan on a background thread with
@@ -182,7 +189,8 @@ Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
   `materials`), `UMODEL_START_SHEET` (`packages`, `keys`, `export`),
   `UMODEL_SEARCH_DEBUG` (filter timings on stderr) and `UMODEL_SCAN_DEBUG`
   (scan start/finish); `UMODEL_FOLDER=<path>` opens the explorer in a
-  specific folder and `UMODEL_VIEW_DEBUG=1` logs viewer object counts.
+  specific folder, `UMODEL_BROWSER_MODE=flat|explorer` starts in a specific
+  view mode, and `UMODEL_VIEW_DEBUG=1` logs viewer object counts.
 
 ### Next
 
