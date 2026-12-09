@@ -73,7 +73,9 @@ Override them with:
     $env:UMODEL_GAME_PATH = 'C:\...\Client\Content'
     $env:UMODEL_PACKAGE = 'R2T1LiliMd10011'
     $env:UMODEL_SEARCH = 'Lili'       # optional initial package filter (empty = all)
-    $env:UMODEL_START_SHEET = 'packages' # packages | keys | export | settings
+    $env:UMODEL_SKIP_STARTUP = '1'      # open the Package Explorer directly
+    $env:UMODEL_START_SHEET = 'packages' # packages | keys | export
+    $env:UMODEL_AUTO_VIEW = '/Game/.../ABP_Lili.uasset' # open a viewer
     $env:UMODEL_START_TAB = 'animation'  # details | skeleton | animation | materials
     rust\target\debug\umodel-gpui.exe
 
@@ -81,104 +83,79 @@ Override them with:
 
 ### App shell
 
-- **One unified workspace** instead of five screens: a top command bar, a
-  resizable **Library** on the left, the **Viewport** in the centre, a
-  resizable **Inspector** on the right, an animation **Timeline**, and a
-  status bar.
-- The top bar carries the game/package breadcrumb, **Search packages**, panel
-  toggles, the AES-key badge and Settings.
-- Panels use GPUI's `h_resizable` splitters. Their widths, collapsed states,
-  timeline state, and the window position/size persist in `ueviewer.ini`.
-  The window starts **windowed** (1400×880 centred, minimum 1100×720) rather
-  than maximised, and restores the last bounds.
-- Panels collapse from the top bar or their own header; the viewport takes the
-  freed space and the GPU overlay follows each resize.
-- Contextual **sheets** rather than screens: the package browser, AES keys,
-  Startup Options, and an Export drawer. They fade/slide in, dim the
-  workspace, and pause the 3D overlay while open.
-- **Startup Options** opens on first run (or when the game folder is invalid)
-  and from the top-bar gear. It mirrors the classic UE Viewer startup dialog:
-  game directory + Browse, engine override + generation, asset-type checkboxes
-  (which filter the Library), target platform/compression, startup package,
-  filter and export format, plus About / Exit / Open Game.
+- **Startup Options** is the first screen. It is Wuthering Waves-only, shows
+  the auto-detected game folder, lets you choose asset types, and has one
+  action: **Open Game**.
+- **Open Game** mounts the asset tree and opens the **Package Explorer** in the
+  main window. The browser is the whole window, not a dialog over a 3D scene.
+- Opening a package/model launches a **dedicated viewer window** with its own
+  GPU viewport, inspector, animation timeline and Export drawer. The main
+  window stays on the explorer, so you can open another model after closing
+  the viewer.
+- Pinned packages and folders persist in `ueviewer.ini`; window bounds,
+  pane state and timeline state are restored.
+- Keyboard-free flow: click/double-click a package, or select it and press
+  **Open model**.
 
-### Library
+### Startup Options
 
-- Shows the current package and its **meshes** first; **All objects** adds
-  materials, sockets and other objects. A live object filter narrows the list.
-- **Morph targets live in Details**, not as hundreds of fake objects.
-- **Change** (or the top-bar Search packages) opens the Package Browser.
+- WuWa-only message with the detected Content folder, asset-type checkboxes,
+  About/Exit and **Open Game**. There is no game/engine selection, platform
+  setting or startup-package form.
+- Asset types filter packages in the explorer using the scanned skeletal /
+  static / animation / texture counts.
 
-### Package browser
+### Package Explorer
 
-- Classic two-pane layout, rebuilt for the full WuWa tree: a searchable
-  **Folder Navigation** tree (Client / Engine / Game with recursive counts,
-  Expand/Collapse, Root, Include Subfolders, Flat view) and a virtualized
-  package table.
-- Columns: Package Name, **Skel / Stat / Anim / Tex**, and Size. Click a
-  heading to sort (and click again to reverse). Double-click a row, or select
-  it and press **Open package**.
-- Category chips (All / Characters / Weapons / Environment / Effects / UI /
-  Audio) combine with the folder selection and free-text search.
-- **Scan all / Rescan** runs the core's package-export scan on a background
-  thread with live progress and Cancel, then fills the asset-count columns.
-  Results are cached to `UmodelCache/pkgcache_*.dat` next to the executable
-  and restored on later launches, so scanning is a one-time cost.
+- File-Explorer layout: brand + back/forward/up + breadcrumb, search, details
+  toggle and settings in the header; **Pinned** and **Folders** in the sidebar;
+  a virtualized package table; and a right-side details pane.
+- **Pinned** holds favourite folders and packages. Star a package row, a folder
+  row or the details pane to pin it; the star removes it again. Pinned folders
+  jump straight to that folder, pinned packages select the package (double-click
+  opens its viewer).
+- Folder tree: recursive counts, Expand/Collapse, Root, Include Subfolders and
+  Flat view. Folder selections use a binary-searched path slice.
+- Table: Package Name, **Skel / Stat / Anim / Tex**, Size. Click a heading to
+  sort, again to reverse. Category chips (All / Characters / Weapons /
+  Environment / Effects / UI / Audio) combine with folder + text filters.
+- Details pane: package path, type, size, mesh/animation/texture counts and
+  pin/open actions. The header breadcrumb follows the selected folder.
+- **Scan all / Rescan** runs the core package scan on a background thread with
+  live progress and Cancel, then fills the count columns. Results are cached
+  to `UmodelCache/pkgcache_*.dat` and restored on later launches.
+
+### Viewer windows
+
+- Each model opens in a new window titled `<model> · UEViewer Viewer` with a
+  GPU viewport, mesh/LOD toolbar, Wire/Grid, bone picking, Spin/Bone/Pose/Morph.
+- Inspector tabs: **Details** (stats + morph targets), **Skeleton**,
+  **Animation** (clip list, Load, Play/Pause, Reset) and **Materials**.
+- The animation timeline appears under the viewport with play/pause, time,
+  speed, loop/once and click-to-seek.
+- **Export** opens the same right-side drawer: uemodel, glTF, PSK or MD5,
+  destination picker and background export with progress/result banner.
+- The core currently keeps one global Unreal object array, so only one model
+  viewer can be open at a time. Close it to open another model.
 
 ### Search performance
 
 The old filter lowercased and scanned every path on each keystroke. The
-browser now keeps a **single lowercase copy of every package path** built on
-the loading thread, searches it with `memchr` (SIMD substring search), maps
-hits back to package indices without re-scanning, and precomputes category
-bits. Typing is debounced by 170 ms, and one/two-letter queries skip the name
-sort while the results stay in path order. Folder selections use a
-binary-searched contiguous slice instead of touching all 534,211 packages.
+explorer keeps a **single lowercase copy of every package path** built on the
+loading thread, searches it with `memchr` (SIMD substring search), maps hits
+back to package indices without re-scanning, and precomputes category bits.
+Typing is debounced by 170 ms, and one/two-letter queries skip the name sort
+while results stay in path order. Folder selections use a binary-searched
+contiguous slice instead of touching all 534,211 packages.
 
 Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
 `li` ≈ 9 ms, `lili model` ≈ 6 ms, folder selection ≈ 0.3 ms.
 
-### Viewport
-
-- Full-bleed GPU viewport with the zero-readback overlay swapchain, compact
-  mesh/LOD header (Skeleton, LOD, Frame, Reset, Export), floating Wire/Grid,
-  bone picking, and Spin/Bone/Pose/Morph tools.
-- The viewport is always present once a package is open — no mode switching
-  between "browse" and "view".
-
-### Inspector
-
-- **Details**: mesh/class/package, LOD, bone/animation/material/section counts,
-  Frame/Reset/Clear/Export actions, and the mesh's **morph targets** with
-  toggles (virtualized when a character has hundreds).
-- **Skeleton**: bone list, Show/Hide, LOD, click-to-select linked to viewport
-  picking.
-- **Animation**: clip list, Load, Play/Pause, Reset. Selecting a clip reveals
-  the timeline.
-- **Materials**: material/texture list and Color/Grey.
-
-### Timeline
-
-- Appears under the viewport when a clip is selected: play/pause, clip name,
-  current/total time, speed, loop/once, collapse, and a **click-to-seek**
-  progress bar. The 3D plays at display rate while the panel refreshes at
-  ~30 Hz.
-
-### Export
-
-- A right-side **drawer** opened from Details or the viewport: selected-mesh
-  summary, format cards (uemodel, glTF, PSK, MD5), destination with Browse/Open,
-  and Export now. Export runs on a background thread with an "Exporting…"
-  state, then a success/failure banner.
-
-### AES keys and settings
+### AES keys
 
 - **AES keys** is a sheet with the 525-key ring (virtualized), reveal/copy/
   delete, add/import, and Save & reload (writes `keys.json`, reloads the core
   key list, rescans).
-- **Startup Options** (the top-bar gear) is the sheet described above; it
-  also carries the startup package, initial filter, export format, asset-type
-  filters, engine override and **Reset layout**.
 
 ### Rendering / input
 
@@ -189,15 +166,17 @@ Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
   supports loop/once and click-to-seek.
 - Accessibility: labels in shared helpers, list rows and sheets use scoped
   element ids; the duplicate-a11y-node panic is gone.
-- Dev hooks: `UMODEL_START_SHEET` (`packages`, `keys`, `export`,
-  `settings`), `UMODEL_START_TAB` (`skeleton`, `animation`,
-  `materials`), `UMODEL_START_SETTINGS`, `UMODEL_SEARCH_DEBUG`
-  (filter timings on stderr), `UMODEL_SCAN_DEBUG` (scan start/finish).
+- Dev hooks: `UMODEL_SKIP_STARTUP=1` opens the Package Explorer
+  directly; `UMODEL_AUTO_VIEW=<package path>` opens that package in a viewer
+  window after loading; `UMODEL_START_TAB` (`skeleton`, `animation`,
+  `materials`), `UMODEL_START_SHEET` (`packages`, `keys`, `export`),
+  `UMODEL_SEARCH_DEBUG` (filter timings on stderr) and `UMODEL_SCAN_DEBUG`
+  (scan start/finish).
 
 ### Next
 
-- Keyboard shortcuts (package palette, play/pause, frame, wire/grid) and
-  auto-scrolling the selected clip/package into view.
+- Keyboard shortcuts (search, back/forward, play/pause, frame, wire/grid) and
+  auto-scrolling the selected package into view.
 
 ## Package discovery
 
@@ -214,9 +193,9 @@ candidates:
 
     cargo run -q -p umodel-core-sys --example listpackages
 
-Set `UMODEL_GAME_PATH` to scan a different install, `UMODEL_PACKAGE` to
-choose the startup package, and `UMODEL_SEARCH` to pre-fill the package
-filter.
+Set `UMODEL_GAME_PATH` to scan a different install and
+`UMODEL_SEARCH` to pre-fill the package filter. The startup package field no
+longer exists: packages are opened from the explorer.
 
 ## Known limitations
 
@@ -238,6 +217,9 @@ filter.
   The additive ribbon/hair layers under `RibbonAnim` are loaded but are not
   composed over the full-body pose yet; they are hidden from the standalone
   clip list.
+- The Unreal core keeps a process-global object array, so only one model
+  viewer can be open at a time. Close the viewer before opening another model;
+  the main Package Explorer is unaffected and restores instantly.
 
 ## Export
 

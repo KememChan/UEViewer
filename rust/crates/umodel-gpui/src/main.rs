@@ -16,9 +16,8 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use umodel_core_sys::{
     BoneInfo, BonePose, MaterialInfo, MeshData, PackageMeta, ScanProgress, Session,
@@ -33,6 +32,15 @@ const VIEWPORT_HEIGHT: u32 = 700;
 const OVERLAY_TOP_INSET: f32 = 44.0;
 const OVERLAY_BOTTOM_INSET: f32 = 40.0;
 const OVERLAY_SIDE_INSET: f32 = 1.0;
+
+type SharedSession = Arc<Mutex<Option<Session>>>;
+
+struct ViewerInit {
+    session: SharedSession,
+    root: String,
+    package: String,
+    game_id: i32,
+}
 
 fn overlay_view_rect(rect: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
     let width = rect.2 - OVERLAY_SIDE_INSET * 2.0;
@@ -117,7 +125,7 @@ impl PackageCategory {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AssetTypes {
     skeletal_mesh: bool,
     morph_target: bool,
@@ -170,29 +178,6 @@ impl AssetTypes {
             self.facefx
         } else {
             true
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EngineChoice {
-    Auto,
-    Ue426,
-}
-
-impl EngineChoice {
-    fn label(self) -> &'static str {
-        match self {
-            EngineChoice::Auto => "Auto detect (Wuthering Waves)",
-            EngineChoice::Ue426 => "Unreal Engine 4.26",
-        }
-    }
-
-    fn game_id(self) -> i32 {
-        match self {
-            // The WuWa profile is the generic 4.26 profile plus its pak keys.
-            EngineChoice::Auto => GAME_WUTHERING_WAVES,
-            EngineChoice::Ue426 => 0x1000000 + (26 << 4),
         }
     }
 }
@@ -535,11 +520,33 @@ enum InspectorTab {
 }
 
 const GAME_WUTHERING_WAVES: i32 = 16777634;
+static VIEWER_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct AesKeyEntry {
     guid: String,
     key: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FavoriteKind {
+    Package,
+    Folder,
+}
+
+#[derive(Clone, Debug)]
+struct Favorite {
+    kind: FavoriteKind,
+    path: String,
+}
+
+impl FavoriteKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            FavoriteKind::Package => "package",
+            FavoriteKind::Folder => "folder",
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -560,6 +567,7 @@ struct Config {
     window_w: f32,
     window_h: f32,
     window_maximized: bool,
+    favorites: Vec<Favorite>,
 }
 
 struct UModelApp {
@@ -571,7 +579,14 @@ struct UModelApp {
     drag_mode: Option<DragMode>,
     last_mouse: Option<(f32, f32)>,
     status: String,
-    session: Option<Session>,
+    session: SharedSession,
+    standalone: bool,
+    startup_visible: bool,
+    browser_only: bool,
+    favorites: Vec<Favorite>,
+    browser_history: Vec<Option<usize>>,
+    browser_history_pos: usize,
+    auto_view: Option<String>,
     query: Entity<InputState>,
     folder_query: Entity<InputState>,
     packages: Rc<Vec<PackageEntry>>,
@@ -607,6 +622,7 @@ struct UModelApp {
     last_animation_tick: Option<Instant>,
     last_ui_sync: Option<Instant>,
     viewport_dirty: bool,
+    show_browser_details: bool,
     perf_ticks: u64,
     wireframe: bool,
     show_grid: bool,
@@ -654,17 +670,11 @@ struct UModelApp {
     show_settings: bool,
     timeline_rect: Rc<RefCell<Option<(f32, f32, f32, f32)>>>,
     window_bounds: Option<WindowBounds>,
-    settings_root: Entity<InputState>,
-    settings_package: Entity<InputState>,
-    settings_search: Entity<InputState>,
-    settings_export_format: Entity<InputState>,
     export_format: String,
     current_mesh: Option<usize>,
     export_dir: String,
     loading: bool,
     asset_types: AssetTypes,
-    startup_override_engine: bool,
-    startup_engine: EngineChoice,
     scanning: bool,
     scan_progress: Option<Arc<ScanProgress>>,
     scan_done: i32,
@@ -679,6 +689,7 @@ struct PackageFilterKey {
     include_subfolders: bool,
     sort: PackageSort,
     ascending: bool,
+    asset_types: AssetTypes,
 }
 
 #[derive(Default)]
@@ -689,6 +700,23 @@ struct PackageFilterCache {
 
 impl UModelApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Self> {
+        Self::new_inner(window, cx, None)
+    }
+
+    fn new_viewer(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        init: ViewerInit,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(window, cx, Some(init))
+    }
+
+    fn new_inner(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        viewer: Option<ViewerInit>,
+    ) -> anyhow::Result<Self> {
+        let standalone = viewer.is_some();
         let mut renderer = ViewportRenderer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?;
         renderer.clear();
         let wireframe = std::env::var("UMODEL_WIREFRAME").is_ok();
@@ -710,18 +738,26 @@ impl UModelApp {
             Err(error) => eprintln!("overlay window creation failed: {error:#}"),
         }
         let config = load_config();
-        let root_text = std::env::var("UMODEL_GAME_PATH")
-            .ok()
+        let root_text = viewer
+            .as_ref()
+            .map(|viewer| viewer.root.clone())
+            .or_else(|| std::env::var("UMODEL_GAME_PATH").ok())
             .or_else(|| (!config.root.is_empty()).then(|| config.root.clone()))
             .unwrap_or_else(|| DEFAULT_ROOT.to_string());
-        let package_text = std::env::var("UMODEL_PACKAGE")
-            .ok()
+        let package_text = viewer
+            .as_ref()
+            .map(|viewer| viewer.package.clone())
+            .or_else(|| std::env::var("UMODEL_PACKAGE").ok())
             .or_else(|| (!config.package.is_empty()).then(|| config.package.clone()))
             .unwrap_or_else(|| "R2T1LiliMd10011".to_string());
-        let mut query_text = std::env::var("UMODEL_SEARCH")
-            .ok()
-            .or_else(|| (!config.search.is_empty()).then(|| config.search.clone()))
-            .unwrap_or_default();
+        let mut query_text = if standalone {
+            String::new()
+        } else {
+            std::env::var("UMODEL_SEARCH")
+                .ok()
+                .or_else(|| (!config.search.is_empty()).then(|| config.search.clone()))
+                .unwrap_or_default()
+        };
         // The old Lili-only default used to drive package discovery; with the
         // full asset browser it would hide every other package.
         if query_text == "R2T1Lili" {
@@ -731,26 +767,39 @@ impl UModelApp {
             .ok()
             .or_else(|| (!config.format.is_empty()).then(|| config.format.clone()))
             .unwrap_or_else(|| "uemodel".to_string());
-        let game_id = if config.game_id > 0 {
-            config.game_id
-        } else {
-            GAME_WUTHERING_WAVES
-        };
-        let game_name = if config.game_id > 0 && !config.game_name.is_empty() {
+        let game_id = viewer
+            .as_ref()
+            .map(|viewer| viewer.game_id)
+            .unwrap_or_else(|| {
+                if config.game_id > 0 {
+                    config.game_id
+                } else {
+                    GAME_WUTHERING_WAVES
+                }
+            });
+        let game_name = if standalone {
+            "Wuthering Waves".to_string()
+        } else if config.game_id > 0 && !config.game_name.is_empty() {
             config.game_name.clone()
         } else {
             "Wuthering Waves".to_string()
         };
+        let session: SharedSession = viewer
+            .as_ref()
+            .map(|viewer| viewer.session.clone())
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let keys_path = keys_file_path();
         let (main_key, keys) = read_keys_file(&keys_path);
         let export_dir =
             std::env::var("UMODEL_EXPORT_DIR").unwrap_or_else(|_| "exported".to_string());
         let start_sheet = std::env::var("UMODEL_START_SHEET").ok();
-        let show_package_picker_on_start = start_sheet.as_deref() == Some("packages");
+        let skip_startup = std::env::var("UMODEL_SKIP_STARTUP").is_ok()
+            || start_sheet.as_deref() == Some("packages");
+        let startup_visible_on_start = !standalone && !skip_startup;
+        let show_package_picker_on_start = false;
         let show_keys_on_start = start_sheet.as_deref() == Some("keys");
         let show_export_on_start = start_sheet.as_deref() == Some("export");
-        let show_settings_on_start = std::env::var("UMODEL_START_SETTINGS").is_ok()
-            || start_sheet.as_deref() == Some("settings");
+        let show_settings_on_start = false;
         let library_width = if config.library_width > 0.0 {
             config.library_width
         } else {
@@ -775,14 +824,6 @@ impl UModelApp {
                 .placeholder("Search all packages…")
                 .default_value(query_text.clone())
         });
-        let settings_root =
-            cx.new(|cx| InputState::new(window, cx).default_value(root_text.clone()));
-        let settings_package =
-            cx.new(|cx| InputState::new(window, cx).default_value(package_text.clone()));
-        let settings_search =
-            cx.new(|cx| InputState::new(window, cx).default_value(query_text.clone()));
-        let settings_export_format =
-            cx.new(|cx| InputState::new(window, cx).default_value(export_format_text.clone()));
         let asset_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
         let folder_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search folders…"));
         let key_name_input =
@@ -844,8 +885,23 @@ impl UModelApp {
             camera,
             drag_mode: None,
             last_mouse: None,
-            status: "Scanning game files…".to_string(),
-            session: None,
+            status: if standalone {
+                "Loading model…".to_string()
+            } else {
+                "Scanning game files…".to_string()
+            },
+            session,
+            standalone,
+            startup_visible: startup_visible_on_start,
+            browser_only: !standalone,
+            favorites: config.favorites.clone(),
+            browser_history: vec![None],
+            browser_history_pos: 0,
+            auto_view: if standalone {
+                None
+            } else {
+                std::env::var("UMODEL_AUTO_VIEW").ok()
+            },
             query,
             folder_query,
             packages: Rc::new(Vec::new()),
@@ -864,7 +920,7 @@ impl UModelApp {
             package_category: PackageCategory::All,
             package_filter_cache: RefCell::new(PackageFilterCache::default()),
             _subscriptions: subscriptions,
-            selected_package: None,
+            selected_package: standalone.then(|| package_text.clone()),
             objects: Vec::new(),
             bones: Vec::new(),
             bone_ref_world: Vec::new(),
@@ -881,6 +937,7 @@ impl UModelApp {
             last_animation_tick: None,
             last_ui_sync: None,
             viewport_dirty: false,
+            show_browser_details: true,
             perf_ticks: 0,
             wireframe,
             show_grid,
@@ -899,7 +956,16 @@ impl UModelApp {
             game_id,
             game_name,
             root_path: root_text,
-            package_name: package_text,
+            package_name: if standalone {
+                package_text
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&package_text)
+                    .trim_end_matches(".uasset")
+                    .to_string()
+            } else {
+                package_text
+            },
             search_pattern: query_text,
             inspector_tab,
             object_filter: ObjectFilter::Meshes,
@@ -928,17 +994,11 @@ impl UModelApp {
             show_settings: show_settings_on_start,
             timeline_rect: Rc::new(RefCell::new(None)),
             window_bounds: Some(window.window_bounds()),
-            settings_root,
-            settings_package,
-            settings_search,
-            settings_export_format,
             export_format: export_format_text,
             current_mesh: None,
             export_dir,
-            loading: true,
+            loading: !standalone,
             asset_types: AssetTypes::default(),
-            startup_override_engine: false,
-            startup_engine: EngineChoice::Auto,
             scanning: false,
             scan_progress: None,
             scan_done: 0,
@@ -960,6 +1020,43 @@ impl UModelApp {
         .detach();
     }
 
+    fn start_viewer(&mut self, cx: &mut Context<Self>) {
+        let objects = {
+            let guard = self.session.lock().ok();
+            let Some(session) = guard.as_ref().and_then(|guard| guard.as_ref()) else {
+                self.status = "Model session is not ready".to_string();
+                cx.notify();
+                return;
+            };
+            let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
+            for index in 0..session.object_count() {
+                objects.push((session.object_name(index), session.object_class(index)));
+            }
+            objects
+        };
+        if std::env::var("UMODEL_VIEW_DEBUG").is_ok() {
+            eprintln!("viewer start: read {} objects", objects.len());
+        }
+        if objects.is_empty() {
+            self.status = "No objects in this package".to_string();
+            cx.notify();
+            return;
+        }
+        self.loading = false;
+        self.objects = objects;
+        self.status = format!("{} objects", self.objects.len());
+        if let Some(index) = self
+            .objects
+            .iter()
+            .position(|(_, class)| is_mesh_class(class))
+        {
+            self.selected_object = Some(index);
+            self.load_mesh(index, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn apply_loaded(&mut self, loaded: LoadedState, cx: &mut Context<Self>) {
         let LoadedState {
             session,
@@ -971,7 +1068,7 @@ impl UModelApp {
             mesh_index,
             status,
         } = loaded;
-        self.session = Some(session);
+        self.put_session(session);
         self.packages = Rc::new(packages);
         self.expanded_folders = folder_tree.default_expanded();
         self.package_index = Some(package_index);
@@ -994,6 +1091,9 @@ impl UModelApp {
                 self.status = status;
                 cx.notify();
             }
+        }
+        if let Some(path) = self.auto_view.take() {
+            self.open_package_in_viewer(path, cx);
         }
     }
 
@@ -1020,6 +1120,7 @@ impl UModelApp {
             include_subfolders: self.include_subfolders,
             sort: self.package_sort,
             ascending: self.package_sort_ascending,
+            asset_types: self.asset_types,
         };
         {
             let cache = self.package_filter_cache.borrow();
@@ -1041,6 +1142,7 @@ impl UModelApp {
             .and_then(|folder| self.folder_tree.as_ref().map(|tree| (folder, tree)));
         let category = self.package_category;
         let include_subfolders = self.include_subfolders;
+        let asset_types = self.asset_types;
         let packages = &self.packages;
 
         // Packages are sorted by path, so a folder is one contiguous slice.
@@ -1070,6 +1172,18 @@ impl UModelApp {
                 && index.categories[package_index] & category.bit() == 0
             {
                 return false;
+            }
+            let meta = packages[package_index].meta;
+            if meta.scanned {
+                let has_assets =
+                    meta.skeletal > 0 || meta.stat > 0 || meta.animations > 0 || meta.textures > 0;
+                let allowed = (asset_types.skeletal_mesh && meta.skeletal > 0)
+                    || (asset_types.static_mesh && meta.stat > 0)
+                    || (asset_types.animation && meta.animations > 0)
+                    || (asset_types.texture && meta.textures > 0);
+                if has_assets && !allowed {
+                    return false;
+                }
             }
             if let Some((folder_index, tree)) = folder {
                 let folder_path = &tree.nodes[folder_index].path;
@@ -1204,7 +1318,7 @@ impl UModelApp {
         }
         self.remember_package(&path);
         self.persist_config();
-        let Some(session) = self.session.take() else {
+        let Some(session) = self.take_session() else {
             return;
         };
         self.selected_package = Some(path.clone());
@@ -1229,7 +1343,7 @@ impl UModelApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.session = Some(session);
+                this.put_session(session);
                 this.loading = false;
                 match error {
                     Some(error) => {
@@ -1268,7 +1382,8 @@ impl UModelApp {
 
     fn load_mesh_lod(&mut self, object_index: usize, cx: &mut Context<Self>) {
         let fetched = {
-            let Some(session) = self.session.as_ref() else {
+            let session_guard = self.session.lock().ok();
+            let Some(session) = session_guard.as_ref().and_then(|guard| guard.as_ref()) else {
                 return;
             };
             let lod_count = session.mesh_lod_count(object_index as i32).max(1);
@@ -1413,7 +1528,8 @@ impl UModelApp {
                 textured
             );
         }
-        if self.animations.is_empty()
+        if !self.browser_only
+            && self.animations.is_empty()
             && self.selected_animation.is_none()
             && !self.animation_loading
             && !self.bones.is_empty()
@@ -1561,7 +1677,8 @@ impl UModelApp {
         let mut normals = base.normals.clone();
         let mut total_deltas = 0;
         {
-            let Some(session) = self.session.as_ref() else {
+            let session_guard = self.session.lock().ok();
+            let Some(session) = session_guard.as_ref().and_then(|guard| guard.as_ref()) else {
                 return;
             };
             for &morph_index in &self.active_morphs {
@@ -1608,60 +1725,45 @@ impl UModelApp {
         self.upload_vertices(&base.positions, &base.normals, cx);
     }
 
-    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.settings_root.read(cx).value().trim().to_string();
-        let package = self.settings_package.read(cx).value().trim().to_string();
-        let search = self.settings_search.read(cx).value().trim().to_string();
-        let export_format = self
-            .settings_export_format
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        self.export_format = if export_format.is_empty() {
-            "uemodel".to_string()
-        } else {
-            export_format
-        };
-        if root.is_empty() {
-            self.status = "Game root cannot be empty".to_string();
-            cx.notify();
-            return;
-        }
-        let package = if package.is_empty() {
-            self.package_name.clone()
-        } else {
-            package
-        };
-        if self.startup_override_engine {
-            self.game_id = self.startup_engine.game_id();
-            self.game_name = match self.startup_engine {
-                EngineChoice::Auto => "Wuthering Waves".to_string(),
-                EngineChoice::Ue426 => "Unreal Engine 4.26".to_string(),
-            };
-        } else {
-            self.game_id = GAME_WUTHERING_WAVES;
-            self.game_name = "Wuthering Waves".to_string();
-        }
-        self.show_settings = false;
-        self.viewport_dirty = true;
-        self.query
-            .update(cx, |state, cx| state.set_value(search.clone(), window, cx));
-        self.package_query_debounced = search.clone();
-        *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
-        self.restart_scan(root, package, search, cx);
+    fn welcome_visible(&self) -> bool {
+        !self.standalone && (self.startup_visible || self.packages.is_empty())
     }
 
-    fn welcome_visible(&self) -> bool {
-        self.packages.is_empty()
+    fn enter_browser(&mut self, cx: &mut Context<Self>) {
+        self.startup_visible = false;
+        self.browser_only = true;
+        self.show_settings = false;
+        self.show_package_picker = false;
+        self.viewport_dirty = true;
+        self.status = if self.packages.is_empty() {
+            "Loading packages…".to_string()
+        } else {
+            format!(
+                "Ready · {} packages",
+                theme::format_count(self.packages.len())
+            )
+        };
+        if self.packages.is_empty() && !self.loading {
+            let root = self.root_path.clone();
+            let package = self.package_name.clone();
+            let search = self.search_pattern.clone();
+            self.restart_scan(root, package, search, cx);
+        }
+        cx.notify();
     }
 
     fn overlay_hidden(&self) -> bool {
-        self.show_package_picker
+        self.standalone
+            && (self.show_keys
+                || self.show_export
+                || self.show_settings
+                || self.startup_visible
+                || self.welcome_visible())
+            || (self.browser_only || self.startup_visible)
+            || self.show_package_picker
             || self.show_keys
             || self.show_export
             || self.show_settings
-            || self.welcome_visible()
     }
 
     fn install_window_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1675,20 +1777,6 @@ impl UModelApp {
             });
             true
         });
-    }
-
-    fn browse_game_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose a game Content folder");
-        if std::path::Path::new(&self.root_path).exists() {
-            dialog = dialog.set_directory(std::path::Path::new(&self.root_path));
-        }
-        let Some(path) = dialog.pick_folder() else {
-            return;
-        };
-        let root = path.to_string_lossy().into_owned();
-        self.settings_root
-            .update(cx, |state, cx| state.set_value(root, window, cx));
-        cx.notify();
     }
 
     fn persist_config(&self) {
@@ -1722,6 +1810,7 @@ impl UModelApp {
             window_w: f32::from(bounds.size.width),
             window_h: f32::from(bounds.size.height),
             window_maximized: maximized,
+            favorites: self.favorites.clone(),
         });
     }
 
@@ -1742,7 +1831,7 @@ impl UModelApp {
         self.status = format!("Scanning {root}…");
         cx.notify();
 
-        let previous = self.session.take();
+        let previous = self.take_session();
         let game_id = self.game_id;
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -1752,7 +1841,7 @@ impl UModelApp {
                         previous.clear_objects();
                         drop(previous);
                     }
-                    load_workspace(&root, &package, &search, game_id)
+                    load_workspace(&root, &package, &search, game_id, true)
                 })
                 .await;
             this.update(cx, |this, cx| this.apply_loaded(loaded, cx))
@@ -1940,7 +2029,7 @@ impl UModelApp {
             3 => "MD5",
             _ => "uemodel",
         };
-        let Some(session) = self.session.take() else {
+        let Some(session) = self.take_session() else {
             let message = "No session is available for export".to_string();
             self.export_message = Some((message.clone(), false));
             self.status = message;
@@ -1970,8 +2059,13 @@ impl UModelApp {
             let _ = this.update(cx, |this, cx| {
                 // If a rescan started while the export was running, keep the
                 // newly loaded session instead of restoring the exported one.
-                if this.session.is_none() {
-                    this.session = Some(session);
+                if this
+                    .session
+                    .lock()
+                    .map(|slot| slot.is_none())
+                    .unwrap_or(false)
+                {
+                    this.put_session(session);
                 }
                 this.exporting = false;
                 if exported {
@@ -1994,27 +2088,11 @@ impl UModelApp {
     }
 
     fn render_startup_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let welcome = self.welcome_visible();
+        let standalone = self.startup_visible;
         let loading = self.loading;
-        let status = self.status.clone();
         let keys = self.keys_total();
         let root = self.root_path.clone();
         let asset_types = self.asset_types;
-        let engine_enabled = self.startup_override_engine;
-        let engine_label = self.startup_engine.label();
-        let field = |id: &'static str, title: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    Label::new(title)
-                        .id(id)
-                        .text_size(px(10.))
-                        .text_color(theme::text_secondary()),
-                )
-                .child(Input::new(input).w_full())
-        };
 
         let asset_column = |id: &'static str, title: &'static str, rows: Vec<AnyElement>| {
             div()
@@ -2022,7 +2100,7 @@ impl UModelApp {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     Label::new(title)
                         .text_size(px(9.5))
@@ -2037,114 +2115,49 @@ impl UModelApp {
             .overflow_y_scrollbar()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .px(px(22.))
-            .py(px(12.))
+            .gap(px(16.))
+            .px(px(26.))
+            .py(px(20.))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(ui_section_title("startup-sec-game", "GAME INSTALLATION DIRECTORY"))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.settings_root).w_full()),
-                            )
-                            .child(
-                                ui_button(
-                                    "startup-browse",
-                                    "Browse…",
-                                    false,
-                                    Some(IconName::FolderOpen),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_game_root(window, cx)
-                                })),
-                            ),
+                        Label::new("Wuthering Waves")
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::BOLD),
                     )
                     .child(
                         Label::new(
-                            "Point at …\\Client\\Content so the base, SD and UHD pak sets are mounted together.",
+                            "This build is tuned for Wuthering Waves only. The game folder is detected automatically — just open the package browser.",
                         )
-                        .text_size(px(9.5))
-                        .text_color(theme::text_muted()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(ui_section_title("startup-sec-engine", "GAME DETECTION OVERRIDE"))
-                    .child(ui_check_row(
-                        "startup-override-engine",
-                        "Override auto-detected game engine",
-                        self.startup_override_engine,
-                        cx,
-                        |this| {
-                            this.startup_override_engine = !this.startup_override_engine;
-                        },
-                    ))
+                        .text_size(px(11.5))
+                        .text_color(theme::text_secondary()),
+                    )
                     .child(
                         div()
+                            .mt(px(4.))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(7.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .bg(theme::surface_soft())
+                            .border_1()
+                            .border_color(theme::border())
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        Label::new("Game Engine")
-                                            .text_size(px(9.5))
-                                            .text_color(theme::text_muted()),
-                                    )
-                                    .child(
-                                        ui_choice_box(
-                                            "startup-engine",
-                                            engine_label,
-                                            engine_enabled,
-                                            300.,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.startup_override_engine {
-                                                return;
-                                            }
-                                            this.startup_engine =
-                                                match this.startup_engine {
-                                                    EngineChoice::Auto => EngineChoice::Ue426,
-                                                    EngineChoice::Ue426 => EngineChoice::Auto,
-                                                };
-                                            cx.notify();
-                                        })),
-                                    ),
+                                Icon::new(IconName::HardDrive)
+                                    .size(px(13.))
+                                    .text_color(theme::accent()),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        Label::new("Engine Generation")
-                                            .text_size(px(9.5))
-                                            .text_color(theme::text_muted()),
-                                    )
-                                    .child(ui_choice_box(
-                                        "startup-generation",
-                                        "Unreal Engine 4.26",
-                                        false,
-                                        220.,
-                                    )),
+                                Label::new(root.clone())
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_tertiary())
+                                    .truncate(),
                             ),
                     ),
             )
@@ -2158,7 +2171,7 @@ impl UModelApp {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(22.))
+                            .gap(px(24.))
                             .child(asset_column(
                                 "startup-col-geometry",
                                 "Geometry",
@@ -2204,17 +2217,6 @@ impl UModelApp {
                                         |this| {
                                             this.asset_types.static_mesh =
                                                 !this.asset_types.static_mesh
-                                        },
-                                    )
-                                    .into_any_element(),
-                                    ui_check_row(
-                                        "asset-vertex",
-                                        "Vertex Mesh",
-                                        asset_types.vertex_mesh,
-                                        cx,
-                                        |this| {
-                                            this.asset_types.vertex_mesh =
-                                                !this.asset_types.vertex_mesh
                                         },
                                     )
                                     .into_any_element(),
@@ -2283,83 +2285,26 @@ impl UModelApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(ui_section_title("startup-sec-platform", "PLATFORM & PACKAGE SETTINGS"))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::selection_border())
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(14.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        Label::new("Target Platform")
-                                            .text_size(px(9.5))
-                                            .text_color(theme::text_muted()),
-                                    )
-                                    .child(ui_choice_box(
-                                        "startup-platform",
-                                        "Auto detect",
-                                        false,
-                                        220.,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        Label::new("UE3 Compression")
-                                            .text_size(px(9.5))
-                                            .text_color(theme::text_muted()),
-                                    )
-                                    .child(ui_choice_box(
-                                        "startup-compression",
-                                        "Auto (Default)",
-                                        false,
-                                        220.,
-                                    )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(ui_section_title("startup-sec-package", "STARTUP PACKAGE"))
+                        Icon::new(IconName::Boxes)
+                            .size(px(14.))
+                            .text_color(theme::accent_warm()),
+                    )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(12.))
-                            .child(
-                                div().flex_1().min_w_0().child(field(
-                                    "startup-package",
-                                    "Open this package after mounting",
-                                    &self.settings_package,
-                                )),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(field(
-                                    "startup-search",
-                                    "Initial package filter (optional)",
-                                    &self.settings_search,
-                                )),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(field(
-                                    "startup-format",
-                                    "Default export format",
-                                    &self.settings_export_format,
-                                )),
-                            ),
+                        Label::new(
+                            "Open Game mounts the asset tree and opens the package browser. Double-click a package (or press Open model) to open it in its own viewer window with animations, morphs and Export.",
+                        )
+                        .text_size(px(10.))
+                        .text_color(theme::text_secondary()),
                     ),
             );
 
@@ -2369,8 +2314,8 @@ impl UModelApp {
             .flex_row()
             .items_center()
             .gap(px(7.))
-            .px(px(22.))
-            .py(px(12.))
+            .px(px(26.))
+            .py(px(13.))
             .border_t_1()
             .border_color(theme::divider())
             .child(
@@ -2382,23 +2327,6 @@ impl UModelApp {
                         cx.notify();
                     },
                 )),
-            )
-            .child(
-                ui_small_button("startup-reset-layout", "Reset layout", false).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.library_collapsed = false;
-                        this.inspector_collapsed = false;
-                        this.library_width = 320.0;
-                        this.inspector_width = 360.0;
-                        this.timeline_open = true;
-                        this.workspace_state.update(cx, |state, cx| {
-                            state.resize_panel(0, px(320.), window, cx);
-                            state.resize_panel(2, px(360.), window, cx);
-                        });
-                        this.viewport_dirty = true;
-                        cx.notify();
-                    }),
-                ),
             )
             .child(theme::pill(
                 format!("{keys} AES keys"),
@@ -2415,20 +2343,20 @@ impl UModelApp {
             )
             .child(
                 ui_button(
-                    if welcome {
+                    if standalone {
                         "startup-open"
                     } else {
                         "startup-apply"
                     },
-                    if loading { "Scanning…" } else { "Open Game" },
+                    if loading { "Mounting…" } else { "Open Game" },
                     true,
                     if loading {
                         Some(IconName::RefreshCw)
                     } else {
-                        Some(IconName::Box)
+                        Some(IconName::FolderOpen)
                     },
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.apply_settings(window, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.enter_browser(cx))),
             );
 
         div()
@@ -2437,17 +2365,17 @@ impl UModelApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(if welcome {
-                rgba(0x050608CC)
-            } else {
-                rgba(0x050608B8)
-            })
+            .bg(linear_gradient(
+                160.0,
+                linear_color_stop(theme::window_top(), 0.0),
+                linear_color_stop(theme::window_bottom(), 1.0),
+            ))
             .child(
                 theme::panel()
-                    .w(px(940.))
+                    .w(px(900.))
                     .max_w(relative(0.94))
-                    .h(px(820.))
-                    .max_h(relative(0.95))
+                    .h(px(520.))
+                    .max_h(relative(0.94))
                     .flex()
                     .flex_col()
                     .child(
@@ -2457,13 +2385,13 @@ impl UModelApp {
                             .flex_row()
                             .items_center()
                             .gap(px(10.))
-                            .px(px(22.))
-                            .py(px(14.))
+                            .px(px(26.))
+                            .py(px(15.))
                             .border_b_1()
                             .border_color(theme::divider())
                             .child(
                                 div()
-                                    .size(px(34.))
+                                    .size(px(36.))
                                     .rounded(px(10.))
                                     .bg(linear_gradient(
                                         135.0,
@@ -2475,7 +2403,7 @@ impl UModelApp {
                                     .justify_center()
                                     .child(
                                         Label::new("U")
-                                            .text_size(px(17.))
+                                            .text_size(px(18.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme::accent_text()),
                                     ),
@@ -2490,14 +2418,14 @@ impl UModelApp {
                                             .font_weight(FontWeight::BOLD),
                                     )
                                     .child(
-                                        Label::new("Mount a game and choose what to explore")
+                                        Label::new("Wuthering Waves asset studio")
                                             .text_size(px(10.))
                                             .text_color(theme::text_tertiary()),
                                     ),
                             )
-                            .child(theme::pill("Rust · Unreal core", theme::info()))
+                            .child(theme::pill("Wuthering Waves", theme::info()))
                             .child(div().flex_1())
-                            .children((!welcome).then(|| {
+                            .children((!standalone).then(|| {
                                 ui_icon_button("startup-close", IconName::X, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.show_settings = false;
@@ -2509,24 +2437,20 @@ impl UModelApp {
                     )
                     .child(body)
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(22.))
-                            .py(px(6.))
-                            .border_t_1()
-                            .border_color(theme::divider())
-                            .child(
-                                Label::new(if loading {
-                                    "Scanning game files…".to_string()
-                                } else if !status.is_empty() {
-                                    status
-                                } else {
-                                    root
-                                })
-                                .text_size(px(9.5))
-                                .text_color(theme::text_muted())
-                                .truncate(),
-                            ),
+                        div().flex_shrink_0().px(px(26.)).py(px(5.)).child(
+                            Label::new(if loading {
+                                "Mounting the asset tree…".to_string()
+                            } else {
+                                format!(
+                                    "Ready · {} packages · {} AES keys",
+                                    theme::format_count(self.packages.len()),
+                                    keys
+                                )
+                            })
+                            .text_size(px(9.5))
+                            .text_color(theme::text_muted())
+                            .truncate(),
+                        ),
                     )
                     .child(footer)
                     .with_animation(
@@ -2925,7 +2849,7 @@ impl UModelApp {
             cx.notify();
             return;
         };
-        let Some(session) = self.session.take() else {
+        let Some(session) = self.take_session() else {
             return;
         };
         self.animation_loading = true;
@@ -2950,7 +2874,7 @@ impl UModelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.session = Some(session);
+                this.put_session(session);
                 this.animation_loading = false;
                 let mut infos = infos;
                 // Only full-body (non-additive) clips are complete animations.
@@ -3121,7 +3045,8 @@ impl UModelApp {
             .map(|anim| anim.additive)
             .unwrap_or(0);
         let mut locals = {
-            let Some(session) = self.session.as_ref() else {
+            let session_guard = self.session.lock().ok();
+            let Some(session) = session_guard.as_ref().and_then(|guard| guard.as_ref()) else {
                 return;
             };
             session.sample_animation(object_index as i32, anim_index as i32, self.animation_time)
@@ -3359,6 +3284,25 @@ fn load_config() -> Config {
             "window_w" => config.window_w = value.parse().unwrap_or(0.0),
             "window_h" => config.window_h = value.parse().unwrap_or(0.0),
             "window_maximized" => config.window_maximized = value == "1",
+            "favorite" => {
+                if let Some((kind, path)) = value.split_once('|') {
+                    let kind = if kind == "folder" {
+                        Some(FavoriteKind::Folder)
+                    } else if kind == "package" {
+                        Some(FavoriteKind::Package)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        if !path.is_empty() {
+                            config.favorites.push(Favorite {
+                                kind,
+                                path: path.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3375,7 +3319,7 @@ fn save_config(config: &Config) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let text = format!(
+    let mut text = format!(
         "game_id={}\ngame_name={}\nroot={}\npackage={}\nsearch={}\nformat={}\n\
 library_width={:.1}\ninspector_width={:.1}\nlibrary_collapsed={}\ninspector_collapsed={}\ntimeline_open={}\n\
 window_x={:.1}\nwindow_y={:.1}\nwindow_w={:.1}\nwindow_h={:.1}\nwindow_maximized={}\n",
@@ -3396,6 +3340,13 @@ window_x={:.1}\nwindow_y={:.1}\nwindow_w={:.1}\nwindow_h={:.1}\nwindow_maximized
         config.window_h,
         config.window_maximized as u8,
     );
+    for favorite in &config.favorites {
+        text.push_str(&format!(
+            "favorite={}|{}\n",
+            favorite.kind.as_str(),
+            favorite.path
+        ));
+    }
     if let Err(error) = std::fs::write(&path, text) {
         eprintln!("config save failed: {error}");
     }
@@ -3539,10 +3490,16 @@ fn load_default() -> LoadedState {
     } else {
         GAME_WUTHERING_WAVES
     };
-    load_workspace(&root, &package, &search, game_id)
+    load_workspace(&root, &package, &search, game_id, true)
 }
 
-fn load_workspace(root: &str, package: &str, _search: &str, game_id: i32) -> LoadedState {
+fn load_workspace(
+    root: &str,
+    package: &str,
+    _search: &str,
+    game_id: i32,
+    load_initial_package: bool,
+) -> LoadedState {
     let session = Session::new().expect("core session");
     // This build of the core targets Wuthering Waves. Never leave the global
     // game override at -1: the WuWa package path is not safe under the generic
@@ -3583,6 +3540,20 @@ fn load_workspace(root: &str, package: &str, _search: &str, game_id: i32) -> Loa
     // UI thread only swaps finished data structures in.
     let package_index = Arc::new(PackageIndex::build(&packages));
     let folder_tree = Arc::new(FolderTree::build(&packages));
+
+    if !load_initial_package {
+        let status = format!("{} packages", packages.len());
+        return LoadedState {
+            session,
+            packages,
+            package_index,
+            folder_tree,
+            selected_package: None,
+            objects: Vec::new(),
+            mesh_index: None,
+            status,
+        };
+    }
 
     println!("Loading {package}");
     if !session.load_package(&package) {
@@ -3717,49 +3688,6 @@ fn ui_badge(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
         )
 }
 
-fn ui_choice_box(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    width: f32,
-) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .h(px(32.))
-        .w(px(width))
-        .px(px(9.))
-        .rounded(px(6.))
-        .bg(theme::surface_soft())
-        .border_1()
-        .border_color(theme::border())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            Label::new(label)
-                .text_size(px(11.))
-                .text_color(if enabled {
-                    theme::text_secondary()
-                } else {
-                    theme::text_muted()
-                })
-                .truncate(),
-        )
-        .child(div().flex_1())
-        .child(
-            Icon::new(IconName::ChevronDown)
-                .size(px(11.))
-                .text_color(theme::text_muted()),
-        );
-    if enabled {
-        base.cursor_pointer()
-            .hover(|style| style.bg(theme::surface_hover()))
-    } else {
-        base
-    }
-}
-
 fn ui_check_row(
     id: &'static str,
     label: &'static str,
@@ -3825,6 +3753,28 @@ fn ui_section_title(id: &'static str, label: &'static str) -> impl IntoElement {
                 .text_size(px(9.))
                 .text_color(theme::text_muted()),
         )
+}
+
+fn ui_star_button(id: String, active: bool) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .size(px(18.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(if active {
+            theme::accent_warm()
+        } else {
+            theme::text_muted()
+        })
+        .hover(|style| {
+            style
+                .bg(theme::surface_hover())
+                .text_color(theme::accent_warm())
+        })
+        .child(Icon::new(IconName::Star).size(px(10.)))
 }
 
 fn ui_icon_button(id: &'static str, icon: IconName, active: bool) -> Stateful<Div> {
@@ -3954,6 +3904,106 @@ fn ui_empty(
 }
 
 impl UModelApp {
+    fn take_session(&self) -> Option<Session> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|mut session| session.take())
+    }
+
+    fn put_session(&self, session: Session) {
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = Some(session);
+        }
+    }
+
+    fn navigate_folder(&mut self, folder: Option<usize>, cx: &mut Context<Self>) {
+        if self.selected_folder == folder && !self.flat_view {
+            return;
+        }
+        self.selected_folder = folder;
+        self.flat_view = false;
+        self.browser_history.truncate(self.browser_history_pos + 1);
+        if self.browser_history.last().copied() != Some(folder) {
+            self.browser_history.push(folder);
+            self.browser_history_pos = self.browser_history.len() - 1;
+        }
+        *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
+        cx.notify();
+    }
+
+    fn browser_back(&mut self, cx: &mut Context<Self>) {
+        if self.browser_history_pos > 0 {
+            self.browser_history_pos -= 1;
+            self.selected_folder = self.browser_history[self.browser_history_pos];
+            self.flat_view = false;
+            *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
+            cx.notify();
+        }
+    }
+
+    fn browser_forward(&mut self, cx: &mut Context<Self>) {
+        if self.browser_history_pos + 1 < self.browser_history.len() {
+            self.browser_history_pos += 1;
+            self.selected_folder = self.browser_history[self.browser_history_pos];
+            self.flat_view = false;
+            *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
+            cx.notify();
+        }
+    }
+
+    fn browser_up(&mut self, cx: &mut Context<Self>) {
+        let parent = self
+            .selected_folder
+            .and_then(|folder| self.folder_tree.as_ref().map(|tree| (folder, tree)))
+            .map(|(folder, tree)| tree.nodes[folder].parent)
+            .flatten();
+        self.navigate_folder(parent, cx);
+    }
+
+    fn select_package_by_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .packages
+            .iter()
+            .position(|package| package.path == path)
+        {
+            self.browser_selected = Some(index);
+            let directory = directory_of(path);
+            let folder = self
+                .folder_tree
+                .as_ref()
+                .and_then(|tree| tree.nodes.iter().position(|node| node.path == directory));
+            if folder.is_some() {
+                self.selected_folder = folder;
+                self.flat_view = false;
+                *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
+            }
+        }
+        cx.notify();
+    }
+
+    fn is_favorite(&self, kind: FavoriteKind, path: &str) -> bool {
+        self.favorites
+            .iter()
+            .any(|favorite| favorite.kind == kind && favorite.path == path)
+    }
+
+    fn toggle_favorite(&mut self, kind: FavoriteKind, path: String, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .favorites
+            .iter()
+            .position(|favorite| favorite.kind == kind && favorite.path == path)
+        {
+            self.favorites.remove(index);
+            self.status = "Removed from pinned".to_string();
+        } else {
+            self.favorites.push(Favorite { kind, path });
+            self.status = "Pinned".to_string();
+        }
+        self.persist_config();
+        cx.notify();
+    }
+
     fn keys_total(&self) -> usize {
         self.keys.len() + usize::from(!self.main_key.is_empty())
     }
@@ -4016,6 +4066,135 @@ impl UModelApp {
         cx.notify();
     }
 
+    fn open_package_in_viewer(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.standalone || self.loading {
+            return;
+        }
+        if VIEWER_OPEN.load(Ordering::Relaxed) {
+            self.status = "Close the open model window before opening another".to_string();
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.take_session() else {
+            self.status = "Game session is still loading".to_string();
+            cx.notify();
+            return;
+        };
+        self.loading = true;
+        self.browser_selected = self
+            .packages
+            .iter()
+            .position(|package| package.path == path);
+        self.status = format!("Opening {}…", path.rsplit('/').next().unwrap_or(&path));
+        cx.notify();
+
+        let load_path = path.trim_start_matches('/').to_string();
+        cx.spawn(async move |this, cx| {
+            let (session, objects, error) = cx
+                .background_executor()
+                .spawn(async move {
+                    if !session.load_package(&load_path) {
+                        let error = session.last_error();
+                        return (session, Vec::new(), Some(error));
+                    }
+                    let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
+                    for index in 0..session.object_count() {
+                        objects.push((session.object_name(index), session.object_class(index)));
+                    }
+                    (session, objects, None)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.put_session(session);
+                this.loading = false;
+                match error {
+                    Some(error) => {
+                        this.status = format!("Open failed: {error}");
+                        cx.notify();
+                    }
+                    None => {
+                        if std::env::var("UMODEL_VIEW_DEBUG").is_ok() {
+                            eprintln!("viewer open: loaded {} objects", objects.len());
+                        }
+                        this.objects = objects;
+                        this.selected_package = Some(path.clone());
+                        this.package_name = path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&path)
+                            .trim_end_matches(".uasset")
+                            .to_string();
+                        this.status = format!("{} objects", this.objects.len());
+                        this.open_viewer_window(path, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_viewer_window(&mut self, package_path: String, cx: &mut Context<Self>) {
+        if VIEWER_OPEN.swap(true, Ordering::Relaxed) {
+            self.status = "A model window is already open".to_string();
+            cx.notify();
+            return;
+        }
+        let session = Arc::clone(&self.session);
+        let root = self.root_path.clone();
+        let game_id = self.game_id;
+        let title_name = package_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&package_path)
+            .trim_end_matches(".uasset")
+            .to_string();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(180.), px(100.)),
+                size(px(1280.), px(860.)),
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("{title_name} · UEViewer Viewer").into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(900.), px(640.))),
+            ..Default::default()
+        };
+        let init_root = root.clone();
+        let init_package = package_path.clone();
+        cx.open_window(options, move |window, cx| {
+            let init = ViewerInit {
+                session: Arc::clone(&session),
+                root: init_root.clone(),
+                package: init_package.clone(),
+                game_id,
+            };
+            let app = cx.new(|cx| UModelApp::new_viewer(window, cx, init).expect("viewer"));
+            app.update(cx, |app, cx| {
+                app.start_viewer(cx);
+                app.install_viewer_hooks(window, cx);
+            });
+            app
+        })
+        .detach_and_log_err(cx);
+        self.status = format!("Opened {title_name} in a viewer window");
+        cx.notify();
+    }
+
+    fn install_viewer_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let subscription = cx.observe_window_bounds(window, |this, _, cx| {
+            this.viewport_dirty = true;
+            cx.notify();
+        });
+        self._subscriptions.push(subscription);
+        window.on_window_should_close(cx, move |_, _| {
+            VIEWER_OPEN.store(false, Ordering::Relaxed);
+            true
+        });
+    }
+
     fn close_sheets(&mut self, cx: &mut Context<Self>) {
         self.show_package_picker = false;
         self.show_keys = false;
@@ -4029,7 +4208,7 @@ impl UModelApp {
         if self.scanning || self.loading {
             return;
         }
-        let Some(session) = self.session.take() else {
+        let Some(session) = self.take_session() else {
             return;
         };
         self.scanning = true;
@@ -4078,7 +4257,7 @@ impl UModelApp {
 
             let (session, ok, found) = scan.await;
             this.update(cx, |this, cx| {
-                this.session = Some(session);
+                this.put_session(session);
                 this.scanning = false;
                 this.scan_progress = None;
                 this.scan_done = this.scan_total;
@@ -4329,6 +4508,185 @@ impl UModelApp {
             .child(
                 ui_icon_button("top-settings", IconName::Settings, self.show_settings)
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_viewer_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mesh_label = self
+            .current_mesh
+            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
+            .unwrap_or_else(|| self.package_name.clone());
+        div()
+            .h(px(46.))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(9.))
+            .px(px(14.))
+            .border_b_1()
+            .border_color(theme::divider())
+            .bg(theme::surface())
+            .child(
+                div()
+                    .size(px(26.))
+                    .rounded(px(7.))
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(theme::accent(), 0.0),
+                        linear_color_stop(theme::accent_warm(), 1.0),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new("U")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_text()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Label::new(mesh_label)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate(),
+                    )
+                    .child(
+                        Label::new(self.package_name.clone())
+                            .text_size(px(9.))
+                            .text_color(theme::text_muted())
+                            .truncate(),
+                    ),
+            )
+            .child(theme::pill("Viewer", theme::accent()))
+            .child(div().flex_1())
+            .child(
+                ui_small_button(
+                    "viewer-tab-details",
+                    "Details",
+                    self.inspector_tab == InspectorTab::Objects,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_tab = InspectorTab::Objects;
+                    this.inspector_collapsed = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button(
+                    "viewer-tab-animation",
+                    "Animations",
+                    self.inspector_tab == InspectorTab::Animation,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_tab = InspectorTab::Animation;
+                    this.inspector_collapsed = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button(
+                    "viewer-tab-materials",
+                    "Materials",
+                    self.inspector_tab == InspectorTab::Materials,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_tab = InspectorTab::Materials;
+                    this.inspector_collapsed = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_icon_button(
+                    "viewer-toggle-inspector",
+                    IconName::PanelRight,
+                    !self.inspector_collapsed,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_collapsed = !this.inspector_collapsed;
+                    this.viewport_dirty = true;
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn render_viewer_workspace(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(self.render_viewport_panel(cx))
+            .children((!self.inspector_collapsed).then(|| {
+                div()
+                    .w(px(356.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(theme::divider())
+                    .child(self.render_inspector(cx))
+            }))
+            .into_any_element()
+    }
+
+    fn render_viewer_statusbar(&self) -> AnyElement {
+        let counts = format!(
+            "{} objects · {} animations · {} bones",
+            theme::format_count(self.objects.len()),
+            theme::format_count(self.animations.len()),
+            theme::format_count(self.bones.len())
+        );
+        let backend = if self.overlay_active {
+            if self.overlay_hidden() {
+                "GPU paused"
+            } else {
+                "GPU overlay"
+            }
+        } else {
+            "CPU readback"
+        };
+        div()
+            .h(px(theme::STATUS_H))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .border_t_1()
+            .border_color(theme::divider())
+            .bg(theme::bg())
+            .child(if self.loading {
+                Spinner::new()
+                    .color(theme::accent_warm())
+                    .into_any_element()
+            } else {
+                theme::dot(theme::success()).into_any_element()
+            })
+            .child(
+                Label::new(self.status.clone())
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .truncate(),
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(counts)
+                    .text_size(px(10.))
+                    .text_color(theme::text_muted()),
+            )
+            .child(theme::dot(theme::text_muted()))
+            .child(
+                Label::new(backend)
+                    .text_size(px(10.))
+                    .text_color(theme::text_muted()),
             )
             .into_any_element()
     }
@@ -4944,6 +5302,10 @@ impl UModelApp {
         bar.into_any_element()
     }
 
+    fn render_browser_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_package_picker(cx)
+    }
+
     fn render_package_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let packages = Rc::clone(&self.packages);
         let query = self.package_query_debounced.clone();
@@ -4985,6 +5347,13 @@ impl UModelApp {
             _ => "Root".to_string(),
         };
 
+        let pinned_packages: Rc<HashSet<String>> = Rc::new(
+            self.favorites
+                .iter()
+                .filter(|favorite| favorite.kind == FavoriteKind::Package)
+                .map(|favorite| favorite.path.clone())
+                .collect(),
+        );
         let results: AnyElement = if shown == 0 {
             ui_empty(
                 "browser-no-results",
@@ -4997,12 +5366,14 @@ impl UModelApp {
             let list_packages = Rc::clone(&packages);
             let list_filter = filtered.clone();
             let list_current = current_package.clone();
+            let list_pinned = Rc::clone(&pinned_packages);
             let list_entity = entity.clone();
             let list_selected = browser_selected;
             uniform_list("package-browser-results", shown, move |range, _, _| {
                 let packages = Rc::clone(&list_packages);
                 let filter = list_filter.clone();
                 let current = list_current.clone();
+                let pinned_paths = Rc::clone(&list_pinned);
                 let entity = list_entity.clone();
                 range
                     .map(|row| {
@@ -5012,8 +5383,11 @@ impl UModelApp {
                         let is_selected = list_selected == Some(index);
                         let name = package.name.clone();
                         let path = package.path.clone();
+                        let is_pinned = pinned_paths.contains(&path);
                         let meta = package.meta;
                         let entity = entity.clone();
+                        let star_entity = entity.clone();
+                        let star_path = path.clone();
                         div()
                             .id(SharedString::from(format!("browser-package-{index}")))
                             .w_full()
@@ -5080,6 +5454,22 @@ impl UModelApp {
                                         .text_color(theme::text_tertiary()),
                                 ),
                             )
+                            .child(
+                                ui_star_button(format!("browser-pin-{index}"), is_pinned).on_click(
+                                    move |_, _, app: &mut App| {
+                                        app.stop_propagation();
+                                        let entity = star_entity.clone();
+                                        let path = star_path.clone();
+                                        entity.update(app, move |this, cx| {
+                                            this.toggle_favorite(
+                                                FavoriteKind::Package,
+                                                path.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            )
                             .on_click(move |event: &ClickEvent, _, app: &mut App| {
                                 let double = event.click_count() >= 2;
                                 let entity = entity.clone();
@@ -5087,9 +5477,7 @@ impl UModelApp {
                                 entity.update(app, move |this, cx| {
                                     this.browser_selected = Some(index);
                                     if double {
-                                        this.load_package(path.clone(), cx);
-                                        this.show_package_picker = false;
-                                        this.viewport_dirty = true;
+                                        this.open_package_in_viewer(path.clone(), cx);
                                     }
                                     cx.notify();
                                 });
@@ -5103,6 +5491,13 @@ impl UModelApp {
             .into_any_element()
         };
 
+        let pinned_folders: Rc<HashSet<String>> = Rc::new(
+            self.favorites
+                .iter()
+                .filter(|favorite| favorite.kind == FavoriteKind::Folder)
+                .map(|favorite| favorite.path.clone())
+                .collect(),
+        );
         let folder_list: AnyElement = if flat_view {
             div().into_any_element()
         } else {
@@ -5111,10 +5506,12 @@ impl UModelApp {
             let selected = selected_folder;
             let expanded_set = expanded.clone();
             let folder_entity = entity.clone();
+            let folder_pinned = Rc::clone(&pinned_folders);
             uniform_list("package-browser-folders", rows.len(), move |range, _, _| {
                 let tree = tree.clone();
                 let rows = rows.clone();
                 let expanded = expanded_set.clone();
+                let pinned_paths = Rc::clone(&folder_pinned);
                 let entity = folder_entity.clone();
                 range
                     .map(|row| {
@@ -5134,9 +5531,16 @@ impl UModelApp {
                             .as_ref()
                             .map(|tree| tree.nodes[node].count)
                             .unwrap_or(0);
+                        let folder_path = tree
+                            .as_ref()
+                            .map(|tree| tree.nodes[node].path.clone())
+                            .unwrap_or_default();
+                        let is_pinned = pinned_paths.contains(&folder_path);
                         let toggle_node = node;
                         let entity_child = entity.clone();
                         let entity_row = entity.clone();
+                        let star_entity = entity.clone();
+                        let star_path = folder_path.clone();
                         div()
                             .id(SharedString::from(format!("browser-folder-{node}")))
                             .h(px(24.))
@@ -5201,14 +5605,25 @@ impl UModelApp {
                                     .child(Label::new(name).text_size(px(10.5)).truncate()),
                             )
                             .child(theme::count_chip(count))
+                            .child(
+                                ui_star_button(format!("browser-folder-pin-{node}"), is_pinned)
+                                    .on_click(move |_, _, app: &mut App| {
+                                        app.stop_propagation();
+                                        let entity = star_entity.clone();
+                                        let path = star_path.clone();
+                                        entity.update(app, move |this, cx| {
+                                            this.toggle_favorite(
+                                                FavoriteKind::Folder,
+                                                path.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
                             .on_click(move |_, _, app: &mut App| {
                                 let entity = entity_row.clone();
                                 entity.update(app, move |this, cx| {
-                                    this.selected_folder = Some(node);
-                                    this.flat_view = false;
-                                    *this.package_filter_cache.borrow_mut() =
-                                        PackageFilterCache::default();
-                                    cx.notify();
+                                    this.navigate_folder(Some(node), cx);
                                 });
                             })
                             .into_any_element()
@@ -5257,15 +5672,92 @@ impl UModelApp {
                 )
                 .child(theme::count_chip(total))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_folder = None;
-                    this.flat_view = false;
-                    *this.package_filter_cache.borrow_mut() = PackageFilterCache::default();
-                    cx.notify();
+                    this.navigate_folder(None, cx);
                 }))
         };
 
+        let favorites = self.favorites.clone();
+        let favorite_entity = entity.clone();
+        let favorite_rows: Vec<AnyElement> = favorites
+            .iter()
+            .enumerate()
+            .map(|(position, favorite)| {
+                let path = favorite.path.clone();
+                let name = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&path)
+                    .trim_end_matches(".uasset")
+                    .to_string();
+                let is_folder = favorite.kind == FavoriteKind::Folder;
+                let row_entity = favorite_entity.clone();
+                let remove_entity = favorite_entity.clone();
+                let remove_path = path.clone();
+                let remove_kind = favorite.kind;
+                let row_path = path.clone();
+                div()
+                    .id(SharedString::from(format!("browser-favorite-{position}")))
+                    .h(px(24.))
+                    .w_full()
+                    .px(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hover()))
+                    .child(
+                        Icon::new(if is_folder {
+                            IconName::Folder
+                        } else {
+                            IconName::Package
+                        })
+                        .size(px(11.))
+                        .text_color(theme::accent_warm()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(name).text_size(px(10.)).truncate()),
+                    )
+                    .child(
+                        ui_star_button(format!("browser-favorite-pin-{position}"), true).on_click(
+                            move |_, _, app: &mut App| {
+                                app.stop_propagation();
+                                let entity = remove_entity.clone();
+                                let path = remove_path.clone();
+                                entity.update(app, move |this, cx| {
+                                    this.toggle_favorite(remove_kind, path.clone(), cx);
+                                });
+                            },
+                        ),
+                    )
+                    .on_click(move |event: &ClickEvent, _, app: &mut App| {
+                        let double = event.click_count() >= 2;
+                        let entity = row_entity.clone();
+                        let path = row_path.clone();
+                        entity.update(app, move |this, cx| {
+                            if is_folder {
+                                let folder = this.folder_tree.as_ref().and_then(|tree| {
+                                    tree.nodes.iter().position(|node| node.path == path)
+                                });
+                                this.navigate_folder(folder, cx);
+                            } else {
+                                this.select_package_by_path(&path, cx);
+                                if double {
+                                    this.open_package_in_viewer(path.clone(), cx);
+                                }
+                            }
+                        });
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
         let folder_panel = div()
-            .w(px(286.))
+            .w(px(280.))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -5281,7 +5773,44 @@ impl UModelApp {
                     .items_center()
                     .justify_between()
                     .child(
-                        Label::new("FOLDER NAVIGATION")
+                        Label::new("PINNED")
+                            .text_size(px(8.5))
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(theme::count_chip(favorites.len())),
+            )
+            .child(
+                div()
+                    .max_h(px(156.))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(if favorite_rows.is_empty() {
+                        vec![
+                            div()
+                                .px(px(6.))
+                                .py(px(4.))
+                                .child(
+                                    Label::new("Pin packages and folders with the star.")
+                                        .text_size(px(9.))
+                                        .text_color(theme::text_muted()),
+                                )
+                                .into_any_element(),
+                        ]
+                    } else {
+                        favorite_rows
+                    }),
+            )
+            .child(theme::divider_line())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new("FOLDERS")
                             .text_size(px(8.5))
                             .text_color(theme::text_muted()),
                     )
@@ -5344,11 +5873,7 @@ impl UModelApp {
                     .child(
                         ui_small_button("browser-root-button", "Root", selected_folder.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_folder = None;
-                                this.flat_view = false;
-                                *this.package_filter_cache.borrow_mut() =
-                                    PackageFilterCache::default();
-                                cx.notify();
+                                this.navigate_folder(None, cx);
                             })),
                     ),
             )
@@ -5529,43 +6054,391 @@ impl UModelApp {
             .and_then(|index| packages.get(index))
             .map(|package| package.path.clone())
             .or_else(|| current_package.clone());
+        let details_pane: AnyElement = {
+            let selected_package = browser_selected
+                .and_then(|index| packages.get(index).map(|package| (index, package.clone())));
+            if let Some((index, package)) = selected_package {
+                let is_pinned = self.is_favorite(FavoriteKind::Package, &package.path);
+                let path = package.path.clone();
+                let open_path = package.path.clone();
+                let title = package.name.trim_end_matches(".uasset").to_string();
+                div()
+                    .w(px(300.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(14.))
+                    .border_l_1()
+                    .border_color(theme::divider())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("browser-detail-{index}")))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(10.))
+                            .child(
+                                div()
+                                    .size(px(72.))
+                                    .rounded(px(12.))
+                                    .bg(theme::surface_soft())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Package)
+                                            .size(px(30.))
+                                            .text_color(theme::accent()),
+                                    ),
+                            )
+                            .child(
+                                Label::new(title)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(package.name.clone())
+                                    .text_size(px(9.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    )
+                    .child(theme::divider_line())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(ui_stat_row(
+                                "browser-detail-path",
+                                "Path",
+                                package.path.clone(),
+                            ))
+                            .child(ui_stat_row(
+                                "browser-detail-type",
+                                "Type",
+                                if package.name.ends_with(".uasset") {
+                                    "Unreal package"
+                                } else {
+                                    "Package"
+                                }
+                                .to_string(),
+                            ))
+                            .child(ui_stat_row(
+                                "browser-detail-size",
+                                "Size",
+                                format_bytes(package.meta.size),
+                            ))
+                            .child(ui_stat_row(
+                                "browser-detail-meshes",
+                                "Meshes",
+                                format!(
+                                    "{} skeletal · {} static",
+                                    package.meta.skeletal, package.meta.stat
+                                ),
+                            ))
+                            .child(ui_stat_row(
+                                "browser-detail-animations",
+                                "Animations",
+                                package.meta.animations.to_string(),
+                            ))
+                            .child(ui_stat_row(
+                                "browser-detail-textures",
+                                "Textures",
+                                package.meta.textures.to_string(),
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                ui_star_button("browser-detail-pin".to_string(), is_pinned)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_favorite(
+                                            FavoriteKind::Package,
+                                            path.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                ui_button(
+                                    "browser-detail-open",
+                                    "Open model",
+                                    true,
+                                    Some(IconName::Box),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_package_in_viewer(open_path.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .into_any_element()
+            } else if let Some(folder) = selected_folder.and_then(|folder| {
+                folder_tree
+                    .as_ref()
+                    .and_then(|tree| tree.nodes.get(folder).map(|node| (folder, node.clone())))
+            }) {
+                let (folder, node) = folder;
+                let is_pinned = self.is_favorite(FavoriteKind::Folder, &node.path);
+                let path = node.path.clone();
+                div()
+                    .w(px(300.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(14.))
+                    .border_l_1()
+                    .border_color(theme::divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(10.))
+                            .child(
+                                div()
+                                    .size(px(64.))
+                                    .rounded(px(12.))
+                                    .bg(theme::surface_soft())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::FolderOpen)
+                                            .size(px(28.))
+                                            .text_color(theme::accent_warm()),
+                                    ),
+                            )
+                            .child(
+                                Label::new(if node.name.is_empty() {
+                                    "Root".to_string()
+                                } else {
+                                    node.name.clone()
+                                })
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(theme::count_chip(node.count)),
+                    )
+                    .child(theme::divider_line())
+                    .child(ui_stat_row(
+                        "browser-detail-folder-path",
+                        "Path",
+                        if node.path.is_empty() {
+                            "Root".to_string()
+                        } else {
+                            node.path.clone()
+                        },
+                    ))
+                    .child(ui_stat_row(
+                        "browser-detail-folder-count",
+                        "Packages",
+                        theme::format_count(node.count),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                ui_star_button(
+                                    format!("browser-detail-folder-pin-{folder}"),
+                                    is_pinned,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_favorite(
+                                            FavoriteKind::Folder,
+                                            path.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button("browser-detail-root", "Open root", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_folder(None, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(300.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .p(px(16.))
+                    .border_l_1()
+                    .border_color(theme::divider())
+                    .child(ui_empty(
+                        "browser-details-empty",
+                        IconName::FileBox,
+                        "Select a package",
+                        "Details and pinned actions appear here.",
+                    ))
+                    .into_any_element()
+            }
+        };
+
         let header = div()
+            .h(px(52.))
             .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .px(px(14.))
-            .py(px(10.))
+            .gap(px(7.))
+            .px(px(12.))
             .border_b_1()
             .border_color(theme::divider())
+            .bg(theme::surface())
             .child(
-                Icon::new(IconName::Boxes)
-                    .size(px(16.))
-                    .text_color(theme::accent()),
+                div()
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(theme::accent(), 0.0),
+                        linear_color_stop(theme::accent_warm(), 1.0),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new("U")
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_text()),
+                    ),
             )
             .child(
-                Label::new("Package Browser")
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::BOLD),
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Label::new("UEViewer")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        Label::new("Package Explorer")
+                            .text_size(px(8.5))
+                            .text_color(theme::text_muted()),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(22.)).bg(theme::divider()))
+            .child(
+                ui_icon_button("browser-back", IconName::ArrowLeft, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.browser_back(cx))),
+            )
+            .child(
+                ui_icon_button("browser-forward", IconName::ArrowRight, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.browser_forward(cx))),
+            )
+            .child(
+                ui_icon_button("browser-up", IconName::ArrowUp, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.browser_up(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .bg(theme::surface_soft())
+                    .border_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(IconName::House)
+                            .size(px(11.))
+                            .text_color(theme::text_tertiary()),
+                    )
+                    .child(
+                        div()
+                            .id("browser-breadcrumb-home")
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme::text()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_folder(None, cx);
+                            }))
+                            .child(
+                                Label::new("Root")
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_secondary()),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(10.))
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(if location == "Root" {
+                                "All packages".to_string()
+                            } else {
+                                location.clone()
+                            })
+                            .text_size(px(10.5))
+                            .text_color(theme::text())
+                            .truncate(),
+                        ),
+                    )
+                    .child(theme::count_chip(shown)),
+            )
+            .child(
+                ui_icon_button(
+                    "browser-details-toggle",
+                    if self.show_browser_details {
+                        IconName::PanelRight
+                    } else {
+                        IconName::PanelRightClose
+                    },
+                    self.show_browser_details,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_browser_details = !this.show_browser_details;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_icon_button("browser-settings", IconName::Settings, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .child(theme::pill(
                 format!("{} packages", theme::format_count(total)),
                 theme::accent(),
             ))
-            .child(div().flex_1())
             .child(
                 Label::new(format!(
                     "{} / {}",
                     theme::format_count(shown),
                     theme::format_count(total)
                 ))
-                .text_size(px(10.))
+                .text_size(px(9.5))
                 .text_color(theme::text_muted()),
-            )
-            .child(
-                ui_icon_button("browser-close", IconName::X, false)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
             );
 
         let toolbar = div()
@@ -5599,6 +6472,36 @@ impl UModelApp {
                     *this.package_filter_cache.borrow_mut() = PackageFilterCache::default();
                     cx.notify();
                 })),
+            )
+            .child(
+                ui_small_button("browser-pin-folder", "Pin folder", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let path = this.selected_folder.and_then(|folder| {
+                            this.folder_tree
+                                .as_ref()
+                                .and_then(|tree| tree.nodes.get(folder))
+                                .map(|node| node.path.clone())
+                        });
+                        if let Some(path) = path {
+                            if !path.is_empty() {
+                                this.toggle_favorite(FavoriteKind::Folder, path, cx);
+                            }
+                        }
+                    },
+                )),
+            )
+            .child(
+                ui_small_button("browser-open-folder", "Open selected", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(index) = this.browser_selected {
+                            if let Some(path) =
+                                this.packages.get(index).map(|package| package.path.clone())
+                            {
+                                this.open_package_in_viewer(path, cx);
+                            }
+                        }
+                    }),
+                ),
             )
             .child(div().flex_1())
             .child(
@@ -5782,57 +6685,48 @@ impl UModelApp {
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx)))
             }))
             .child(
-                ui_button("browser-open", "Open package", true, Some(IconName::Box)).on_click(
+                ui_button("browser-open", "Open model", true, Some(IconName::Box)).on_click(
                     cx.listener(move |this, _, _, cx| {
                         if let Some(path) = selected_path.clone() {
-                            this.load_package(path, cx);
-                            this.show_package_picker = false;
-                            this.viewport_dirty = true;
+                            this.open_package_in_viewer(path, cx);
                         }
                         cx.notify();
                     }),
                 ),
             )
-            .child(
-                ui_button("browser-cancel", "Close", false, None)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
-            );
+            .child(theme::pill(
+                format!("Pinned {}", self.favorites.len()),
+                theme::accent_warm(),
+            ));
 
         div()
-            .absolute()
-            .inset_0()
+            .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x050608B8))
+            .flex_col()
+            .bg(linear_gradient(
+                160.0,
+                linear_color_stop(theme::window_top(), 0.0),
+                linear_color_stop(theme::window_bottom(), 1.0),
+            ))
+            .child(header)
+            .child(toolbar)
+            .child(categories)
+            .child(theme::divider_line())
             .child(
-                theme::panel()
-                    .w(px(1180.))
-                    .max_w(relative(0.96))
-                    .h(px(780.))
-                    .max_h(relative(0.95))
+                div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .child(header)
-                    .child(toolbar)
-                    .child(categories)
-                    .child(theme::divider_line())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_row()
-                            .children((!flat_view).then(|| folder_panel))
-                            .child(table),
-                    )
-                    .child(footer)
-                    .with_animation(
-                        "package-browser",
-                        Animation::new(Duration::from_millis(150))
-                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
-                        |this, delta| this.opacity(delta),
-                    ),
+                    .flex_row()
+                    .children((!flat_view).then(|| folder_panel))
+                    .child(table)
+                    .children((!flat_view && self.show_browser_details).then(|| details_pane)),
+            )
+            .child(footer)
+            .with_animation(
+                "package-browser-page",
+                Animation::new(Duration::from_millis(150)).with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                |this, delta| this.opacity(delta),
             )
             .into_any_element()
     }
@@ -7556,10 +8450,6 @@ impl Render for UModelApp {
             });
         }
 
-        let topbar = self.render_topbar(cx);
-        let workspace = self.render_workspace(cx);
-        let statusbar = self.render_statusbar();
-
         let mut root = div()
             .relative()
             .size_full()
@@ -7570,17 +8460,13 @@ impl Render for UModelApp {
                 linear_color_stop(theme::window_top(), 0.0),
                 linear_color_stop(theme::window_bottom(), 1.0),
             ))
-            .text_color(theme::text())
-            .child(topbar)
-            .child(workspace)
-            .child(statusbar);
+            .text_color(theme::text());
 
-        if self.welcome_visible() {
-            root = root.child(self.render_startup_options(cx));
-        } else {
-            if self.show_package_picker {
-                root = root.child(self.render_package_picker(cx));
-            }
+        if self.standalone {
+            root = root
+                .child(self.render_viewer_topbar(cx))
+                .child(self.render_viewer_workspace(cx))
+                .child(self.render_viewer_statusbar());
             if self.show_keys {
                 root = root.child(self.render_keys_sheet(cx));
             }
@@ -7589,6 +8475,19 @@ impl Render for UModelApp {
             }
             if self.show_settings {
                 root = root.child(self.render_startup_options(cx));
+            }
+        } else if self.startup_visible {
+            root = root.child(self.render_startup_options(cx));
+        } else {
+            root = root.child(self.render_browser_page(cx));
+            if self.show_settings {
+                root = root.child(self.render_startup_options(cx));
+            }
+            if self.show_keys {
+                root = root.child(self.render_keys_sheet(cx));
+            }
+            if self.show_export {
+                root = root.child(self.render_export_drawer(cx));
             }
         }
         root
@@ -7644,7 +8543,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("UEViewer · Unreal Asset Studio".into()),
+                        title: Some("UEViewer · Package Explorer".into()),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(1100.), px(720.))),
