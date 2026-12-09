@@ -118,18 +118,24 @@ Override them with:
   row or the details pane to pin it; the star removes it again. Pinned folders
   jump straight to that folder, pinned packages select the package (double-click
   opens its viewer).
-- Three view modes:
+- Three view modes, with **Explorer** as the default:
   - **Flat**: every package in one list, sidebar hidden.
   - **All in folder**: packages in the selected folder plus its subfolders.
   - **Explorer**: file-manager behavior. The middle pane lists child folders
     and direct packages; double-click a folder to enter it, use back/forward/up
     and the breadcrumb, and the left tree mirrors the current folder.
-- Folder tree: recursive counts, Expand/Collapse and Root. Folder selections
-  use a binary-searched path slice.
+- Every breadcrumb segment is clickable: from `Game/Aki/Character/Role` you
+  can click `Aki` to jump back to `Game/Aki`.
+- The layout toggles between **Details** and **Grid**. Ctrl+scroll zooms the
+  grid tiles or the detail row density, and the grid adapts its column count
+  to the available width.
+- The sidebar, package area and details pane are all draggable splitters;
+  the viewer viewport/inspector splitter is draggable too.
 - Table: Package Name, **Skel / Stat / Anim / Tex**, Size in Flat and folder
   modes; Name / Type / Size in Explorer. Click a heading to sort, again to
   reverse. Category chips (All / Characters / Weapons / Environment / Effects /
-  UI / Audio) combine with folder + text filters.
+  UI / Audio) combine with folder + text filters. Layout and mode changes fade
+  briefly for feedback.
 - Details pane: package path, type, size, mesh/animation/texture counts and
   pin/open actions. The header breadcrumb follows the selected folder.
 - **Scan all / Rescan** runs the core package scan on a background thread with
@@ -193,8 +199,10 @@ Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
   `materials`), `UMODEL_START_SHEET` (`packages`, `keys`, `export`),
   `UMODEL_SEARCH_DEBUG` (filter timings on stderr) and `UMODEL_SCAN_DEBUG`
   (scan start/finish); `UMODEL_FOLDER=<path>` opens the explorer in a
-  specific folder, `UMODEL_BROWSER_MODE=flat|explorer` starts in a specific
-  view mode, and `UMODEL_VIEW_DEBUG=1` logs viewer object counts.
+  specific folder, `UMODEL_BROWSER_MODE=flat|folder|explorer` starts in a
+  specific view mode, `UMODEL_BROWSER_LAYOUT=grid` starts in grid layout,
+  `UMODEL_BROWSER_ZOOM=1.25` sets the initial tile/row zoom, and
+  `UMODEL_VIEW_DEBUG=1` logs viewer object counts.
 
 ### Next
 

@@ -192,6 +192,12 @@ enum BrowserMode {
     Explorer,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BrowserLayout {
+    Details,
+    Grid,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackageSort {
     Name,
@@ -207,6 +213,31 @@ enum PackageSort {
 enum BrowserRow {
     Folder(usize),
     Package(usize),
+}
+
+#[derive(Clone)]
+enum GridSource {
+    All(usize),
+    Indices(Rc<Vec<usize>>),
+    Rows(Rc<Vec<BrowserRow>>),
+}
+
+impl GridSource {
+    fn len(&self) -> usize {
+        match self {
+            GridSource::All(count) => *count,
+            GridSource::Indices(indices) => indices.len(),
+            GridSource::Rows(rows) => rows.len(),
+        }
+    }
+
+    fn item(&self, index: usize) -> BrowserRow {
+        match self {
+            GridSource::All(_) => BrowserRow::Package(index),
+            GridSource::Indices(indices) => BrowserRow::Package(indices[index]),
+            GridSource::Rows(rows) => rows[index],
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -611,6 +642,9 @@ struct UModelApp {
     expanded_folders: HashSet<usize>,
     selected_folder: Option<usize>,
     browser_mode: BrowserMode,
+    browser_layout: BrowserLayout,
+    browser_zoom: f32,
+    browser_grid_width: Rc<RefCell<f32>>,
     browser_folder_highlight: Option<usize>,
     package_sort: PackageSort,
     package_sort_ascending: bool,
@@ -677,6 +711,7 @@ struct UModelApp {
     export_message: Option<(String, bool)>,
     exporting: bool,
     workspace_state: Entity<ResizableState>,
+    viewer_state: Entity<ResizableState>,
     library_width: f32,
     inspector_width: f32,
     library_collapsed: bool,
@@ -830,9 +865,19 @@ impl UModelApp {
         };
         let browser_mode = match std::env::var("UMODEL_BROWSER_MODE").as_deref() {
             Ok("flat") => BrowserMode::Flat,
-            Ok("explorer") => BrowserMode::Explorer,
-            _ => BrowserMode::FolderRecursive,
+            Ok("folder") => BrowserMode::FolderRecursive,
+            _ => BrowserMode::Explorer,
         };
+        let browser_layout = if std::env::var("UMODEL_BROWSER_LAYOUT").as_deref() == Ok("grid") {
+            BrowserLayout::Grid
+        } else {
+            BrowserLayout::Details
+        };
+        let browser_zoom = std::env::var("UMODEL_BROWSER_ZOOM")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.65, 1.8);
         let library_collapsed = config.library_collapsed;
         let inspector_collapsed = config.inspector_collapsed;
         let timeline_open = config.timeline_open;
@@ -859,6 +904,7 @@ impl UModelApp {
                 .default_value(export_dir.clone())
         });
         let workspace_state = cx.new(|_| ResizableState::default());
+        let viewer_state = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -934,6 +980,9 @@ impl UModelApp {
             expanded_folders: HashSet::new(),
             selected_folder: None,
             browser_mode,
+            browser_layout,
+            browser_zoom,
+            browser_grid_width: Rc::new(RefCell::new(800.0)),
             browser_folder_highlight: None,
             package_sort: PackageSort::Name,
             package_sort_ascending: true,
@@ -1009,6 +1058,7 @@ impl UModelApp {
             export_message: None,
             exporting: false,
             workspace_state,
+            viewer_state,
             library_width,
             inspector_width,
             library_collapsed,
@@ -4752,21 +4802,25 @@ impl UModelApp {
     }
 
     fn render_viewer_workspace(&self, cx: &mut Context<Self>) -> AnyElement {
+        let group = h_resizable("viewer-workspace")
+            .with_state(&self.viewer_state)
+            .child(
+                resizable_panel()
+                    .size_range(px(400.)..px(100000.))
+                    .child(self.render_viewport_panel(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .visible(!self.inspector_collapsed)
+                    .size(px(self.inspector_width.max(330.)))
+                    .size_range(px(330.)..px(620.))
+                    .child(self.render_inspector(cx)),
+            );
         div()
             .flex_1()
             .min_h_0()
             .flex()
-            .flex_row()
-            .child(self.render_viewport_panel(cx))
-            .children((!self.inspector_collapsed).then(|| {
-                div()
-                    .w(px(356.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_color(theme::divider())
-                    .child(self.render_inspector(cx))
-            }))
+            .child(group)
             .into_any_element()
     }
 
@@ -5405,6 +5459,9 @@ impl UModelApp {
         let expanded = self.expanded_folders.clone();
         let selected_folder = self.selected_folder;
         let mode = self.browser_mode;
+        let layout = self.browser_layout;
+        let zoom = self.browser_zoom;
+        let row_height = (28.0 * zoom).clamp(22.0, 42.0);
         let flat_view = mode == BrowserMode::Flat;
         let explorer = mode == BrowserMode::Explorer;
         let folder_highlight = self.browser_folder_highlight;
@@ -5453,6 +5510,91 @@ impl UModelApp {
             _ => "Root".to_string(),
         };
 
+        let breadcrumb_segments: Vec<(String, Option<usize>)> =
+            if !flat_view && selected_folder.is_some() {
+                folder_tree
+                    .as_ref()
+                    .and_then(|tree| selected_folder.map(|index| (tree, index)))
+                    .map(|(tree, index)| {
+                        let path = tree.nodes[index].path.clone();
+                        let mut full = String::new();
+                        let mut segments = Vec::new();
+                        for part in path.split('/').filter(|part| !part.is_empty()) {
+                            if !full.is_empty() {
+                                full.push('/');
+                            }
+                            full.push_str(part);
+                            let node = tree.nodes.iter().position(|node| node.path == full);
+                            segments.push((part.to_string(), node));
+                        }
+                        segments
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        let crumb_elements: Vec<AnyElement> = if breadcrumb_segments.is_empty() {
+            vec![
+                div()
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(10.))
+                            .text_color(theme::text_muted()),
+                    )
+                    .into_any_element(),
+                div()
+                    .min_w_0()
+                    .child(
+                        Label::new(location.clone())
+                            .text_size(px(10.5))
+                            .text_color(theme::text())
+                            .truncate(),
+                    )
+                    .into_any_element(),
+            ]
+        } else {
+            breadcrumb_segments
+                .iter()
+                .enumerate()
+                .map(|(index, (name, node))| {
+                    let node = *node;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(px(10.))
+                                .text_color(theme::text_muted()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-crumb-{index}")))
+                                .max_w(px(150.))
+                                .px(px(3.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::surface_hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.navigate_folder(node, cx);
+                                }))
+                                .child(
+                                    Label::new(name.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(if index + 1 == breadcrumb_segments.len() {
+                                            theme::text()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .truncate(),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
         let pinned_packages: Rc<HashSet<String>> = Rc::new(
             self.favorites
                 .iter()
@@ -5471,7 +5613,206 @@ impl UModelApp {
         } else {
             None
         };
-        let results: AnyElement = if let Some(rows) = explorer_rows {
+        let grid_items: Option<GridSource> = if layout == BrowserLayout::Grid {
+            if let Some(rows) = &explorer_rows {
+                Some(GridSource::Rows(Rc::clone(rows)))
+            } else if let Some(matching) = &filtered {
+                Some(GridSource::Indices(Rc::clone(matching)))
+            } else {
+                Some(GridSource::All(shown))
+            }
+        } else {
+            None
+        };
+
+        let results: AnyElement = if let Some(items) = grid_items {
+            let grid_width = *self.browser_grid_width.borrow();
+            let tile_width = (118.0 * zoom).clamp(78.0, 200.0);
+            let tile_height = (96.0 * zoom).clamp(76.0, 150.0);
+            let columns = (((grid_width + 8.0) / (tile_width + 8.0)).floor() as usize).max(1);
+            let row_count = (items.len() + columns - 1) / columns;
+            if items.len() == 0 {
+                ui_empty(
+                    "browser-grid-empty",
+                    IconName::FolderOpen,
+                    "Nothing here",
+                    "",
+                )
+                .into_any_element()
+            } else {
+                let grid_tree = folder_tree.clone();
+                let grid_packages = Rc::clone(&packages);
+                let grid_selected = browser_selected;
+                let grid_current = current_package.clone();
+                let grid_highlight = folder_highlight;
+                let grid_entity = entity.clone();
+                let items_for_rows = items.clone();
+                uniform_list("browser-grid", row_count, move |range, _, _| {
+                    let tree = grid_tree.clone();
+                    let packages = Rc::clone(&grid_packages);
+                    let items = items_for_rows.clone();
+                    let current = grid_current.clone();
+                    let entity = grid_entity.clone();
+                    range
+                        .map(|row| {
+                            let start = row * columns;
+                            let end = (start + columns).min(items.len());
+                            let entity = entity.clone();
+                            div()
+                                .h(px(tile_height + 8.0))
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
+                                .children((start..end).map(|item_index| {
+                                    let entity = entity.clone();
+                                    match items.item(item_index) {
+                                        BrowserRow::Folder(node) => {
+                                            let (name, count) = tree
+                                                .as_ref()
+                                                .and_then(|tree| tree.nodes.get(node))
+                                                .map(|folder| (folder.name.clone(), folder.count))
+                                                .unwrap_or_default();
+                                            let is_highlighted = grid_highlight == Some(node);
+                                            let entity = entity.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "browser-grid-folder-{node}"
+                                                )))
+                                                .w(px(tile_width))
+                                                .h(px(tile_height))
+                                                .rounded(px(7.))
+                                                .bg(if is_highlighted {
+                                                    theme::selection()
+                                                } else {
+                                                    theme::surface_soft()
+                                                })
+                                                .border_1()
+                                                .border_color(theme::border())
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(theme::surface_hover()))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    Icon::new(IconName::Folder)
+                                                        .size(px(26.))
+                                                        .text_color(theme::accent_warm()),
+                                                )
+                                                .child(div().w_full().px(px(6.)).child(
+                                                    Label::new(name).text_size(px(10.5)).truncate(),
+                                                ))
+                                                .child(
+                                                    Label::new(format!(
+                                                        "{} pkgs",
+                                                        theme::format_count(count)
+                                                    ))
+                                                    .text_size(px(9.))
+                                                    .text_color(theme::text_muted()),
+                                                )
+                                                .on_click(
+                                                    move |event: &ClickEvent, _, app: &mut App| {
+                                                        let double = event.click_count() >= 2;
+                                                        let entity = entity.clone();
+                                                        entity.update(app, move |this, cx| {
+                                                            if double {
+                                                                this.navigate_folder(
+                                                                    Some(node),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                this.browser_folder_highlight =
+                                                                    Some(node);
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        }
+                                        BrowserRow::Package(index) => {
+                                            let package = &packages[index];
+                                            let is_current =
+                                                current.as_deref() == Some(package.path.as_str());
+                                            let is_selected = grid_selected == Some(index);
+                                            let name = package.name.clone();
+                                            let path = package.path.clone();
+                                            let size = format_bytes(package.meta.size);
+                                            let entity = entity.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "browser-grid-package-{index}"
+                                                )))
+                                                .w(px(tile_width))
+                                                .h(px(tile_height))
+                                                .rounded(px(7.))
+                                                .bg(if is_selected || is_current {
+                                                    theme::selection()
+                                                } else {
+                                                    theme::surface_soft()
+                                                })
+                                                .border_1()
+                                                .border_color(if is_current {
+                                                    theme::selection_border()
+                                                } else {
+                                                    theme::border()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(theme::surface_hover()))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    Icon::new(IconName::Package)
+                                                        .size(px(26.))
+                                                        .text_color(if is_current {
+                                                            theme::accent()
+                                                        } else {
+                                                            theme::text_tertiary()
+                                                        }),
+                                                )
+                                                .child(div().w_full().px(px(6.)).child(
+                                                    Label::new(name).text_size(px(10.5)).truncate(),
+                                                ))
+                                                .child(
+                                                    Label::new(size)
+                                                        .text_size(px(9.))
+                                                        .text_color(theme::text_muted()),
+                                                )
+                                                .on_click(
+                                                    move |event: &ClickEvent, _, app: &mut App| {
+                                                        let double = event.click_count() >= 2;
+                                                        let entity = entity.clone();
+                                                        let path = path.clone();
+                                                        entity.update(app, move |this, cx| {
+                                                            this.browser_selected = Some(index);
+                                                            if double {
+                                                                this.open_package_in_viewer(
+                                                                    path.clone(),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        }
+                                    }
+                                }))
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            }
+        } else if let Some(rows) = explorer_rows {
             if rows.is_empty() {
                 ui_empty(
                     "browser-explorer-empty",
@@ -5507,7 +5848,7 @@ impl UModelApp {
                                         .id(SharedString::from(format!(
                                             "browser-explorer-folder-{node}"
                                         )))
-                                        .h(px(28.))
+                                        .h(px(row_height))
                                         .w_full()
                                         .px(px(8.))
                                         .flex()
@@ -5576,7 +5917,7 @@ impl UModelApp {
                                         .id(SharedString::from(format!(
                                             "browser-explorer-package-{index}"
                                         )))
-                                        .h(px(28.))
+                                        .h(px(row_height))
                                         .w_full()
                                         .px(px(8.))
                                         .flex()
@@ -5678,7 +6019,7 @@ impl UModelApp {
                         div()
                             .id(SharedString::from(format!("browser-package-{index}")))
                             .w_full()
-                            .h(px(28.))
+                            .h(px(row_height))
                             .px(px(8.))
                             .flex()
                             .flex_row()
@@ -6641,20 +6982,30 @@ impl UModelApp {
                                     .text_color(theme::text_secondary()),
                             ),
                     )
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(px(10.))
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(location.clone())
-                                .text_size(px(10.5))
-                                .text_color(theme::text())
-                                .truncate(),
-                        ),
-                    )
+                    .children(crumb_elements)
                     .child(theme::count_chip(display_count)),
+            )
+            .child(
+                ui_icon_button(
+                    "browser-layout-details",
+                    IconName::List,
+                    layout == BrowserLayout::Details,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.browser_layout = BrowserLayout::Details;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_icon_button(
+                    "browser-layout-grid",
+                    IconName::LayoutGrid,
+                    layout == BrowserLayout::Grid,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.browser_layout = BrowserLayout::Grid;
+                    cx.notify();
+                })),
             )
             .child(
                 ui_icon_button(
@@ -6927,6 +7278,48 @@ impl UModelApp {
                     })),
             );
 
+        let grid_width_measure = self.browser_grid_width.clone();
+        let measure_entity = entity.clone();
+        let results = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_children_prepainted(move |bounds, _, app| {
+                if let Some(bounds) = bounds.first() {
+                    let width = f32::from(bounds.size.width);
+                    let mut slot = grid_width_measure.borrow_mut();
+                    if (*slot - width).abs() > 1.0 {
+                        *slot = width;
+                        drop(slot);
+                        measure_entity.update(app, |_, cx| cx.notify());
+                    }
+                }
+            })
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                if !event.modifiers.control {
+                    return;
+                }
+                let delta = match event.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                    ScrollDelta::Lines(p) => p.y * 30.0,
+                };
+                let factor = (delta * 0.0015).exp();
+                this.browser_zoom = (this.browser_zoom * factor).clamp(0.65, 1.8);
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .child(results)
+            .with_animation(
+                SharedString::from(format!(
+                    "browser-content-{mode:?}-{layout:?}-{}",
+                    selected_folder.unwrap_or(usize::MAX)
+                )),
+                Animation::new(Duration::from_millis(120)).with_easing(|t| 1.0 - (1.0 - t).powi(2)),
+                |this, delta| this.opacity(delta),
+            )
+            .into_any_element();
+
         let table = div()
             .flex_1()
             .min_w_0()
@@ -6965,11 +7358,13 @@ impl UModelApp {
                     .child(theme::count_chip(display_count)),
             )
             .child(scan_bar)
-            .child(if explorer {
-                explorer_header.into_any_element()
-            } else {
-                table_header.into_any_element()
-            })
+            .children((layout == BrowserLayout::Details).then(|| {
+                if explorer {
+                    explorer_header.into_any_element()
+                } else {
+                    table_header.into_any_element()
+                }
+            }))
             .child(results);
 
         let footer = div()
@@ -7020,30 +7415,48 @@ impl UModelApp {
             .child(toolbar)
             .child(categories)
             .child(theme::divider_line())
-            .child(
+            .child({
+                let details_content = div()
+                    .h_full()
+                    .child(details_pane)
+                    .with_animation(
+                        SharedString::from(format!(
+                            "browser-details-{}",
+                            browser_selected.unwrap_or(usize::MAX)
+                        )),
+                        Animation::new(Duration::from_millis(110))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(2)),
+                        |this, delta| this.opacity(delta),
+                    )
+                    .into_any_element();
+                let group = h_resizable("browser-workspace")
+                    .with_state(&self.workspace_state)
+                    .child(
+                        resizable_panel()
+                            .visible(!flat_view)
+                            .size(px(self.library_width.max(240.)))
+                            .size_range(px(220.)..px(520.))
+                            .child(folder_panel),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(320.)..px(100000.))
+                            .child(table),
+                    )
+                    .child(
+                        resizable_panel()
+                            .visible(self.show_browser_details)
+                            .size(px(self.inspector_width.max(240.)))
+                            .size_range(px(240.)..px(520.))
+                            .child(details_content),
+                    );
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_row()
-                    .children((!flat_view).then(|| folder_panel))
-                    .child(table)
-                    .children(self.show_browser_details.then(|| {
-                        div()
-                            .h_full()
-                            .child(details_pane)
-                            .with_animation(
-                                SharedString::from(format!(
-                                    "browser-details-{}",
-                                    browser_selected.unwrap_or(usize::MAX)
-                                )),
-                                Animation::new(Duration::from_millis(110))
-                                    .with_easing(|t| 1.0 - (1.0 - t).powi(2)),
-                                |this, delta| this.opacity(delta),
-                            )
-                            .into_any_element()
-                    })),
-            )
+                    .child(group)
+                    .into_any_element()
+            })
             .child(footer)
             .with_animation(
                 "package-browser-page",
@@ -8679,7 +9092,15 @@ impl Render for UModelApp {
         }
 
         // Keep the persisted pane widths in sync with the resizable state.
-        {
+        if self.standalone {
+            let sizes = self.viewer_state.read(cx).sizes();
+            if sizes.len() == 2 && !self.inspector_collapsed {
+                let inspector = f32::from(sizes[1]);
+                if inspector > 100.0 {
+                    self.inspector_width = inspector;
+                }
+            }
+        } else {
             let sizes = self.workspace_state.read(cx).sizes();
             if sizes.len() == 3 && !self.library_collapsed && !self.inspector_collapsed {
                 let library = f32::from(sizes[0]);
