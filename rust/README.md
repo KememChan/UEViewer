@@ -100,8 +100,8 @@ Override them with:
 ### Startup Options
 
 - WuWa-only message with the detected Content folder, asset-type checkboxes,
-  About/Exit and **Open Game**. There is no game/engine selection, platform
-  setting or startup-package form.
+  Exit and **Open Game**. There is no game/engine selection, platform setting
+  or startup-package form.
 - Asset types filter packages in the explorer using the scanned skeletal /
   static / animation / texture counts.
 
@@ -128,13 +128,19 @@ Override them with:
 ### Viewer windows
 
 - Each model opens in a new window titled `<model> · UEViewer Viewer` with a
-  GPU viewport, mesh/LOD toolbar, Wire/Grid, bone picking, Spin/Bone/Pose/Morph.
-- Inspector tabs: **Details** (stats + morph targets), **Skeleton**,
-  **Animation** (clip list, Load, Play/Pause, Reset) and **Materials**.
+  single compact toolbar: LOD, Wire, Grid, skeleton, frame, reset, Export and
+  inspector toggle. There are no duplicate tab rows or viewport headers.
+- The viewport fills the card, with bone picking, orbit/pan/zoom and morphs.
+- Inspector tabs: **Details** (stats, Frame/Reset/Clear, collapsed morph
+  targets), **Skeleton**, **Animation** (clip list with Load/Pause/Reset) and
+  **Materials**.
 - The animation timeline appears under the viewport with play/pause, time,
-  speed, loop/once and click-to-seek.
+  speed, loop/once and **drag-to-scrub** (the pose and 3D render follow the
+  pointer, with UI notification throttled to 16 ms).
 - **Export** opens the same right-side drawer: uemodel, glTF, PSK or MD5,
   destination picker and background export with progress/result banner.
+- Meshes are selected from the package that was opened, so opening Katixiya
+  never falls back to a previously loaded Lili mesh.
 - The core currently keeps one global Unreal object array, so only one model
   viewer can be open at a time. Close it to open another model.
 
@@ -148,8 +154,12 @@ Typing is debounced by 170 ms, and one/two-letter queries skip the name sort
 while results stay in path order. Folder selections use a binary-searched
 contiguous slice instead of touching all 534,211 packages.
 
+Large folder results use the precomputed name order instead of sorting the
+result set; entering the 533k-package `Game` folder takes ≈27 ms, while
+toggling Flat view takes ≈0.3 ms.
+
 Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
-`li` ≈ 9 ms, `lili model` ≈ 6 ms, folder selection ≈ 0.3 ms.
+`li` ≈ 9 ms, `lili model` ≈ 6 ms.
 
 ### AES keys
 
@@ -163,7 +173,7 @@ Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
   (8 influences), textured sections, GPU wireframe, ground grid and bone
   picking are unchanged.
 - Full-body animations play in place with root motion stripped; the timeline
-  supports loop/once and click-to-seek.
+  supports loop/once and drag-to-seek.
 - Accessibility: labels in shared helpers, list rows and sheets use scoped
   element ids; the duplicate-a11y-node panic is gone.
 - Dev hooks: `UMODEL_SKIP_STARTUP=1` opens the Package Explorer
@@ -171,7 +181,8 @@ Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
   window after loading; `UMODEL_START_TAB` (`skeleton`, `animation`,
   `materials`), `UMODEL_START_SHEET` (`packages`, `keys`, `export`),
   `UMODEL_SEARCH_DEBUG` (filter timings on stderr) and `UMODEL_SCAN_DEBUG`
-  (scan start/finish).
+  (scan start/finish); `UMODEL_FOLDER=<path>` opens the explorer in a
+  specific folder and `UMODEL_VIEW_DEBUG=1` logs viewer object counts.
 
 ### Next
 

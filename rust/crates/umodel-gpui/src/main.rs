@@ -29,8 +29,8 @@ const VIEWPORT_HEIGHT: u32 = 700;
 
 // The native GPU overlay sits above the GPUI window, so reserve thin strips
 // of the viewport card for GPUI-drawn badges, toggles and the control hint.
-const OVERLAY_TOP_INSET: f32 = 44.0;
-const OVERLAY_BOTTOM_INSET: f32 = 40.0;
+const OVERLAY_TOP_INSET: f32 = 1.0;
+const OVERLAY_BOTTOM_INSET: f32 = 1.0;
 const OVERLAY_SIDE_INSET: f32 = 1.0;
 
 type SharedSession = Arc<Mutex<Option<Session>>>;
@@ -619,10 +619,12 @@ struct UModelApp {
     animation_speed: f32,
     animation_loop: bool,
     animation_loop_running: bool,
+    timeline_scrubbing: bool,
     last_animation_tick: Option<Instant>,
     last_ui_sync: Option<Instant>,
     viewport_dirty: bool,
     show_browser_details: bool,
+    morphs_expanded: bool,
     perf_ticks: u64,
     wireframe: bool,
     show_grid: bool,
@@ -934,10 +936,12 @@ impl UModelApp {
             animation_speed: 1.0,
             animation_loop: true,
             animation_loop_running: false,
+            timeline_scrubbing: false,
             last_animation_tick: None,
             last_ui_sync: None,
             viewport_dirty: false,
             show_browser_details: true,
+            morphs_expanded: false,
             perf_ticks: 0,
             wireframe,
             show_grid,
@@ -1021,7 +1025,26 @@ impl UModelApp {
     }
 
     fn start_viewer(&mut self, cx: &mut Context<Self>) {
-        let objects = {
+        let selected_path = self
+            .selected_package
+            .clone()
+            .unwrap_or_else(|| self.package_name.clone());
+        let target = selected_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&selected_path)
+            .trim_end_matches(".uasset")
+            .to_ascii_lowercase();
+        // Blueprint packages live next to the skeletal-mesh package they
+        // reference. The mesh object belongs to that sibling package, so also
+        // accept the parent directory as a match key.
+        let parent = selected_path
+            .split('/')
+            .rev()
+            .nth(1)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (objects, mesh_index) = {
             let guard = self.session.lock().ok();
             let Some(session) = guard.as_ref().and_then(|guard| guard.as_ref()) else {
                 self.status = "Model session is not ready".to_string();
@@ -1029,10 +1052,24 @@ impl UModelApp {
                 return;
             };
             let mut objects = Vec::with_capacity(session.object_count().max(0) as usize);
+            let mut matching_mesh = None;
+            let mut fallback_mesh = None;
             for index in 0..session.object_count() {
-                objects.push((session.object_name(index), session.object_class(index)));
+                let class = session.object_class(index);
+                if is_mesh_class(&class) && fallback_mesh.is_none() {
+                    fallback_mesh = Some(objects.len());
+                }
+                let package = session.object_package(index).to_ascii_lowercase();
+                if is_mesh_class(&class)
+                    && (package.contains(&target)
+                        || (!parent.is_empty() && package.contains(&parent)))
+                    && matching_mesh.is_none()
+                {
+                    matching_mesh = Some(objects.len());
+                }
+                objects.push((session.object_name(index), class));
             }
-            objects
+            (objects, matching_mesh.or(fallback_mesh))
         };
         if std::env::var("UMODEL_VIEW_DEBUG").is_ok() {
             eprintln!("viewer start: read {} objects", objects.len());
@@ -1045,16 +1082,33 @@ impl UModelApp {
         self.loading = false;
         self.objects = objects;
         self.status = format!("{} objects", self.objects.len());
-        if let Some(index) = self
-            .objects
-            .iter()
-            .position(|(_, class)| is_mesh_class(class))
-        {
+        if let Some(index) = mesh_index {
             self.selected_object = Some(index);
             self.load_mesh(index, cx);
         } else {
             cx.notify();
         }
+        // The first overlay draw can run before GPUI has laid out the new
+        // window. Retry after layout so a freshly opened viewer is never blank
+        // until the user interacts with it.
+        cx.spawn(async move |this, cx| {
+            for _ in 0..12 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let ready = this
+                    .update(cx, |this, cx| {
+                        this.viewport_dirty = true;
+                        cx.notify();
+                        this.viewport_rect.borrow().is_some()
+                    })
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn apply_loaded(&mut self, loaded: LoadedState, cx: &mut Context<Self>) {
@@ -1073,7 +1127,13 @@ impl UModelApp {
         self.expanded_folders = folder_tree.default_expanded();
         self.package_index = Some(package_index);
         self.folder_tree = Some(folder_tree);
-        self.selected_folder = None;
+        self.selected_folder = std::env::var("UMODEL_FOLDER").ok().and_then(|folder| {
+            self.folder_tree.as_ref().and_then(|tree| {
+                tree.nodes
+                    .iter()
+                    .position(|node| node.path.eq_ignore_ascii_case(&folder))
+            })
+        });
         self.browser_selected = None;
         *self.package_filter_cache.borrow_mut() = PackageFilterCache::default();
         self.selected_package = selected_package;
@@ -1153,20 +1213,18 @@ impl UModelApp {
                 return None;
             }
             let prefix = format!("{folder_path}/");
+            let upper = format!("{prefix}\u{10FFFF}");
             let start = packages
                 .partition_point(|package| package.path.trim_start_matches('/') < prefix.as_str());
-            let mut end = start;
-            while end < packages.len()
-                && packages[end]
-                    .path
-                    .trim_start_matches('/')
-                    .starts_with(prefix.as_str())
-            {
-                end += 1;
-            }
+            let end = packages
+                .partition_point(|package| package.path.trim_start_matches('/') < upper.as_str());
             Some((start, end))
         });
 
+        let asset_filter_active = !(asset_types.skeletal_mesh
+            && asset_types.static_mesh
+            && asset_types.animation
+            && asset_types.texture);
         let matches_static = |package_index: usize| {
             if category != PackageCategory::All
                 && index.categories[package_index] & category.bit() == 0
@@ -1174,7 +1232,7 @@ impl UModelApp {
                 return false;
             }
             let meta = packages[package_index].meta;
-            if meta.scanned {
+            if asset_filter_active && meta.scanned {
                 let has_assets =
                     meta.skeletal > 0 || meta.stat > 0 || meta.animations > 0 || meta.textures > 0;
                 let allowed = (asset_types.skeletal_mesh && meta.skeletal > 0)
@@ -1188,16 +1246,17 @@ impl UModelApp {
             if let Some((folder_index, tree)) = folder {
                 let folder_path = &tree.nodes[folder_index].path;
                 if !folder_path.is_empty() {
-                    // Core relative names may start with '/'; the folder tree
-                    // stores them without the leading separator.
-                    let package_path = packages[package_index].path.trim_start_matches('/');
-                    let inside = if include_subfolders {
-                        package_path.starts_with(folder_path)
-                            && package_path.as_bytes().get(folder_path.len()) == Some(&b'/')
-                    } else {
-                        directory_of(package_path).trim_start_matches('/') == folder_path
+                    let Some((start, end)) = folder_bounds else {
+                        return false;
                     };
-                    if !inside {
+                    if package_index < start || package_index >= end {
+                        return false;
+                    }
+                    if !include_subfolders
+                        && directory_of(packages[package_index].path.trim_start_matches('/'))
+                            .trim_start_matches('/')
+                            != folder_path
+                    {
                         return false;
                     }
                 }
@@ -1214,6 +1273,7 @@ impl UModelApp {
             && folder.is_none()
             && sort == PackageSort::Name
             && ascending
+            && !asset_filter_active
         {
             let result = Rc::new(index.name_order.clone());
             if std::env::var("UMODEL_SEARCH_DEBUG").is_ok() {
@@ -1252,12 +1312,60 @@ impl UModelApp {
         } else {
             sort
         };
+        // Filtering the precomputed name order is linear and much cheaper than
+        // sorting a six-figure folder result from scratch.
+        let name_order_large =
+            sort == PackageSort::Name && ascending && terms.is_empty() && matching.len() > 20_000;
+        if name_order_large {
+            if include_subfolders && folder_bounds.is_some() {
+                let (start, end) = folder_bounds.unwrap_or((0, packages.len()));
+                matching = index
+                    .name_order
+                    .iter()
+                    .copied()
+                    .filter(|&package_index| {
+                        if package_index < start || package_index >= end {
+                            return false;
+                        }
+                        if category != PackageCategory::All
+                            && index.categories[package_index] & category.bit() == 0
+                        {
+                            return false;
+                        }
+                        if asset_filter_active {
+                            let meta = packages[package_index].meta;
+                            if meta.scanned {
+                                let has_assets = meta.skeletal > 0
+                                    || meta.stat > 0
+                                    || meta.animations > 0
+                                    || meta.textures > 0;
+                                let allowed = (asset_types.skeletal_mesh && meta.skeletal > 0)
+                                    || (asset_types.static_mesh && meta.stat > 0)
+                                    || (asset_types.animation && meta.animations > 0)
+                                    || (asset_types.texture && meta.textures > 0);
+                                if has_assets && !allowed {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+            } else {
+                matching = index
+                    .name_order
+                    .iter()
+                    .copied()
+                    .filter(|&package_index| matches_static(package_index))
+                    .collect();
+            }
+        }
         let already_sorted = sort == PackageSort::Path
             && ascending
             && matching.len() == packages.len()
             && matching.iter().enumerate().all(|(a, &b)| a == b);
         let path_order = sort == PackageSort::Path && ascending && !already_sorted;
-        if !already_sorted && !path_order {
+        if !already_sorted && !path_order && !name_order_large {
             matching.sort_unstable_by(|&a, &b| {
                 let order = match sort {
                     PackageSort::Name => {
@@ -1289,6 +1397,7 @@ impl UModelApp {
             && folder.is_none()
             && sort == PackageSort::Path
             && ascending
+            && !asset_filter_active
         {
             None
         } else {
@@ -1539,11 +1648,6 @@ impl UModelApp {
         cx.notify();
     }
 
-    fn rerender(&mut self, cx: &mut Context<Self>) {
-        self.camera.yaw += 0.25;
-        self.redraw(cx);
-    }
-
     /// Render the viewport without rebuilding the GPUI element tree.
     fn render_viewport(&mut self) {
         if self.overlay_active {
@@ -1592,24 +1696,6 @@ impl UModelApp {
         if let Some(bone) = self.bones.get(index) {
             self.status = format!("Bone: {} (parent {})", bone.name, bone.parent_index);
         }
-        cx.notify();
-    }
-
-    fn rotate_selected_bone(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_bone else {
-            self.status = "Select a bone in the Skeleton list first".to_string();
-            cx.notify();
-            return;
-        };
-        if index >= self.bone_pose.len() {
-            return;
-        }
-        let delta = Quat::from_rotation_z(20.0_f32.to_radians());
-        self.bone_pose[index] = delta * self.bone_pose[index];
-        if let Some(bone) = self.bones.get(index) {
-            self.status = format!("Rotated {} by 20 degrees", bone.name);
-        }
-        self.apply_pose(cx);
         cx.notify();
     }
 
@@ -2126,11 +2212,11 @@ impl UModelApp {
                     .child(
                         Label::new("Wuthering Waves")
                             .text_size(px(28.))
-                            .font_weight(FontWeight::BOLD),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
                         Label::new(
-                            "This build is tuned for Wuthering Waves only. The game folder is detected automatically — just open the package browser.",
+                            "Wuthering Waves only. The game folder is detected automatically.",
                         )
                         .text_size(px(11.5))
                         .text_color(theme::text_secondary()),
@@ -2166,7 +2252,7 @@ impl UModelApp {
                     .flex()
                     .flex_col()
                     .gap(px(7.))
-                    .child(ui_section_title("startup-sec-assets", "ASSET TYPES TO EXPLORE"))
+                    .child(ui_section_title("startup-sec-assets", "Asset types"))
                     .child(
                         div()
                             .flex()
@@ -2204,8 +2290,7 @@ impl UModelApp {
                                         asset_types.animation,
                                         cx,
                                         |this| {
-                                            this.asset_types.animation =
-                                                !this.asset_types.animation
+                                            this.asset_types.animation = !this.asset_types.animation
                                         },
                                     )
                                     .into_any_element(),
@@ -2240,8 +2325,7 @@ impl UModelApp {
                                         asset_types.lightmap,
                                         cx,
                                         |this| {
-                                            this.asset_types.lightmap =
-                                                !this.asset_types.lightmap
+                                            this.asset_types.lightmap = !this.asset_types.lightmap
                                         },
                                     )
                                     .into_any_element(),
@@ -2265,8 +2349,7 @@ impl UModelApp {
                                         asset_types.scalefont,
                                         cx,
                                         |this| {
-                                            this.asset_types.scalefont =
-                                                !this.asset_types.scalefont
+                                            this.asset_types.scalefont = !this.asset_types.scalefont
                                         },
                                     )
                                     .into_any_element(),
@@ -2281,31 +2364,6 @@ impl UModelApp {
                                 ],
                             )),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme::accent_soft())
-                    .border_1()
-                    .border_color(theme::selection_border())
-                    .child(
-                        Icon::new(IconName::Boxes)
-                            .size(px(14.))
-                            .text_color(theme::accent_warm()),
-                    )
-                    .child(
-                        Label::new(
-                            "Open Game mounts the asset tree and opens the package browser. Double-click a package (or press Open model) to open it in its own viewer window with animations, morphs and Export.",
-                        )
-                        .text_size(px(10.))
-                        .text_color(theme::text_secondary()),
-                    ),
             );
 
         let footer = div()
@@ -2318,16 +2376,6 @@ impl UModelApp {
             .py(px(13.))
             .border_t_1()
             .border_color(theme::divider())
-            .child(
-                ui_small_button("startup-about", "About UModel", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.status =
-                            "UEViewer · Rust + GPUI frontend with the Unreal package core"
-                                .to_string();
-                        cx.notify();
-                    },
-                )),
-            )
             .child(theme::pill(
                 format!("{keys} AES keys"),
                 if keys > 0 {
@@ -2374,7 +2422,7 @@ impl UModelApp {
                 theme::panel()
                     .w(px(900.))
                     .max_w(relative(0.94))
-                    .h(px(520.))
+                    .h(px(440.))
                     .max_h(relative(0.94))
                     .flex()
                     .flex_col()
@@ -2404,24 +2452,16 @@ impl UModelApp {
                                     .child(
                                         Label::new("U")
                                             .text_size(px(18.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::accent_text()),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        Label::new("UE Viewer · Startup Options")
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::BOLD),
-                                    )
-                                    .child(
-                                        Label::new("Wuthering Waves asset studio")
-                                            .text_size(px(10.))
-                                            .text_color(theme::text_tertiary()),
-                                    ),
+                                div().flex().flex_col().child(
+                                    Label::new("UE Viewer · Startup Options")
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
                             )
                             .child(theme::pill("Wuthering Waves", theme::info()))
                             .child(div().flex_1())
@@ -2436,22 +2476,13 @@ impl UModelApp {
                             })),
                     )
                     .child(body)
-                    .child(
-                        div().flex_shrink_0().px(px(26.)).py(px(5.)).child(
-                            Label::new(if loading {
-                                "Mounting the asset tree…".to_string()
-                            } else {
-                                format!(
-                                    "Ready · {} packages · {} AES keys",
-                                    theme::format_count(self.packages.len()),
-                                    keys
-                                )
-                            })
-                            .text_size(px(9.5))
-                            .text_color(theme::text_muted())
-                            .truncate(),
-                        ),
-                    )
+                    .children(loading.then(|| {
+                        div().flex_shrink_0().px(px(26.)).py(px(4.)).child(
+                            Label::new("Mounting the asset tree…")
+                                .text_size(px(9.5))
+                                .text_color(theme::text_muted()),
+                        )
+                    }))
                     .child(footer)
                     .with_animation(
                         "startup-sheet",
@@ -3023,6 +3054,32 @@ impl UModelApp {
             cx.notify();
         }
         if stopped {
+            cx.notify();
+        }
+    }
+
+    fn seek_timeline(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some((origin, _y, width, _height)) = *self.timeline_rect.borrow() else {
+            return;
+        };
+        let total = self
+            .selected_animation
+            .and_then(|index| self.animations.get(index))
+            .map(|animation| animation.duration())
+            .unwrap_or(0.0);
+        if total <= 0.0 || width <= 1.0 {
+            return;
+        }
+        let fraction = ((x - origin) / width).clamp(0.0, 1.0);
+        self.animation_time = fraction * total;
+        self.apply_animation_pose(cx);
+        self.render_viewport();
+        let now = Instant::now();
+        if self
+            .last_ui_sync
+            .map_or(true, |last| now.duration_since(last).as_millis() >= 16)
+        {
+            self.last_ui_sync = Some(now);
             cx.notify();
         }
     }
@@ -3668,24 +3725,6 @@ fn ui_small_button(
         })
         .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
         .child(Label::new(label).text_size(px(11.)))
-}
-
-fn ui_badge(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .bg(theme::overlay())
-        .border_1()
-        .border_color(theme::border())
-        .child(
-            Label::new(label)
-                .text_size(px(10.))
-                .text_color(theme::text_secondary()),
-        )
 }
 
 fn ui_check_row(
@@ -4354,7 +4393,7 @@ impl UModelApp {
                             .child(
                                 Label::new("U")
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_text()),
                             ),
                     )
@@ -4365,7 +4404,7 @@ impl UModelApp {
                             .child(
                                 Label::new("UEViewer")
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::BOLD),
+                                    .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
                                 Label::new("ASSET STUDIO")
@@ -4517,21 +4556,24 @@ impl UModelApp {
             .current_mesh
             .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
             .unwrap_or_else(|| self.package_name.clone());
+        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
+        let package_label = self.package_name.clone();
+        let show_package = package_label != mesh_label;
         div()
-            .h(px(46.))
+            .h(px(44.))
             .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(9.))
-            .px(px(14.))
+            .gap(px(6.))
+            .px(px(12.))
             .border_b_1()
             .border_color(theme::divider())
             .bg(theme::surface())
             .child(
                 div()
-                    .size(px(26.))
-                    .rounded(px(7.))
+                    .size(px(24.))
+                    .rounded(px(6.))
                     .bg(linear_gradient(
                         135.0,
                         linear_color_stop(theme::accent(), 0.0),
@@ -4542,8 +4584,8 @@ impl UModelApp {
                     .justify_center()
                     .child(
                         Label::new("U")
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::accent_text()),
                     ),
             )
@@ -4551,56 +4593,48 @@ impl UModelApp {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w_0()
                     .child(
                         Label::new(mesh_label)
                             .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .truncate(),
                     )
-                    .child(
-                        Label::new(self.package_name.clone())
+                    .children(show_package.then(|| {
+                        Label::new(package_label)
                             .text_size(px(9.))
                             .text_color(theme::text_muted())
-                            .truncate(),
-                    ),
+                            .truncate()
+                    })),
             )
-            .child(theme::pill("Viewer", theme::accent()))
             .child(div().flex_1())
             .child(
-                ui_small_button(
-                    "viewer-tab-details",
-                    "Details",
-                    self.inspector_tab == InspectorTab::Objects,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.inspector_tab = InspectorTab::Objects;
-                    this.inspector_collapsed = false;
-                    cx.notify();
-                })),
+                ui_icon_button("viewer-wire", IconName::Box, self.wireframe)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wireframe(cx))),
             )
             .child(
-                ui_small_button(
-                    "viewer-tab-animation",
-                    "Animations",
-                    self.inspector_tab == InspectorTab::Animation,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.inspector_tab = InspectorTab::Animation;
-                    this.inspector_collapsed = false;
-                    cx.notify();
-                })),
+                ui_icon_button("viewer-grid", IconName::LayoutGrid, self.show_grid)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_grid(cx))),
             )
             .child(
-                ui_small_button(
-                    "viewer-tab-materials",
-                    "Materials",
-                    self.inspector_tab == InspectorTab::Materials,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.inspector_tab = InspectorTab::Materials;
-                    this.inspector_collapsed = false;
-                    cx.notify();
-                })),
+                ui_icon_button("viewer-skeleton", IconName::Bone, self.show_skeleton)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_skeleton(cx))),
+            )
+            .child(
+                ui_small_button("viewer-lod", lod_label, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.next_lod(cx))),
+            )
+            .child(
+                ui_icon_button("viewer-frame", IconName::Camera, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
+            )
+            .child(
+                ui_icon_button("viewer-reset", IconName::RefreshCcw, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
+            )
+            .child(
+                ui_button("viewer-export", "Export", true, Some(IconName::Download))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
             )
             .child(
                 ui_icon_button(
@@ -4645,12 +4679,12 @@ impl UModelApp {
         );
         let backend = if self.overlay_active {
             if self.overlay_hidden() {
-                "GPU paused"
+                "Paused"
             } else {
-                "GPU overlay"
+                "GPU"
             }
         } else {
-            "CPU readback"
+            "CPU"
         };
         div()
             .h(px(theme::STATUS_H))
@@ -4986,7 +5020,7 @@ impl UModelApp {
                             .child(
                                 Label::new("Objects")
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD),
+                                    .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(theme::count_chip(visible_count))
                             .child(div().flex_1())
@@ -5086,66 +5120,12 @@ impl UModelApp {
     }
 
     fn render_viewport_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mesh_label = self
-            .current_mesh
-            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
-            .unwrap_or_else(|| "No mesh selected".to_string());
-        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
-        let show_skeleton = self.show_skeleton;
-
         div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .h(px(42.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(theme::divider())
-                    .bg(theme::surface())
-                    .child(
-                        Icon::new(IconName::Box)
-                            .size(px(14.))
-                            .text_color(theme::accent()),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(mesh_label)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                    )
-                    .child(theme::pill(lod_label, theme::info()))
-                    .child(
-                        ui_icon_button("viewport-skeleton", IconName::Bone, show_skeleton)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_skeleton(cx))),
-                    )
-                    .child(
-                        ui_small_button("viewport-lod", "LOD", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.next_lod(cx))),
-                    )
-                    .child(
-                        ui_icon_button("viewport-frame", IconName::Camera, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
-                    )
-                    .child(
-                        ui_icon_button("viewport-reset", IconName::RefreshCcw, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
-                    )
-                    .child(
-                        ui_button("viewport-export", "Export", true, Some(IconName::Download))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
-                    ),
-            )
             .child(
                 div()
                     .flex_1()
@@ -5264,22 +5244,19 @@ impl UModelApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            let Some((x, _y, width, _height)) = *this.timeline_rect.borrow() else {
-                                return;
-                            };
-                            let total = this
-                                .selected_animation
-                                .and_then(|index| this.animations.get(index))
-                                .map(|animation| animation.duration())
-                                .unwrap_or(0.0);
-                            if total <= 0.0 || width <= 1.0 {
-                                return;
-                            }
-                            let fraction =
-                                ((f32::from(event.position.x) - x) / width).clamp(0.0, 1.0);
-                            this.animation_time = fraction * total;
-                            this.apply_animation_pose(cx);
-                            this.render_viewport();
+                            this.timeline_scrubbing = true;
+                            this.seek_timeline(f32::from(event.position.x), cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.timeline_scrubbing {
+                            this.seek_timeline(f32::from(event.position.x), cx);
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.timeline_scrubbing = false;
                             cx.notify();
                         }),
                     )
@@ -5299,7 +5276,12 @@ impl UModelApp {
                     ),
             );
         }
-        bar.into_any_element()
+        bar.with_animation(
+            "viewer-timeline",
+            Animation::new(Duration::from_millis(140)).with_easing(|t| 1.0 - (1.0 - t).powi(2)),
+            |this, delta| this.opacity(delta),
+        )
+        .into_any_element()
     }
 
     fn render_browser_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5327,10 +5309,14 @@ impl UModelApp {
         let scanning = self.scanning;
         let scan_done = self.scan_done;
         let scan_total = self.scan_total;
-        let folder_rows = folder_tree
-            .as_ref()
-            .map(|tree| tree.flatten(&expanded, &folder_query))
-            .unwrap_or_default();
+        let folder_rows = if flat_view {
+            Vec::new()
+        } else {
+            folder_tree
+                .as_ref()
+                .map(|tree| tree.flatten(&expanded, &folder_query))
+                .unwrap_or_default()
+        };
         let location = match (flat_view, selected_folder, folder_tree.as_ref()) {
             (true, _, _) => "All packages".to_string(),
             (false, Some(index), Some(tree)) => tree
@@ -5773,9 +5759,9 @@ impl UModelApp {
                     .items_center()
                     .justify_between()
                     .child(
-                        Label::new("PINNED")
-                            .text_size(px(8.5))
-                            .text_color(theme::text_muted()),
+                        Label::new("Pinned")
+                            .text_size(px(10.))
+                            .text_color(theme::text_secondary()),
                     )
                     .child(theme::count_chip(favorites.len())),
             )
@@ -5792,8 +5778,8 @@ impl UModelApp {
                                 .px(px(6.))
                                 .py(px(4.))
                                 .child(
-                                    Label::new("Pin packages and folders with the star.")
-                                        .text_size(px(9.))
+                                    Label::new("No pinned items")
+                                        .text_size(px(9.5))
                                         .text_color(theme::text_muted()),
                                 )
                                 .into_any_element(),
@@ -5810,9 +5796,9 @@ impl UModelApp {
                     .items_center()
                     .justify_between()
                     .child(
-                        Label::new("FOLDERS")
-                            .text_size(px(8.5))
-                            .text_color(theme::text_muted()),
+                        Label::new("Folders")
+                            .text_size(px(10.))
+                            .text_color(theme::text_secondary()),
                     )
                     .child(theme::count_chip(
                         folder_tree.as_ref().map_or(0, |tree| tree.nodes.len() - 1),
@@ -6292,7 +6278,7 @@ impl UModelApp {
                         "browser-details-empty",
                         IconName::FileBox,
                         "Select a package",
-                        "Details and pinned actions appear here.",
+                        "",
                     ))
                     .into_any_element()
             }
@@ -6324,7 +6310,7 @@ impl UModelApp {
                     .child(
                         Label::new("U")
                             .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::accent_text()),
                     ),
             )
@@ -6335,7 +6321,7 @@ impl UModelApp {
                     .child(
                         Label::new("UEViewer")
                             .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
                         Label::new("Package Explorer")
@@ -6426,19 +6412,6 @@ impl UModelApp {
             .child(
                 ui_icon_button("browser-settings", IconName::Settings, false)
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
-            )
-            .child(theme::pill(
-                format!("{} packages", theme::format_count(total)),
-                theme::accent(),
-            ))
-            .child(
-                Label::new(format!(
-                    "{} / {}",
-                    theme::format_count(shown),
-                    theme::format_count(total)
-                ))
-                .text_size(px(9.5))
-                .text_color(theme::text_muted()),
             );
 
         let toolbar = div()
@@ -6489,19 +6462,6 @@ impl UModelApp {
                         }
                     },
                 )),
-            )
-            .child(
-                ui_small_button("browser-open-folder", "Open selected", false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(index) = this.browser_selected {
-                            if let Some(path) =
-                                this.packages.get(index).map(|package| package.path.clone())
-                            {
-                                this.open_package_in_viewer(path, cx);
-                            }
-                        }
-                    }),
-                ),
             )
             .child(div().flex_1())
             .child(
@@ -6662,15 +6622,6 @@ impl UModelApp {
             .py(px(8.))
             .border_t_1()
             .border_color(theme::divider())
-            .child(
-                Label::new(format!(
-                    "{} package(s) · selected {}",
-                    theme::format_count(shown),
-                    browser_selected.map_or(0, |_| 1)
-                ))
-                .text_size(px(9.5))
-                .text_color(theme::text_muted()),
-            )
             .child(div().flex_1())
             .child(
                 ui_small_button("browser-scan", "Scan all", false)
@@ -6693,11 +6644,7 @@ impl UModelApp {
                         cx.notify();
                     }),
                 ),
-            )
-            .child(theme::pill(
-                format!("Pinned {}", self.favorites.len()),
-                theme::accent_warm(),
-            ));
+            );
 
         div()
             .size_full()
@@ -6720,7 +6667,21 @@ impl UModelApp {
                     .flex_row()
                     .children((!flat_view).then(|| folder_panel))
                     .child(table)
-                    .children((!flat_view && self.show_browser_details).then(|| details_pane)),
+                    .children((!flat_view && self.show_browser_details).then(|| {
+                        div()
+                            .h_full()
+                            .child(details_pane)
+                            .with_animation(
+                                SharedString::from(format!(
+                                    "browser-details-{}",
+                                    browser_selected.unwrap_or(usize::MAX)
+                                )),
+                                Animation::new(Duration::from_millis(110))
+                                    .with_easing(|t| 1.0 - (1.0 - t).powi(2)),
+                                |this, delta| this.opacity(delta),
+                            )
+                            .into_any_element()
+                    })),
             )
             .child(footer)
             .with_animation(
@@ -6795,13 +6756,6 @@ impl UModelApp {
     }
 
     fn render_viewport_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mesh_label = self
-            .current_mesh
-            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
-            .unwrap_or_else(|| "No mesh loaded".to_string());
-        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
-        let wireframe = self.wireframe;
-        let show_grid = self.show_grid;
         let viewport_rect = self.viewport_rect.clone();
         let viewport_entity = cx.entity();
         let overlay_active = self.overlay_active;
@@ -6930,77 +6884,6 @@ impl UModelApp {
                         .child(img(image).object_fit(ObjectFit::Contain).w_full().h_full())
                 }
             })
-            .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .left(px(10.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(ui_badge("mesh-badge", mesh_label))
-                    .child(ui_badge("lod-badge", lod_label)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .right(px(10.))
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.))
-                    .child(
-                        ui_small_button("wire-toggle", "Wire", wireframe)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_wireframe(cx))),
-                    )
-                    .child(
-                        ui_small_button("grid-toggle", "Grid", show_grid)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_grid(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(10.))
-                    .left(px(10.))
-                    .px(px(9.))
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .bg(theme::overlay())
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(
-                        Label::new("Left-drag orbit  ·  Right-drag pan  ·  Scroll zoom")
-                            .text_size(px(10.))
-                            .text_color(theme::text_tertiary()),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(10.))
-                    .right(px(10.))
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.))
-                    .child(
-                        ui_small_button("view-spin", "Spin", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.rerender(cx))),
-                    )
-                    .child(
-                        ui_small_button("view-bone", "Bone", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.rotate_selected_bone(cx))),
-                    )
-                    .child(
-                        ui_small_button("view-reset-pose", "Pose", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
-                    )
-                    .child(
-                        ui_small_button("view-clear-morph", "Morph", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_morph(cx))),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -7066,8 +6949,8 @@ impl UModelApp {
                     ui_empty(
                         "details-no-mesh",
                         IconName::Box,
-                        "No mesh selected",
-                        "Pick a mesh in the object library.",
+                        "No mesh in this package",
+                        "",
                     )
                     .into_any_element()
                 } else {
@@ -7078,6 +6961,7 @@ impl UModelApp {
                         .cloned()
                         .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
                     let package_path = self.selected_package.clone().unwrap_or_default();
+                    let show_package_path = package_path.contains('/') && package_path != name;
                     let morph_names = self.morph_names.clone();
                     let active_morphs = self.active_morphs.clone();
                     let morph_entity = entity.clone();
@@ -7085,9 +6969,8 @@ impl UModelApp {
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(7.))
+                        .gap(px(6.))
                         .p(px(12.))
-                        .child(theme::eyebrow("MESH"))
                         .child(
                             div()
                                 .flex()
@@ -7096,13 +6979,13 @@ impl UModelApp {
                                 .gap(px(7.))
                                 .child(
                                     Icon::new(IconName::Box)
-                                        .size(px(16.))
+                                        .size(px(15.))
                                         .text_color(theme::accent()),
                                 )
                                 .child(
                                     Label::new(name)
                                         .text_size(px(13.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .truncate(),
                                 ),
                         )
@@ -7111,12 +6994,12 @@ impl UModelApp {
                                 .text_size(px(10.))
                                 .text_color(theme::text_tertiary()),
                         )
-                        .child(
+                        .children(show_package_path.then(|| {
                             Label::new(package_path)
                                 .text_size(px(9.))
                                 .text_color(theme::text_muted())
-                                .truncate(),
-                        )
+                                .truncate()
+                        }))
                         .child(theme::divider_line())
                         .child(ui_stat_row(
                             "details-lod",
@@ -7164,19 +7047,11 @@ impl UModelApp {
                                             cx.listener(|this, _, _, cx| this.clear_morph(cx)),
                                         ),
                                 )
-                                .child(div().flex_1())
-                                .child(
-                                    ui_button(
-                                        "details-export",
-                                        "Export",
-                                        true,
-                                        Some(IconName::Download),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
-                                ),
+                                .child(div().flex_1()),
                         );
 
                     let morph_header = div()
+                        .id("morphs-toggle")
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
@@ -7198,10 +7073,32 @@ impl UModelApp {
                                 .child(theme::count_chip(morph_names.len())),
                         )
                         .child(
-                            Label::new(format!("{} active", active_morphs.len()))
-                                .text_size(px(9.))
-                                .text_color(theme::text_muted()),
-                        );
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    Label::new(format!("{} active", active_morphs.len()))
+                                        .text_size(px(9.))
+                                        .text_color(theme::text_muted()),
+                                )
+                                .child(
+                                    Icon::new(if self.morphs_expanded {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(px(10.))
+                                    .text_color(theme::text_tertiary()),
+                                ),
+                        )
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.morphs_expanded = !this.morphs_expanded;
+                            cx.notify();
+                        }));
 
                     let morph_body: AnyElement = if morph_names.is_empty() {
                         div()
@@ -7293,7 +7190,7 @@ impl UModelApp {
                         .child(top)
                         .child(theme::divider_line())
                         .child(morph_header)
-                        .child(morph_body)
+                        .children(self.morphs_expanded.then_some(morph_body))
                         .into_any_element()
                 }
             }
@@ -7325,7 +7222,7 @@ impl UModelApp {
                                     .child(
                                         Label::new("Skeleton")
                                             .text_size(px(12.))
-                                            .font_weight(FontWeight::BOLD),
+                                            .font_weight(FontWeight::SEMIBOLD),
                                     )
                                     .child(theme::count_chip(bones.len())),
                             )
@@ -7428,17 +7325,11 @@ impl UModelApp {
                             .px(px(12.))
                             .py(px(7.))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        Label::new("Animation")
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::BOLD),
-                                    )
-                                    .child(theme::count_chip(animations.len())),
+                                div().flex().flex_row().items_center().gap(px(6.)).child(
+                                    Label::new(format!("{} clips", animations.len()))
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted()),
+                                ),
                             )
                             .child(
                                 div()
@@ -7539,14 +7430,6 @@ impl UModelApp {
                         .flex_1()
                         .min_h_0(),
                     )
-                    .child(theme::divider_line())
-                    .child(
-                        Label::new("Select a clip to show the timeline below the viewport.")
-                            .text_size(px(9.))
-                            .text_color(theme::text_muted())
-                            .px(px(12.))
-                            .py(px(6.)),
-                    )
                     .into_any_element()
             }
             InspectorTab::Materials => {
@@ -7611,17 +7494,11 @@ impl UModelApp {
                             .px(px(12.))
                             .py(px(7.))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        Label::new("Materials")
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::BOLD),
-                                    )
-                                    .child(theme::count_chip(materials.len())),
+                                div().flex().flex_row().items_center().gap(px(6.)).child(
+                                    Label::new(format!("{} materials", materials.len()))
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted()),
+                                ),
                             )
                             .child(
                                 ui_small_button(
@@ -7647,6 +7524,12 @@ impl UModelApp {
             }
         };
 
+        let tab_animation = match tab {
+            InspectorTab::Objects => "details",
+            InspectorTab::Skeleton => "skeleton",
+            InspectorTab::Animation => "animation",
+            InspectorTab::Materials => "materials",
+        };
         div()
             .h_full()
             .min_w_0()
@@ -7656,6 +7539,11 @@ impl UModelApp {
             .child(tabs)
             .child(theme::divider_line())
             .child(content)
+            .with_animation(
+                SharedString::from(format!("inspector-content-{tab_animation}")),
+                Animation::new(Duration::from_millis(120)).with_easing(|t| 1.0 - (1.0 - t).powi(2)),
+                |this, delta| this.opacity(delta),
+            )
             .into_any_element()
     }
 
@@ -7680,11 +7568,11 @@ impl UModelApp {
                     .flex_col()
                     .gap(px(3.))
                     .flex_1()
-                    .child(theme::eyebrow("SECURITY"))
+                    .child(theme::eyebrow("Security"))
                     .child(
                         Label::new("AES keys")
                             .text_size(px(24.))
-                            .font_weight(FontWeight::BOLD),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
                         Label::new(keys_path)
@@ -7866,7 +7754,7 @@ impl UModelApp {
                             .child(
                                 Label::new("Key ring")
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD),
+                                    .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(theme::count_chip(total))
                             .children(
@@ -7926,7 +7814,7 @@ impl UModelApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(theme::eyebrow("MAIN KEY"))
+                    .child(theme::eyebrow("Main key"))
                     .child(theme::pill(
                         if main_key.is_empty() {
                             "Not set"
@@ -7972,7 +7860,7 @@ impl UModelApp {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(theme::eyebrow("ADD KEY"))
+            .child(theme::eyebrow("Add key"))
             .child(ui_field(
                 "keys-field-name",
                 "Name / GUID",
@@ -7994,7 +7882,7 @@ impl UModelApp {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(theme::eyebrow("HOW IT WORKS"))
+            .child(theme::eyebrow("How it works"))
             .child(
                 Label::new(
                     "Saving writes keys.json next to the app, reloads the core key ring and rescans the mounted game.",
@@ -8241,10 +8129,10 @@ impl UModelApp {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(theme::eyebrow("FORMAT"))
+            .child(theme::eyebrow("Format"))
             .child(formats)
             .child(theme::divider_line())
-            .child(theme::eyebrow("DESTINATION"))
+            .child(theme::eyebrow("Destination"))
             .child(destination)
             .children(banner)
             .child(theme::divider_line())
@@ -8293,11 +8181,11 @@ impl UModelApp {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(theme::eyebrow("SELECTED MESH"))
+            .child(theme::eyebrow("Selected mesh"))
             .child(
                 Label::new(mesh_label)
                     .text_size(px(14.))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .truncate(),
             )
             .child(
@@ -8323,7 +8211,7 @@ impl UModelApp {
             ))
             .child(ui_stat_row("export-stat-bones", "Bones", bones.to_string()))
             .child(theme::divider_line())
-            .child(theme::eyebrow("OUTPUT FOLDER"))
+            .child(theme::eyebrow("Output folder"))
             .child(
                 Label::new(export_dir)
                     .text_size(px(10.5))
@@ -8345,22 +8233,11 @@ impl UModelApp {
             .items_center()
             .gap(px(12.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .flex_1()
-                    .child(theme::eyebrow("OUTPUT"))
-                    .child(
-                        Label::new("Export")
-                            .text_size(px(24.))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .child(
-                        Label::new("Write the selected mesh to disk in the format you need.")
-                            .text_size(px(11.5))
-                            .text_color(theme::text_tertiary()),
-                    ),
+                div().flex().flex_col().gap(px(3.)).flex_1().child(
+                    Label::new("Export")
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
             )
             .child(
                 ui_button(
@@ -8543,7 +8420,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("UEViewer · Package Explorer".into()),
+                        title: Some("UEViewer".into()),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(1100.), px(720.))),
