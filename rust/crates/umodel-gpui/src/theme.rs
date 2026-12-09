@@ -2,9 +2,8 @@ use gpui_kit::*;
 
 pub const RADIUS: f32 = 12.0;
 pub const RADIUS_SM: f32 = 8.0;
-pub const TITLEBAR_H: f32 = 54.0;
-pub const RAIL_W: f32 = 228.0;
-pub const STATUS_H: f32 = 28.0;
+pub const TITLEBAR_H: f32 = 48.0;
+pub const STATUS_H: f32 = 26.0;
 
 fn tone(color: u32, alpha: f32) -> Hsla {
     let mut value: Hsla = rgb(color).into();

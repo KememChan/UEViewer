@@ -73,103 +73,100 @@ Override them with:
     $env:UMODEL_GAME_PATH = 'C:\...\Client\Content'
     $env:UMODEL_PACKAGE = 'R2T1LiliMd10011'
     $env:UMODEL_SEARCH = 'Lili'       # optional initial package filter (empty = all)
+    $env:UMODEL_START_SHEET = 'packages' # packages | keys | export | settings
+    $env:UMODEL_START_TAB = 'animation'  # details | skeleton | animation | materials
     rust\target\debug\umodel-gpui.exe
 
 ## Current status
 
 ### App shell
 
-- A file-manager-style shell inspired by rustyfiles: a left navigation rail
-  (Workspace / Assets / Security), a command bar, a status bar, and a maximized
-  window titled "UEViewer · Unreal Asset Studio".
-- Five first-class views reachable from the rail: **Home**, **Browser**,
-  **Model viewer**, **AES keys**, and **Exports**. A Workspace settings modal
-  covers the game root, startup package, initial package filter and export
-  format.
-- The complete Lucide icon catalog is bundled through
-  `gpui_kit::assets::AllAssets`, so every rail, tab, action and toolbar icon
-  renders (the default component bundle only ships a small subset).
+- **One unified workspace** instead of five screens: a top command bar, a
+  resizable **Library** on the left, the **Viewport** in the centre, a
+  resizable **Inspector** on the right, an animation **Timeline**, and a
+  status bar.
+- The top bar carries the game/package breadcrumb, **Search packages**, panel
+  toggles, the AES-key badge and Settings.
+- Panels use GPUI's `h_resizable` splitters. Their widths, collapsed states,
+  timeline state, and the window position/size persist in `ueviewer.ini`.
+  The window starts **windowed** (1400×880 centred, minimum 1100×720) rather
+  than maximised, and restores the last bounds.
+- Panels collapse from the top bar or their own header; the viewport takes the
+  freed space and the GPU overlay follows each resize.
+- Contextual **sheets** rather than screens: package picker, AES keys,
+  Workspace settings, and an Export drawer. They fade/slide in, dim the
+  workspace, and pause the 3D overlay while open.
+- A **Welcome** overlay appears when no game is mounted (first run or an
+  invalid folder), with the folder field, Browse, Open game and key status.
 
-### Home / workspace
+### Library
 
-- Game card with the detected game, content path, AES-key/package/object
-  counts, a Wuthering Waves profile chip, a native folder picker, and quick
-  actions (open viewer, browse assets, change folder).
-- Session card with live counts (packages, objects, bones, animations,
-  materials, keys, export format) and a status line.
-- Recent packages list (click to load) and quick links to keys, export, and
-  settings.
-- The full asset tree is mounted: Wuthering Waves exposes 534,211 packages.
-  The selected root, startup package, initial filter and export format persist in
-  `ueviewer.ini` next to the executable; environment variables still
-  override.
+- Shows the current package and its **meshes** first; **All objects** adds
+  materials, sockets and other objects. A live object filter narrows the list.
+- **Morph targets live in Details**, not as hundreds of fake objects.
+- **Change** (or the top-bar Search packages) opens the package picker.
+- The package picker searches and filters all **534,211** packages in memory,
+  with All / Characters / Weapons / Environment / Effects / UI / Audio
+  categories, recent packages, and a virtualized result list.
 
-### Browser
+### Viewport
 
-- The package browser enumerates the whole mounted game (534,211 packages),
-  not a single character. Search matches names and paths in memory as you
-  type, and All / Characters / Weapons / Env / FX / UI / Audio categories
-  narrow the list. The package list and object table are both virtualized.
-- Breadcrumb (`Workspace › package › Objects`), package filter, live object
-  filter, and All / Meshes / Morphs filters.
-- A full-width object table with right-aligned type pills and a Details pane
-  with mesh stats and "Open in viewer" / "Export mesh" actions.
-- Any model package can be loaded; the Lili startup package is just the
-  default. Verified with Changli (193 objects, 254 bones, 44 animations).
-- A single click selects and loads an object; the current mesh stays
-  highlighted.
+- Full-bleed GPU viewport with the zero-readback overlay swapchain, compact
+  mesh/LOD header (Skeleton, LOD, Frame, Reset, Export), floating Wire/Grid,
+  bone picking, and Spin/Bone/Pose/Morph tools.
+- The viewport is always present once a package is open — no mode switching
+  between "browse" and "view".
 
-### Model viewer
+### Inspector
 
-- Full-bleed GPU viewport with the zero-readback overlay swapchain, floating
-  mesh/LOD badges, Wire/Grid toggles, orbit/pan/zoom, bone picking, and
-  Spin/Bone/Pose/Morph tools.
-- Right inspector with Objects, Skeleton, Animation, and Materials tabs. Lists
-  are virtualized; Animation includes Load/Play, ±1 s seek, Reset, speed and a
-  live progress bar.
-- Inspector tab selection is mirrored in the left rail; the viewport stays
-  independent of UI rebuilds, so playback and camera drags stay smooth.
+- **Details**: mesh/class/package, LOD, bone/animation/material/section counts,
+  Frame/Reset/Clear/Export actions, and the mesh's **morph targets** with
+  toggles (virtualized when a character has hundreds).
+- **Skeleton**: bone list, Show/Hide, LOD, click-to-select linked to viewport
+  picking.
+- **Animation**: clip list, Load, Play/Pause, Reset. Selecting a clip reveals
+  the timeline.
+- **Materials**: material/texture list and Color/Grey.
 
-### AES keys
+### Timeline
 
-- Dedicated key-ring view with the main key and the dynamic keys (525 total
-  for the Lili workspace). Values are masked by default and can be
-  revealed/copied per row.
-- The key ring is virtualized with `uniform_list`, so the 525-row list
-  stays fast.
-- Add key (name + `0x…` value, validated), delete, import another
-  `keys.json`, and **Save & reload**. Saving writes `keys.json` next to the
-  app, reloads the process-wide core key ring through the new
-  `umodel_reload_aes_keys` C ABI, and rescans the mounted game.
-- Unsaved-change indicator; the key count is shown in the command bar and the
-  rail badge.
+- Appears under the viewport when a clip is selected: play/pause, clip name,
+  current/total time, speed, loop/once, collapse, and a **click-to-seek**
+  progress bar. The 3D plays at display rate while the panel refreshes at
+  ~30 Hz.
 
 ### Export
 
-- Format cards for `uemodel`, glTF, PSK and MD5, a destination field with
-  native Browse/Open actions, and a selected-mesh summary.
-- Export runs on a background thread, so the UI stays responsive. The panel
-  shows an "Exporting…" state, then a success/failure banner; the status bar
-  reports the destination and the button is disabled while busy.
+- A right-side **drawer** opened from Details or the viewport: selected-mesh
+  summary, format cards (uemodel, glTF, PSK, MD5), destination with Browse/Open,
+  and Export now. Export runs on a background thread with an "Exporting…"
+  state, then a success/failure banner.
+
+### AES keys and settings
+
+- **AES keys** is a sheet with the 525-key ring (virtualized), reveal/copy/
+  delete, add/import, and Save & reload (writes `keys.json`, reloads the core
+  key list, rescans).
+- **Settings** is a sheet with the game root (with Browse), startup package,
+  initial package filter, export format, and **Reset layout**.
 
 ### Rendering / input
 
 - The wgpu overlay presents into a click-through popup; hardware skinning
   (8 influences), textured sections, GPU wireframe, ground grid and bone
   picking are unchanged.
-- Full-body animations play in place with root motion stripped; selecting a
-  clip frames the camera to the pose.
-- Accessibility: labels created inside shared helpers now receive scoped
-  element ids, eliminating the duplicate-a11y-node panic that could fire when
-  Windows accessibility was active.
-- The window starts maximized and is titled; the app starts on Home. Set
-  `UMODEL_START_VIEW` to `browser`, `viewer`, `keys` or `exports` to open a
-  view directly.
+- Full-body animations play in place with root motion stripped; the timeline
+  supports loop/once and click-to-seek.
+- Accessibility: labels in shared helpers, list rows and sheets use scoped
+  element ids; the duplicate-a11y-node panic is gone.
+- Dev hooks: `UMODEL_START_SHEET` (`packages`, `keys`, `export`,
+  `settings`), `UMODEL_START_TAB` (`skeleton`, `animation`,
+  `materials`), `UMODEL_START_SETTINGS`.
 
 ### Next
 
-- More export options (textures, animations, batch export) and additional
-  game profiles.
+- Keyboard shortcuts (package palette, play/pause, frame, wire/grid) and
+  auto-scrolling the selected clip/package into view.
 
 ## Package discovery
 
@@ -177,8 +174,8 @@ The core now enumerates the entire mounted asset tree. `umodel_find_packages`
 no longer caps the result (it used to stop at 500): the Lili workspace exposes
 534,211 packages. The Rust binding copies the list and calls
 `umodel_clear_packages`, so the session does not keep a duplicate of hundreds
-of thousands of name/path strings. The Browser filters the list in memory and
-virtualizes it.
+of thousands of name/path strings. The package picker filters the list in
+memory and virtualizes it.
 
 A diagnostic example prints the totals and a sample of character mesh
 candidates:
@@ -199,8 +196,8 @@ filter.
   click-through popup window owned by the GPUI window, so there is no CPU
   readback and no `RenderImage` re-upload. The overlay is inset inside the
   viewport card so GPUI-drawn badges/toggles/hint stay visible, hides while
-  the Settings sheet is open, and falls back to the CPU readback path if the
-  surface cannot be created.
+  any sheet/drawer or the welcome overlay is open, and falls back to the CPU
+  readback path if the surface cannot be created.
   True shared-texture compositing inside GPUI's own swapchain is still not
   exposed: `gpui-pre`/the Windows backend is D3D11 while the viewport is
   wgpu/DX12, and there is no public cross-device texture import. The overlay
@@ -212,9 +209,10 @@ filter.
 
 ## Export
 
-Select a mesh in the object list, then press Export. A native folder picker
-chooses the destination (set `UMODEL_EXPORT_DIR` to skip the picker). Files use
-the package path from the game:
+Open the Export drawer from the viewport header or the Details tab. It
+pre-fills the selected mesh, format and destination; **Browse** picks a folder
+(set `UMODEL_EXPORT_DIR` to pre-fill it) and **Export now** writes on a
+background thread. Files use the package path from the game:
 
     exported/Game/Aki/Character/.../R2T1LiliMd10011.uemodel
 

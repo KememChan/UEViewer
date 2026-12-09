@@ -5,9 +5,11 @@ mod theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
-    Icon,
+    Icon, ResizableState, h_resizable,
     input::{Input, InputEvent, InputState},
     label::Label,
+    resizable_panel,
+    spinner::Spinner,
 };
 use gpui_kit::*;
 use smallvec::SmallVec;
@@ -16,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use umodel_core_sys::{BoneInfo, BonePose, MaterialInfo, MeshData, Session};
 use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
 
@@ -74,19 +76,15 @@ impl AnimationInfo {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AppView {
-    Home,
-    Browser,
-    Viewer,
-    Keys,
-    Exports,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ObjectFilter {
     All,
     Meshes,
-    Morphs,
+}
+
+#[derive(Clone)]
+enum LibraryRow {
+    Header(&'static str, usize),
+    Object(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +122,12 @@ impl PackageCategory {
             }
         }
     }
+}
+
+fn is_mesh_class(class: &str) -> bool {
+    (class.contains("SkeletalMesh") || class.contains("StaticMesh"))
+        && !class.contains("Socket")
+        && !class.contains("Component")
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -164,6 +168,16 @@ struct Config {
     package: String,
     search: String,
     format: String,
+    library_width: f32,
+    inspector_width: f32,
+    library_collapsed: bool,
+    inspector_collapsed: bool,
+    timeline_open: bool,
+    window_x: f32,
+    window_y: f32,
+    window_w: f32,
+    window_h: f32,
+    window_maximized: bool,
 }
 
 struct UModelApp {
@@ -194,6 +208,7 @@ struct UModelApp {
     animation_time: f32,
     animation_playing: bool,
     animation_speed: f32,
+    animation_loop: bool,
     animation_loop_running: bool,
     last_animation_tick: Option<Instant>,
     last_ui_sync: Option<Instant>,
@@ -213,7 +228,6 @@ struct UModelApp {
     lod: i32,
     lod_count: i32,
     show_skeleton: bool,
-    view: AppView,
     game_id: i32,
     game_name: String,
     root_path: String,
@@ -234,7 +248,18 @@ struct UModelApp {
     export_dir_input: Entity<InputState>,
     export_message: Option<(String, bool)>,
     exporting: bool,
+    workspace_state: Entity<ResizableState>,
+    library_width: f32,
+    inspector_width: f32,
+    library_collapsed: bool,
+    inspector_collapsed: bool,
+    timeline_open: bool,
+    show_package_picker: bool,
+    show_keys: bool,
+    show_export: bool,
     show_settings: bool,
+    timeline_rect: Rc<RefCell<Option<(f32, f32, f32, f32)>>>,
+    window_bounds: Option<WindowBounds>,
     settings_root: Entity<InputState>,
     settings_package: Entity<InputState>,
     settings_search: Entity<InputState>,
@@ -303,14 +328,30 @@ impl UModelApp {
         let (main_key, keys) = read_keys_file(&keys_path);
         let export_dir =
             std::env::var("UMODEL_EXPORT_DIR").unwrap_or_else(|_| "exported".to_string());
-        let show_settings_on_start = std::env::var("UMODEL_START_SETTINGS").is_ok();
-        let view = match std::env::var("UMODEL_START_VIEW").as_deref() {
-            Ok("viewer") => AppView::Viewer,
-            Ok("browser") => AppView::Browser,
-            Ok("keys") => AppView::Keys,
-            Ok("exports") => AppView::Exports,
-            _ if std::env::var("UMODEL_ANIM_AUTOPLAY").is_ok() => AppView::Viewer,
-            _ => AppView::Home,
+        let start_sheet = std::env::var("UMODEL_START_SHEET").ok();
+        let show_package_picker_on_start = start_sheet.as_deref() == Some("packages");
+        let show_keys_on_start = start_sheet.as_deref() == Some("keys");
+        let show_export_on_start = start_sheet.as_deref() == Some("export");
+        let show_settings_on_start = std::env::var("UMODEL_START_SETTINGS").is_ok()
+            || start_sheet.as_deref() == Some("settings");
+        let library_width = if config.library_width > 0.0 {
+            config.library_width
+        } else {
+            320.0
+        };
+        let inspector_width = if config.inspector_width > 0.0 {
+            config.inspector_width
+        } else {
+            360.0
+        };
+        let library_collapsed = config.library_collapsed;
+        let inspector_collapsed = config.inspector_collapsed;
+        let timeline_open = config.timeline_open;
+        let inspector_tab = match std::env::var("UMODEL_START_TAB").as_deref() {
+            Ok("skeleton") => InspectorTab::Skeleton,
+            Ok("animation") => InspectorTab::Animation,
+            Ok("materials") => InspectorTab::Materials,
+            _ => InspectorTab::Objects,
         };
         let query = cx.new(|cx| {
             InputState::new(window, cx)
@@ -335,6 +376,7 @@ impl UModelApp {
                 .placeholder("Export folder")
                 .default_value(export_dir.clone())
         });
+        let workspace_state = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -345,6 +387,9 @@ impl UModelApp {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            }),
+            cx.observe_window_bounds(window, |this, window, _cx| {
+                this.window_bounds = Some(window.window_bounds());
             }),
         ];
         Ok(Self {
@@ -375,6 +420,7 @@ impl UModelApp {
             animation_time: 0.0,
             animation_playing: false,
             animation_speed: 1.0,
+            animation_loop: true,
             animation_loop_running: false,
             last_animation_tick: None,
             last_ui_sync: None,
@@ -394,14 +440,13 @@ impl UModelApp {
             lod: 0,
             lod_count: 1,
             show_skeleton: std::env::var("UMODEL_SHOW_SKELETON").is_ok(),
-            view,
             game_id,
             game_name,
             root_path: root_text,
             package_name: package_text,
             search_pattern: query_text,
-            inspector_tab: InspectorTab::Objects,
-            object_filter: ObjectFilter::All,
+            inspector_tab,
+            object_filter: ObjectFilter::Meshes,
             selected_object: None,
             asset_query,
             keys,
@@ -415,7 +460,18 @@ impl UModelApp {
             export_dir_input,
             export_message: None,
             exporting: false,
+            workspace_state,
+            library_width,
+            inspector_width,
+            library_collapsed,
+            inspector_collapsed,
+            timeline_open,
+            show_package_picker: show_package_picker_on_start,
+            show_keys: show_keys_on_start,
+            show_export: show_export_on_start,
             show_settings: show_settings_on_start,
+            timeline_rect: Rc::new(RefCell::new(None)),
+            window_bounds: Some(window.window_bounds()),
             settings_root,
             settings_package,
             settings_search,
@@ -473,19 +529,6 @@ impl UModelApp {
                 cx.notify();
             }
         }
-    }
-
-    fn search(&mut self, cx: &mut Context<Self>) {
-        let query = self.query.read(cx).value().to_string();
-        let shown = self
-            .visible_packages(&query)
-            .map_or(self.packages.len(), |matching| matching.len());
-        self.status = if query.trim().is_empty() && self.package_category == PackageCategory::All {
-            format!("{} packages", self.packages.len())
-        } else {
-            format!("{shown} of {} packages", self.packages.len())
-        };
-        cx.notify();
     }
 
     fn remember_package(&mut self, path: &str) {
@@ -560,7 +603,7 @@ impl UModelApp {
                 })
                 .await;
 
-            this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.session = Some(session);
                 this.loading = false;
                 match error {
@@ -580,7 +623,7 @@ impl UModelApp {
                         let first_mesh = this
                             .objects
                             .iter()
-                            .position(|(_, class)| class.contains("Mesh"));
+                            .position(|(_, class)| is_mesh_class(class));
                         if let Some(index) = first_mesh {
                             this.load_mesh(index, cx);
                         } else {
@@ -588,8 +631,7 @@ impl UModelApp {
                         }
                     }
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }
@@ -780,8 +822,9 @@ impl UModelApp {
 
     /// Keep the native overlay positioned over the inset viewport rect.
     fn sync_overlay_geometry(&mut self) -> Option<(u32, u32)> {
+        let hidden = self.overlay_hidden();
         let overlay = self.overlay.as_mut()?;
-        if self.show_settings {
+        if hidden {
             overlay.hide();
             return None;
         }
@@ -972,7 +1015,55 @@ impl UModelApp {
         self.restart_scan(root, package, search, cx);
     }
 
+    fn welcome_visible(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    fn overlay_hidden(&self) -> bool {
+        self.show_package_picker
+            || self.show_keys
+            || self.show_export
+            || self.show_settings
+            || self.welcome_visible()
+    }
+
+    fn install_window_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let entity = entity.clone();
+            entity.update(cx, |this, cx| {
+                this.window_bounds = Some(window.window_bounds());
+                this.persist_config();
+                cx.notify();
+            });
+            true
+        });
+    }
+
+    fn browse_game_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose a game Content folder");
+        if std::path::Path::new(&self.root_path).exists() {
+            dialog = dialog.set_directory(std::path::Path::new(&self.root_path));
+        }
+        let Some(path) = dialog.pick_folder() else {
+            return;
+        };
+        let root = path.to_string_lossy().into_owned();
+        self.settings_root
+            .update(cx, |state, cx| state.set_value(root, window, cx));
+        cx.notify();
+    }
+
     fn persist_config(&self) {
+        let bounds = self
+            .window_bounds
+            .as_ref()
+            .map(|bounds| bounds.get_bounds())
+            .unwrap_or_default();
+        let maximized = matches!(
+            self.window_bounds.as_ref(),
+            Some(WindowBounds::Maximized(_)) | Some(WindowBounds::Fullscreen(_))
+        );
         save_config(&Config {
             game_id: self.game_id,
             game_name: self.game_name.clone(),
@@ -984,23 +1075,17 @@ impl UModelApp {
                 .to_string(),
             search: self.search_pattern.clone(),
             format: self.export_format.clone(),
+            library_width: self.library_width,
+            inspector_width: self.inspector_width,
+            library_collapsed: self.library_collapsed,
+            inspector_collapsed: self.inspector_collapsed,
+            timeline_open: self.timeline_open,
+            window_x: f32::from(bounds.origin.x),
+            window_y: f32::from(bounds.origin.y),
+            window_w: f32::from(bounds.size.width),
+            window_h: f32::from(bounds.size.height),
+            window_maximized: maximized,
         });
-    }
-
-    fn set_view(&mut self, view: AppView, cx: &mut Context<Self>) {
-        if self.view == view {
-            return;
-        }
-        self.view = view;
-        match view {
-            AppView::Viewer => self.viewport_dirty = true,
-            _ => {
-                if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.hide();
-                }
-            }
-        }
-        cx.notify();
     }
 
     fn restart_scan(
@@ -1052,7 +1137,6 @@ impl UModelApp {
         let package = self.package_name.clone();
         let search = self.search_pattern.clone();
         self.restart_scan(root, package, search, cx);
-        self.set_view(AppView::Home, cx);
     }
 
     fn select_object(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1062,7 +1146,7 @@ impl UModelApp {
         self.selected_object = Some(index);
         if class.contains("MorphTarget") {
             self.apply_morph(name, cx);
-        } else if class.contains("Mesh") {
+        } else if is_mesh_class(&class) {
             self.load_mesh(index, cx);
         }
         cx.notify();
@@ -1261,7 +1345,7 @@ impl UModelApp {
                     (session, exported, error)
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
                 // If a rescan started while the export was running, keep the
                 // newly loaded session instead of restoring the exported one.
                 if this.session.is_none() {
@@ -1282,8 +1366,7 @@ impl UModelApp {
                     this.status = message;
                 }
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
     }
@@ -1328,19 +1411,73 @@ impl UModelApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
-                                Label::new("Workspace")
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        Label::new("Workspace")
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD),
+                                    )
+                                    .child(
+                                        Label::new("Game files, package and export defaults")
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary()),
+                                    ),
                             )
                             .child(
-                                Label::new("Game files, package and export defaults")
-                                    .text_xs()
-                                    .text_color(theme::text_tertiary()),
+                                ui_icon_button("settings-close", IconName::X, false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_settings = false;
+                                        this.viewport_dirty = true;
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
                     )
-                    .child(field("settings-root", "Game root", &self.settings_root))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                Label::new("Game root")
+                                    .id("settings-root-label")
+                                    .text_xs()
+                                    .text_color(theme::text_secondary()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.settings_root).w_full()),
+                                    )
+                                    .child(
+                                        ui_button(
+                                            "settings-browse",
+                                            "Browse",
+                                            false,
+                                            Some(IconName::FolderOpen),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.browse_game_root(window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
                     .child(field("settings-package", "Package", &self.settings_package))
                     .child(field(
                         "settings-search",
@@ -1356,8 +1493,26 @@ impl UModelApp {
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .justify_end()
                             .gap(px(6.))
+                            .child(
+                                ui_small_button("settings-reset-layout", "Reset layout", false)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.library_collapsed = false;
+                                        this.inspector_collapsed = false;
+                                        this.library_width = 320.0;
+                                        this.inspector_width = 360.0;
+                                        this.timeline_open = true;
+                                        this.workspace_state.update(cx, |state, cx| {
+                                            state.resize_panel(0, px(320.), window, cx);
+                                            state.resize_panel(2, px(360.), window, cx);
+                                        });
+                                        this.viewport_dirty = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
                             .child(
                                 ui_button("settings-cancel", "Cancel", false, Some(IconName::X))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1372,6 +1527,12 @@ impl UModelApp {
                                         this.apply_settings(window, cx)
                                     })),
                             ),
+                    )
+                    .with_animation(
+                        "settings-sheet",
+                        Animation::new(Duration::from_millis(160))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                        |this, delta| this.opacity(delta),
                     ),
             )
     }
@@ -1786,7 +1947,7 @@ impl UModelApp {
                     (session, infos, count)
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.session = Some(session);
                 this.animation_loading = false;
                 let mut infos = infos;
@@ -1826,8 +1987,7 @@ impl UModelApp {
                     this.last_animation_tick = Some(Instant::now());
                 }
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
     }
@@ -1853,6 +2013,14 @@ impl UModelApp {
         }
         self.animation_playing = !self.animation_playing;
         if self.animation_playing {
+            let duration = self
+                .selected_animation
+                .and_then(|index| self.animations.get(index))
+                .map(|anim| anim.duration())
+                .unwrap_or(0.0);
+            if duration > 0.0 && self.animation_time >= duration - 0.001 {
+                self.animation_time = 0.0;
+            }
             self.last_animation_tick = Some(Instant::now());
             self.start_animation_loop(window, cx);
             self.status = "Playing".to_string();
@@ -1890,8 +2058,19 @@ impl UModelApp {
             .map(|anim| anim.duration())
             .unwrap_or(0.0)
             .max(0.001);
-        self.animation_time =
-            (self.animation_time + dt * self.animation_speed).rem_euclid(duration);
+        let next = self.animation_time + dt * self.animation_speed;
+        let stopped = if self.animation_loop {
+            self.animation_time = next.rem_euclid(duration);
+            false
+        } else if next >= duration {
+            self.animation_time = duration;
+            self.animation_playing = false;
+            self.status = "Paused".to_string();
+            true
+        } else {
+            self.animation_time = next;
+            false
+        };
         let work_start = Instant::now();
         self.apply_animation_pose(cx);
         if std::env::var("UMODEL_PERF_DEBUG").is_ok() {
@@ -1909,7 +2088,7 @@ impl UModelApp {
         let ui_ms = std::env::var("UMODEL_ANIM_UI_MS")
             .ok()
             .and_then(|value| value.parse::<u128>().ok())
-            .unwrap_or(90);
+            .unwrap_or(33);
         if self
             .last_ui_sync
             .map_or(true, |last| last.elapsed().as_millis() >= ui_ms)
@@ -1917,6 +2096,14 @@ impl UModelApp {
             self.last_ui_sync = Some(Instant::now());
             cx.notify();
         }
+        if stopped {
+            cx.notify();
+        }
+    }
+
+    fn toggle_animation_loop(&mut self, cx: &mut Context<Self>) {
+        self.animation_loop = !self.animation_loop;
+        cx.notify();
     }
 
     fn apply_animation_pose(&mut self, cx: &mut Context<Self>) {
@@ -1967,21 +2154,6 @@ impl UModelApp {
         }
         self.bone_local = locals;
         self.apply_pose(cx);
-    }
-
-    fn seek_animation(&mut self, delta_seconds: f32, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_animation else {
-            return;
-        };
-        let duration = self
-            .animations
-            .get(index)
-            .map(|anim| anim.duration())
-            .unwrap_or(0.0)
-            .max(0.001);
-        self.animation_time = (self.animation_time + delta_seconds).rem_euclid(duration);
-        self.apply_animation_pose(cx);
-        cx.notify();
     }
 
     fn cycle_animation_speed(&mut self, cx: &mut Context<Self>) {
@@ -2156,7 +2328,10 @@ fn config_path() -> std::path::PathBuf {
 }
 
 fn load_config() -> Config {
-    let mut config = Config::default();
+    let mut config = Config {
+        timeline_open: true,
+        ..Config::default()
+    };
     let Ok(text) = std::fs::read_to_string(config_path()) else {
         return config;
     };
@@ -2172,6 +2347,16 @@ fn load_config() -> Config {
             "package" => config.package = value.to_string(),
             "search" => config.search = value.to_string(),
             "format" => config.format = value.to_string(),
+            "library_width" => config.library_width = value.parse().unwrap_or(0.0),
+            "inspector_width" => config.inspector_width = value.parse().unwrap_or(0.0),
+            "library_collapsed" => config.library_collapsed = value == "1",
+            "inspector_collapsed" => config.inspector_collapsed = value == "1",
+            "timeline_open" => config.timeline_open = value != "0",
+            "window_x" => config.window_x = value.parse().unwrap_or(0.0),
+            "window_y" => config.window_y = value.parse().unwrap_or(0.0),
+            "window_w" => config.window_w = value.parse().unwrap_or(0.0),
+            "window_h" => config.window_h = value.parse().unwrap_or(0.0),
+            "window_maximized" => config.window_maximized = value == "1",
             _ => {}
         }
     }
@@ -2189,8 +2374,25 @@ fn save_config(config: &Config) {
         let _ = std::fs::create_dir_all(parent);
     }
     let text = format!(
-        "game_id={}\ngame_name={}\nroot={}\npackage={}\nsearch={}\nformat={}\n",
-        config.game_id, config.game_name, config.root, config.package, config.search, config.format
+        "game_id={}\ngame_name={}\nroot={}\npackage={}\nsearch={}\nformat={}\n\
+library_width={:.1}\ninspector_width={:.1}\nlibrary_collapsed={}\ninspector_collapsed={}\ntimeline_open={}\n\
+window_x={:.1}\nwindow_y={:.1}\nwindow_w={:.1}\nwindow_h={:.1}\nwindow_maximized={}\n",
+        config.game_id,
+        config.game_name,
+        config.root,
+        config.package,
+        config.search,
+        config.format,
+        config.library_width,
+        config.inspector_width,
+        config.library_collapsed as u8,
+        config.inspector_collapsed as u8,
+        config.timeline_open as u8,
+        config.window_x,
+        config.window_y,
+        config.window_w,
+        config.window_h,
+        config.window_maximized as u8,
     );
     if let Err(error) = std::fs::write(&path, text) {
         eprintln!("config save failed: {error}");
@@ -2390,7 +2592,7 @@ fn load_workspace(root: &str, package: &str, _search: &str, game_id: i32) -> Loa
         objects.push((session.object_name(i), session.object_class(i)));
     }
 
-    let mesh_index = objects.iter().position(|(_, class)| class.contains("Mesh"));
+    let mesh_index = objects.iter().position(|(_, class)| is_mesh_class(class));
     let status = match mesh_index {
         Some(_) => format!("{} objects", objects.len()),
         None => "No mesh object found in package".to_string(),
@@ -2522,46 +2724,6 @@ fn ui_icon_button(id: &'static str, icon: IconName, active: bool) -> Stateful<Di
         .child(Icon::new(icon).size(px(15.)))
 }
 
-fn ui_nav_item(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    active: bool,
-    count: Option<usize>,
-) -> Stateful<Div> {
-    div()
-        .relative()
-        .id(id)
-        .h(px(34.))
-        .px(px(10.))
-        .rounded(px(theme::RADIUS_SM))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(10.))
-        .cursor_pointer()
-        .bg(if active {
-            theme::selection()
-        } else {
-            theme::transparent()
-        })
-        .text_color(if active {
-            theme::text()
-        } else {
-            theme::text_secondary()
-        })
-        .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
-        .children(active.then(|| theme::selection_pill()))
-        .child(Icon::new(icon).size(px(15.)).text_color(if active {
-            theme::accent()
-        } else {
-            theme::text_tertiary()
-        }))
-        .child(Label::new(label).text_size(px(12.5)))
-        .child(div().flex_1())
-        .children(count.map(theme::count_chip))
-}
-
 fn ui_stat_row(
     id: &'static str,
     label: &'static str,
@@ -2677,9 +2839,10 @@ impl UModelApp {
             .enumerate()
             .filter(|(_, (name, class))| {
                 let matches_filter = match self.object_filter {
-                    ObjectFilter::All => true,
-                    ObjectFilter::Meshes => class.contains("Mesh"),
-                    ObjectFilter::Morphs => class.contains("MorphTarget"),
+                    // Morph targets are modifiers shown in Details, not
+                    // standalone entries in the object library.
+                    ObjectFilter::All => !class.contains("MorphTarget"),
+                    ObjectFilter::Meshes => is_mesh_class(class),
                 };
                 matches_filter && (needle.is_empty() || name.to_lowercase().contains(&needle))
             })
@@ -2687,11 +2850,59 @@ impl UModelApp {
             .collect()
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn open_package_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_package_picker = true;
+        self.show_keys = false;
+        self.show_export = false;
+        self.show_settings = false;
+        self.viewport_dirty = true;
+        self.query.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open_keys(&mut self, cx: &mut Context<Self>) {
+        self.show_keys = true;
+        self.show_package_picker = false;
+        self.show_export = false;
+        self.show_settings = false;
+        self.viewport_dirty = true;
+        cx.notify();
+    }
+
+    fn open_export(&mut self, cx: &mut Context<Self>) {
+        self.show_export = true;
+        self.show_package_picker = false;
+        self.show_keys = false;
+        self.show_settings = false;
+        self.viewport_dirty = true;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        self.show_package_picker = false;
+        self.show_keys = false;
+        self.show_export = false;
+        self.viewport_dirty = true;
+        cx.notify();
+    }
+
+    fn close_sheets(&mut self, cx: &mut Context<Self>) {
+        self.show_package_picker = false;
+        self.show_keys = false;
+        self.show_export = false;
+        self.show_settings = false;
+        self.viewport_dirty = true;
+        cx.notify();
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let game_name = self.game_name.clone();
         let package_name = self.package_name.clone();
         let keys = self.keys_total();
         let keys_dirty = self.keys_dirty;
+        let library_open = !self.library_collapsed;
+        let inspector_open = !self.inspector_collapsed;
 
         div()
             .h(px(theme::TITLEBAR_H))
@@ -2700,21 +2911,18 @@ impl UModelApp {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .px(px(16.))
+            .px(px(14.))
             .border_b_1()
             .border_color(theme::divider())
             .child(
                 div()
-                    .id("brand")
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(9.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Home, cx)))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .size(px(28.))
+                            .size(px(26.))
                             .rounded(px(8.))
                             .bg(linear_gradient(
                                 135.0,
@@ -2726,7 +2934,7 @@ impl UModelApp {
                             .justify_center()
                             .child(
                                 Label::new("U")
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::accent_text()),
                             ),
@@ -2737,23 +2945,30 @@ impl UModelApp {
                             .flex_col()
                             .child(
                                 Label::new("UEViewer")
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD),
                             )
                             .child(
-                                Label::new("UNREAL ASSET STUDIO")
-                                    .text_size(px(8.5))
+                                Label::new("ASSET STUDIO")
+                                    .text_size(px(8.))
                                     .text_color(theme::text_muted()),
                             ),
                     ),
             )
-            .child(div().w(px(1.)).h(px(22.)).bg(theme::divider()))
+            .child(div().w(px(1.)).h(px(20.)).bg(theme::divider()))
             .child(
                 div()
+                    .id("top-workspace")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .hover(|s| s.bg(theme::surface_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
                     .child(
                         Icon::new(IconName::Gamepad2)
                             .size(px(13.))
@@ -2761,17 +2976,17 @@ impl UModelApp {
                     )
                     .child(
                         Label::new(game_name)
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .text_color(theme::text_secondary()),
                     )
                     .child(
                         Icon::new(IconName::ChevronRight)
-                            .size(px(12.))
+                            .size(px(11.))
                             .text_color(theme::text_muted()),
                     )
                     .child(
                         Label::new(package_name)
-                            .text_size(px(12.))
+                            .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
                             .truncate(),
                     ),
@@ -2779,14 +2994,67 @@ impl UModelApp {
             .child(div().flex_1())
             .child(
                 div()
-                    .id("title-keys")
+                    .id("top-search")
                     .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(7.))
+                    .w(px(270.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .bg(theme::surface_soft())
+                    .border_1()
+                    .border_color(theme::border())
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(7.))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::surface_hover())
+                            .border_color(theme::border_strong())
+                    })
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_package_picker(window, cx)),
+                    )
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(13.))
+                            .text_color(theme::text_tertiary()),
+                    )
+                    .child(
+                        Label::new("Search packages")
+                            .text_size(px(11.5))
+                            .text_color(theme::text_tertiary()),
+                    )
+                    .child(div().flex_1())
+                    .child(theme::count_chip(self.packages.len())),
+            )
+            .child(
+                ui_icon_button("top-library", IconName::PanelLeft, library_open).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.library_collapsed = !this.library_collapsed;
+                        this.viewport_dirty = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                ui_icon_button("top-inspector", IconName::PanelRight, inspector_open).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.inspector_collapsed = !this.inspector_collapsed;
+                        this.viewport_dirty = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .id("top-keys")
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
                     .cursor_pointer()
                     .bg(if keys_dirty {
                         theme::accent_soft()
@@ -2800,10 +3068,10 @@ impl UModelApp {
                         theme::border()
                     })
                     .hover(|s| s.bg(theme::surface_hover()))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Keys, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_keys(cx)))
                     .child(
                         Icon::new(IconName::KeyRound)
-                            .size(px(14.))
+                            .size(px(13.))
                             .text_color(if keys_dirty {
                                 theme::accent_warm()
                             } else {
@@ -2812,204 +3080,51 @@ impl UModelApp {
                     )
                     .child(
                         Label::new("Keys")
-                            .text_size(px(11.5))
+                            .text_size(px(11.))
                             .text_color(theme::text_secondary()),
                     )
                     .child(theme::count_chip(keys))
                     .children(keys_dirty.then(|| theme::dot(theme::warning()))),
             )
             .child(
-                ui_button("title-export", "Export", true, Some(IconName::Download))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Exports, cx))),
-            )
-            .child(
-                ui_icon_button("title-settings", IconName::Settings, self.show_settings).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.show_settings = true;
-                        cx.notify();
-                    }),
-                ),
+                ui_icon_button("top-settings", IconName::Settings, self.show_settings)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .into_any_element()
     }
 
-    fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = self.view;
-        let tab = self.inspector_tab;
-        let objects = self.objects.len();
-        let bones = self.bones.len();
-        let animations = self.animations.len();
-        let materials = self.materials.len();
-        let packages = self.packages.len();
-        let keys = self.keys_total();
-        let game_name = self.game_name.clone();
-        let root_path = self.root_path.clone();
-        let healthy = !self.loading && keys > 0;
-
-        let item = |id: &'static str,
-                    icon: IconName,
-                    label: &'static str,
-                    active: bool,
-                    count: Option<usize>,
-                    tab: Option<InspectorTab>| {
-            ui_nav_item(id, icon, label, active, count).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Some(tab) = tab {
-                        this.inspector_tab = tab;
-                        this.set_view(AppView::Viewer, cx);
-                    }
-                },
-            ))
-        };
+    fn render_workspace(&self, cx: &mut Context<Self>) -> AnyElement {
+        let group = h_resizable("workspace")
+            .with_state(&self.workspace_state)
+            .child(
+                resizable_panel()
+                    .visible(!self.library_collapsed)
+                    .size(px(self.library_width))
+                    .size_range(px(240.)..px(520.))
+                    .child(self.render_library(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(420.)..px(100000.))
+                    .child(self.render_viewport_panel(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .visible(!self.inspector_collapsed)
+                    .size(px(self.inspector_width))
+                    .size_range(px(280.)..px(560.))
+                    .child(self.render_inspector(cx)),
+            );
 
         div()
-            .w(px(theme::RAIL_W))
-            .flex_shrink_0()
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(10.))
-            .py(px(12.))
-            .border_r_1()
-            .border_color(theme::divider())
-            .child(theme::eyebrow("WORKSPACE"))
-            .child(
-                ui_nav_item(
-                    "nav-home",
-                    IconName::House,
-                    "Home",
-                    view == AppView::Home,
-                    None,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Home, cx))),
-            )
-            .child(
-                ui_nav_item(
-                    "nav-browser",
-                    IconName::FolderOpen,
-                    "Browser",
-                    view == AppView::Browser,
-                    Some(packages),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Browser, cx))),
-            )
-            .child(
-                ui_nav_item(
-                    "nav-viewer",
-                    IconName::Box,
-                    "Model viewer",
-                    view == AppView::Viewer,
-                    None,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Viewer, cx))),
-            )
-            .child(
-                ui_nav_item(
-                    "nav-exports",
-                    IconName::Download,
-                    "Exports",
-                    view == AppView::Exports,
-                    None,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Exports, cx))),
-            )
-            .child(div().h(px(12.)))
-            .child(theme::eyebrow("ASSETS"))
-            .child(item(
-                "nav-objects",
-                IconName::Boxes,
-                "Objects",
-                view == AppView::Viewer && tab == InspectorTab::Objects,
-                Some(objects),
-                Some(InspectorTab::Objects),
-            ))
-            .child(item(
-                "nav-skeleton",
-                IconName::Bone,
-                "Skeleton",
-                view == AppView::Viewer && tab == InspectorTab::Skeleton,
-                Some(bones),
-                Some(InspectorTab::Skeleton),
-            ))
-            .child(item(
-                "nav-animation",
-                IconName::Play,
-                "Animation",
-                view == AppView::Viewer && tab == InspectorTab::Animation,
-                Some(animations),
-                Some(InspectorTab::Animation),
-            ))
-            .child(item(
-                "nav-materials",
-                IconName::Layers,
-                "Materials",
-                view == AppView::Viewer && tab == InspectorTab::Materials,
-                Some(materials),
-                Some(InspectorTab::Materials),
-            ))
-            .child(div().h(px(12.)))
-            .child(theme::eyebrow("SECURITY"))
-            .child(
-                ui_nav_item(
-                    "nav-keys",
-                    IconName::ShieldCheck,
-                    "AES keys",
-                    view == AppView::Keys,
-                    Some(keys),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Keys, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(theme::surface_soft())
-                    .border_1()
-                    .border_color(theme::divider())
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(theme::dot(if healthy {
-                                theme::success()
-                            } else {
-                                theme::warning()
-                            }))
-                            .child(
-                                Label::new(game_name)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        Label::new(root_path)
-                            .text_size(px(9.5))
-                            .text_color(theme::text_muted())
-                            .truncate(),
-                    )
-                    .child(
-                        ui_small_button("rail-change-game", "Change folder", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_game_folder(cx))),
-                    ),
-            )
-            .child(
-                Label::new(format!("UEViewer {}", Session::version()))
-                    .text_size(px(9.5))
-                    .text_color(theme::text_muted()),
-            )
+            .child(group)
             .into_any_element()
     }
 
     fn render_statusbar(&self) -> AnyElement {
-        let status = self.status.clone();
         let counts = format!(
             "{} packages · {} objects · {} animations · {} bones",
             theme::format_count(self.packages.len()),
@@ -3018,13 +3133,20 @@ impl UModelApp {
             theme::format_count(self.bones.len())
         );
         let backend = if self.overlay_active {
-            if self.view == AppView::Viewer {
-                "GPU overlay"
+            if self.overlay_hidden() {
+                "GPU paused"
             } else {
-                "GPU ready"
+                "GPU overlay"
             }
         } else {
             "CPU readback"
+        };
+        let status_icon: AnyElement = if self.loading {
+            Spinner::new()
+                .color(theme::accent_warm())
+                .into_any_element()
+        } else {
+            theme::dot(theme::success()).into_any_element()
         };
         div()
             .h(px(theme::STATUS_H))
@@ -3032,18 +3154,21 @@ impl UModelApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
-            .px(px(14.))
+            .gap(px(8.))
+            .px(px(12.))
             .border_t_1()
             .border_color(theme::divider())
             .bg(theme::bg())
-            .child(theme::dot(if self.loading {
-                theme::warning()
-            } else {
-                theme::success()
-            }))
             .child(
-                Label::new(status)
+                div()
+                    .size(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(status_icon),
+            )
+            .child(
+                Label::new(self.status.clone())
                     .text_size(px(10.5))
                     .text_color(theme::text_secondary())
                     .truncate(),
@@ -3063,713 +3188,551 @@ impl UModelApp {
             .into_any_element()
     }
 
-    fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
-        let game_name = self.game_name.clone();
-        let root_path = self.root_path.clone();
-        let keys = self.keys_total();
-        let packages = self.packages.clone();
-        let objects = self.objects.len();
-        let bones = self.bones.len();
-        let animations = self.animations.len();
-        let materials = self.materials.len();
+    fn render_library(&self, cx: &mut Context<Self>) -> AnyElement {
+        let objects = self.objects.clone();
+        let query = self.asset_query.read(cx).value().to_string();
+        let filter = self.object_filter;
+        let visible = self.visible_objects(&query);
+        let selected = self.selected_object;
+        let current_mesh = self.current_mesh;
+        let package_name = self.package_name.clone();
         let loading = self.loading;
-        let status = self.status.clone();
-        let export_format = self.export_format.clone();
-        let session_ready = self.session.is_some();
-        let selected_package = self.selected_package.clone();
+        let entity = cx.entity();
 
-        let action =
-            |id: &'static str, icon: IconName, title: &'static str, body: String, accent: bool| {
-                let color = if accent {
-                    theme::accent()
-                } else {
-                    theme::info()
-                };
-                let mut fill = color;
-                fill.a = 0.12;
-                div()
-                    .id(id)
-                    .flex_1()
-                    .p(px(14.))
-                    .rounded(px(10.))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(theme::border())
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(theme::surface_raised())
-                            .border_color(theme::border_strong())
+        let meshes: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|index| {
+                objects
+                    .get(*index)
+                    .is_some_and(|(_, class)| is_mesh_class(class))
+            })
+            .collect();
+        let others: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|index| {
+                objects
+                    .get(*index)
+                    .is_some_and(|(_, class)| !is_mesh_class(class))
+            })
+            .collect();
+        let has_meshes = !meshes.is_empty();
+        let mut rows: Vec<LibraryRow> = Vec::new();
+        if has_meshes {
+            rows.push(LibraryRow::Header("Meshes", meshes.len()));
+            rows.extend(meshes.into_iter().map(LibraryRow::Object));
+        }
+        if filter == ObjectFilter::All && !others.is_empty() {
+            rows.push(LibraryRow::Header("Other objects", others.len()));
+            rows.extend(others.into_iter().map(LibraryRow::Object));
+        }
+        let visible_count = visible.len();
+
+        let list: AnyElement = if loading && objects.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(Spinner::new().color(theme::accent_warm()))
+                .child(
+                    Label::new("Loading package…")
+                        .text_size(px(11.))
+                        .text_color(theme::text_tertiary()),
+                )
+                .into_any_element()
+        } else if objects.is_empty() {
+            ui_empty(
+                "library-empty",
+                IconName::Package,
+                "No objects",
+                "Choose a package from the package picker.",
+            )
+            .into_any_element()
+        } else if !has_meshes && filter == ObjectFilter::Meshes {
+            ui_empty(
+                "library-no-mesh",
+                IconName::Box,
+                "No mesh in this package",
+                "Switch to All objects or open another package.",
+            )
+            .into_any_element()
+        } else if rows.is_empty() {
+            ui_empty(
+                "library-empty-filter",
+                IconName::Search,
+                "Nothing matches",
+                "Try a different search or switch to All objects.",
+            )
+            .into_any_element()
+        } else {
+            let list_objects = objects.clone();
+            let list_rows = rows.clone();
+            let list_entity = entity.clone();
+            uniform_list("library-objects", rows.len(), move |range, _, _| {
+                let objects = list_objects.clone();
+                let rows = list_rows.clone();
+                let entity = list_entity.clone();
+                range
+                    .map(|row| match &rows[row] {
+                        LibraryRow::Header(label, count) => div()
+                            .id(SharedString::from(format!("library-head-{label}")))
+                            .h(px(28.))
+                            .w_full()
+                            .px(px(10.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(*label)
+                                    .text_size(px(9.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .child(theme::count_chip(*count))
+                            .into_any_element(),
+                        LibraryRow::Object(index) => {
+                            let index = *index;
+                            let (name, class) = objects[index].clone();
+                            let is_mesh = is_mesh_class(&class);
+                            let active = selected == Some(index) || current_mesh == Some(index);
+                            let entity = entity.clone();
+                            div()
+                                .relative()
+                                .id(SharedString::from(format!("library-object-{index}")))
+                                .h(px(30.))
+                                .w_full()
+                                .px(px(8.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    theme::selection()
+                                } else {
+                                    theme::transparent()
+                                })
+                                .hover(|style| style.bg(theme::surface_hover()))
+                                .children(active.then(|| theme::selection_pill()))
+                                .child(
+                                    Icon::new(if is_mesh {
+                                        IconName::Box
+                                    } else {
+                                        IconName::FileBox
+                                    })
+                                    .size(px(13.))
+                                    .text_color(if is_mesh {
+                                        theme::accent()
+                                    } else {
+                                        theme::text_tertiary()
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Label::new(name).text_size(px(11.5)).truncate()),
+                                )
+                                .child(
+                                    Label::new(if is_mesh { "mesh" } else { "object" })
+                                        .text_size(px(9.))
+                                        .text_color(if is_mesh {
+                                            theme::accent_warm()
+                                        } else {
+                                            theme::text_muted()
+                                        }),
+                                )
+                                .on_click(move |_, _, app: &mut App| {
+                                    let entity = entity.clone();
+                                    entity
+                                        .update(app, move |this, cx| this.select_object(index, cx));
+                                })
+                                .into_any_element()
+                        }
                     })
+                    .collect::<Vec<_>>()
+            })
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+
+        div()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .rounded(px(8.))
-                            .bg(fill)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(icon).size(px(15.)).text_color(if accent {
-                                theme::accent_warm()
-                            } else {
-                                theme::info()
-                            })),
-                    )
-                    .child(
-                        Label::new(title)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .child(
-                        Label::new(body)
-                            .text_size(px(10.5))
-                            .text_color(theme::text_tertiary()),
-                    )
-            };
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .flex_1()
-                    .child(theme::eyebrow("WORKSPACE"))
-                    .child(
-                        Label::new("Welcome back")
-                            .text_size(px(26.))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .child(
-                        Label::new(
-                            "Mount a game, browse its packages, inspect meshes and export them.",
-                        )
-                        .text_size(px(12.))
-                        .text_color(theme::text_tertiary()),
-                    ),
-            )
-            .child(
-                ui_button(
-                    "home-browse",
-                    "Browse assets",
-                    false,
-                    Some(IconName::FolderOpen),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Browser, cx))),
-            )
-            .child(
-                ui_button("home-view", "Open viewer", true, Some(IconName::Box))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Viewer, cx))),
-            );
-
-        let game_card =
-            div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .p(px(20.))
-                .rounded(px(theme::RADIUS))
-                .overflow_hidden()
-                .bg(linear_gradient(
-                    140.0,
-                    linear_color_stop(theme::surface_raised(), 0.0),
-                    linear_color_stop(theme::surface(), 1.0),
-                ))
-                .border_1()
-                .border_color(theme::border())
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(24.))
-                        .top(px(0.))
-                        .bottom(px(0.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Gamepad2)
-                                .size(px(150.))
-                                .text_color(theme::surface_soft()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(
-                                    div()
-                                        .size(px(44.))
-                                        .rounded(px(12.))
-                                        .bg(theme::accent_soft())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Icon::new(IconName::Gamepad2)
-                                                .size(px(22.))
-                                                .text_color(theme::accent_warm()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(theme::eyebrow("CURRENT GAME"))
-                                        .child(
-                                            Label::new(game_name)
-                                                .text_size(px(22.))
-                                                .font_weight(FontWeight::BOLD),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    Icon::new(IconName::FolderOpen)
-                                        .size(px(13.))
-                                        .text_color(theme::text_muted()),
-                                )
-                                .child(
-                                    Label::new(root_path.clone())
-                                        .text_size(px(11.5))
-                                        .text_color(theme::text_tertiary())
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    ui_small_button("preset-wuwa", "Wuthering Waves", true)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let package = this.package_name.clone();
-                                            let search = this.search_pattern.clone();
-                                            this.restart_scan(
-                                                DEFAULT_ROOT.to_string(),
-                                                package,
-                                                search,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    ui_small_button("preset-browse", "Browse folder", false)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.open_game_folder(cx)),
-                                        ),
-                                )
-                                .child(
-                                    Label::new("Game profile")
-                                        .text_size(px(9.5))
-                                        .text_color(theme::text_muted()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(theme::pill(
-                                    format!("{keys} AES keys"),
-                                    if keys > 0 {
-                                        theme::success()
-                                    } else {
-                                        theme::danger()
-                                    },
-                                ))
-                                .child(theme::pill(
-                                    format!("{} packages", theme::format_count(packages.len())),
-                                    theme::info(),
-                                ))
-                                .child(theme::pill(
-                                    format!("{} objects", theme::format_count(objects)),
-                                    theme::accent(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    ui_button(
-                                        "home-open-viewer",
-                                        "Open viewer",
-                                        true,
-                                        Some(IconName::Box),
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.set_view(AppView::Viewer, cx),
-                                    )),
-                                )
-                                .child(
-                                    ui_button(
-                                        "home-open-browser",
-                                        "Browse assets",
-                                        false,
-                                        Some(IconName::FolderOpen),
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.set_view(AppView::Browser, cx),
-                                    )),
-                                )
-                                .child(
-                                    ui_button(
-                                        "home-change-folder",
-                                        "Change folder",
-                                        false,
-                                        Some(IconName::FolderCog),
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.open_game_folder(cx)),
-                                    ),
-                                ),
-                        ),
-                );
-
-        let session_card = div()
-            .w(px(336.))
-            .flex_shrink_0()
-            .p(px(18.))
-            .rounded(px(theme::RADIUS))
-            .bg(theme::surface())
-            .border_1()
-            .border_color(theme::border())
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(theme::eyebrow("SESSION"))
-                    .child(theme::pill(
-                        if loading {
-                            "Scanning".to_string()
-                        } else if keys == 0 {
-                            "No keys".to_string()
-                        } else {
-                            "Ready".to_string()
-                        },
-                        if loading {
-                            theme::warning()
-                        } else if keys == 0 {
-                            theme::danger()
-                        } else {
-                            theme::success()
-                        },
-                    )),
-            )
-            .child(theme::divider_line())
-            .child(ui_stat_row(
-                "stat-game-files",
-                "Game files",
-                if session_ready {
-                    "Mounted"
-                } else {
-                    "Not mounted"
-                },
-            ))
-            .child(ui_stat_row(
-                "stat-packages",
-                "Packages",
-                theme::format_count(packages.len()),
-            ))
-            .child(ui_stat_row(
-                "stat-objects",
-                "Objects",
-                theme::format_count(objects),
-            ))
-            .child(ui_stat_row(
-                "stat-bones",
-                "Bones",
-                theme::format_count(bones),
-            ))
-            .child(ui_stat_row(
-                "stat-animations",
-                "Animations",
-                theme::format_count(animations),
-            ))
-            .child(ui_stat_row(
-                "stat-materials",
-                "Materials",
-                materials.to_string(),
-            ))
-            .child(ui_stat_row("stat-keys", "AES keys", keys.to_string()))
-            .child(ui_stat_row(
-                "stat-format",
-                "Export format",
-                export_format.clone(),
-            ))
-            .child(theme::divider_line())
-            .child(
-                Label::new(status)
-                    .text_size(px(10.5))
-                    .text_color(theme::text_tertiary()),
-            );
-
-        let actions = div()
-            .flex()
-            .flex_row()
-            .gap(px(12.))
-            .child(
-                action(
-                    "home-action-keys",
-                    IconName::KeyRound,
-                    "Manage AES keys",
-                    format!("{keys} keys · import, add or rotate"),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Keys, cx))),
-            )
-            .child(
-                action(
-                    "home-action-export",
-                    IconName::Download,
-                    "Export a mesh",
-                    format!("{export_format} · glTF, PSK or MD5"),
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Exports, cx))),
-            )
-            .child(
-                action(
-                    "home-action-settings",
-                    IconName::SlidersHorizontal,
-                    "Workspace settings",
-                    "Root, package and defaults".to_string(),
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_settings = true;
-                    cx.notify();
-                })),
-            );
-
-        let recent = theme::panel().flex().flex_col().child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(16.))
-                .py(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(
-                            Icon::new(IconName::Package)
-                                .size(px(14.))
-                                .text_color(theme::text_tertiary()),
-                        )
-                        .child(
-                            Label::new("Recent packages")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::BOLD),
-                        )
-                        .child(theme::count_chip(self.recent_packages.len())),
-                )
-                .child(
-                    ui_small_button("home-all-packages", "View all", false).on_click(
-                        cx.listener(|this, _, _, cx| this.set_view(AppView::Browser, cx)),
-                    ),
-                ),
-        );
-        let recent_packages = self.recent_packages.clone();
-        let recent_rows: Vec<AnyElement> = if packages.is_empty() {
-            vec![
-                ui_empty(
-                    "home-no-packages",
-                    IconName::Package,
-                    "No packages yet",
-                    "Choose a game folder to scan for packages.",
-                )
-                .into_any_element(),
-            ]
-        } else if recent_packages.is_empty() {
-            vec![
-                ui_empty(
-                    "home-no-recent-packages",
-                    IconName::Package,
-                    "No recent packages",
-                    "Open one from the browser; it will appear here.",
-                )
-                .into_any_element(),
-            ]
-        } else {
-            recent_packages
-                .iter()
-                .enumerate()
-                .map(|(index, (name, path))| {
-                    let is_selected = selected_package.as_deref() == Some(path.as_str());
-                    let click_path = path.clone();
-                    div()
-                        .id(SharedString::from(format!("recent-{index}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .mb(px(1.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            theme::selection()
-                        } else {
-                            theme::transparent()
-                        })
-                        .hover(|s| s.bg(theme::surface_hover()))
-                        .child(
-                            Icon::new(IconName::Package)
-                                .size(px(14.))
-                                .text_color(theme::text_tertiary()),
-                        )
-                        .child(Label::new(name.clone()).text_size(px(11.5)).truncate())
-                        .child(div().flex_1())
-                        .child(
-                            Label::new(path.clone())
-                                .text_size(px(9.5))
-                                .text_color(theme::text_muted())
-                                .truncate(),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_package(click_path.clone(), cx);
-                            this.set_view(AppView::Browser, cx);
-                        }))
-                        .into_any_element()
-                })
-                .collect()
-        };
-        let recent = recent
-            .child(theme::divider_line())
-            .child(div().p(px(8.)).children(recent_rows));
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .p(px(22.))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(1460.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(header)
+                    .p(px(10.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(14.))
-                            .child(game_card)
-                            .child(session_card),
-                    )
-                    .child(actions)
-                    .child(recent)
-                    .child(
-                        Label::new(
-                            "Tip: add your AES keys, then Save & reload to rescan encrypted packages.",
-                        )
-                        .text_size(px(10.5))
-                        .text_color(theme::text_muted()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_browser(&self, cx: &mut Context<Self>) -> AnyElement {
-        let packages = self.packages.clone();
-        let selected_package = self.selected_package.clone();
-        let objects = self.objects.clone();
-        let selected_object = self.selected_object;
-        let filter = self.object_filter;
-        let query = self.asset_query.read(cx).value().to_string();
-        let visible = self.visible_objects(&query);
-        let loading = self.loading;
-        let package_name = self.package_name.clone();
-        let current_mesh = self.current_mesh;
-        let bones = self.bones.len();
-        let animations = self.animations.len();
-        let materials = self.materials.clone();
-        let lod = self.lod;
-        let lod_count = self.lod_count;
-        let entity = cx.entity();
-        let package_query = self.query.read(cx).value().to_string();
-        let filtered_packages = self.visible_packages(&package_query);
-        let package_total = packages.len();
-        let package_shown = filtered_packages
-            .as_ref()
-            .map_or(package_total, |matching| matching.len());
-        let category = self.package_category;
-
-        let toolbar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .id("crumb-home")
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_view(AppView::Home, cx)),
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                Icon::new(IconName::Boxes)
+                                    .size(px(14.))
+                                    .text_color(theme::text_tertiary()),
                             )
                             .child(
-                                Label::new("Workspace")
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_tertiary()),
+                                Label::new("Objects")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD),
+                            )
+                            .child(theme::count_chip(visible_count))
+                            .child(div().flex_1())
+                            .child(ui_small_button("library-change", "Change", false).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_package_picker(window, cx)
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::Package)
+                                    .size(px(12.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .child(
+                                Label::new(package_name)
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_tertiary())
+                                    .truncate(),
                             ),
                     )
                     .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(px(12.))
-                            .text_color(theme::text_muted()),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(28.))
+                            .px(px(7.))
+                            .rounded(px(7.))
+                            .bg(theme::surface_soft())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(12.))
+                                    .text_color(theme::text_tertiary()),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.asset_query)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .w_full(),
+                                ),
+                            ),
                     )
                     .child(
-                        Label::new(package_name)
-                            .text_size(px(11.5))
-                            .text_color(theme::text_secondary())
-                            .truncate(),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(px(12.))
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        Label::new("Objects")
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(
+                                ui_small_button(
+                                    "library-meshes",
+                                    "Meshes",
+                                    filter == ObjectFilter::Meshes,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.object_filter = ObjectFilter::Meshes;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_small_button(
+                                    "library-all",
+                                    "All objects",
+                                    filter == ObjectFilter::All,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.object_filter = ObjectFilter::All;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Label::new("Morphs in Details")
+                                    .text_size(px(9.))
+                                    .text_color(theme::text_muted()),
+                            ),
                     ),
             )
-            .child(div().flex_1())
+            .child(theme::divider_line())
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_viewport_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mesh_label = self
+            .current_mesh
+            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
+            .unwrap_or_else(|| "No mesh selected".to_string());
+        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
+        let show_skeleton = self.show_skeleton;
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
             .child(
                 div()
+                    .h(px(42.))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .h(px(30.))
-                    .rounded(px(7.))
-                    .bg(theme::surface_soft())
-                    .border_1()
-                    .border_color(theme::border())
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(theme::divider())
+                    .bg(theme::surface())
                     .child(
-                        Icon::new(IconName::Search)
-                            .size(px(13.))
-                            .text_color(theme::text_tertiary()),
+                        Icon::new(IconName::Box)
+                            .size(px(14.))
+                            .text_color(theme::accent()),
                     )
                     .child(
-                        Input::new(&self.asset_query)
-                            .appearance(false)
-                            .bordered(false)
-                            .w(px(210.)),
+                        div().flex_1().min_w_0().child(
+                            Label::new(mesh_label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        ),
+                    )
+                    .child(theme::pill(lod_label, theme::info()))
+                    .child(
+                        ui_icon_button("viewport-skeleton", IconName::Bone, show_skeleton)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_skeleton(cx))),
+                    )
+                    .child(
+                        ui_small_button("viewport-lod", "LOD", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.next_lod(cx))),
+                    )
+                    .child(
+                        ui_icon_button("viewport-frame", IconName::Camera, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
+                    )
+                    .child(
+                        ui_icon_button("viewport-reset", IconName::RefreshCcw, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_pose(cx))),
+                    )
+                    .child(
+                        ui_button("viewport-export", "Export", true, Some(IconName::Download))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(2.))
-                    .child(
-                        ui_small_button("filter-all", "All", filter == ObjectFilter::All).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.object_filter = ObjectFilter::All;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ui_small_button("filter-mesh", "Meshes", filter == ObjectFilter::Meshes)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.object_filter = ObjectFilter::Meshes;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ui_small_button("filter-morph", "Morphs", filter == ObjectFilter::Morphs)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.object_filter = ObjectFilter::Morphs;
-                                cx.notify();
-                            })),
-                    ),
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(8.))
+                    .child(self.render_viewport_card(cx)),
+            )
+            .child(self.render_timeline(cx))
+            .into_any_element()
+    }
+
+    fn render_timeline(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(selected) = self.selected_animation else {
+            return div().into_any_element();
+        };
+        let Some(animation) = self.animations.get(selected) else {
+            return div().into_any_element();
+        };
+        let total = animation.duration();
+        let progress = if total > 0.0 {
+            (self.animation_time / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let time_label = format!("{:.1}s / {:.1}s", self.animation_time, total);
+        let clip = animation.name.clone();
+        let playing = self.animation_playing;
+        let open = self.timeline_open;
+        let speed = self.animation_speed;
+        let looped = self.animation_loop;
+        let timeline_rect = self.timeline_rect.clone();
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                ui_small_button(
+                    "timeline-play",
+                    if playing { "Pause" } else { "Play" },
+                    playing,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_playback(window, cx))),
             )
             .child(
-                ui_button("browser-view", "Viewer", true, Some(IconName::Box))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Viewer, cx))),
+                Label::new(clip)
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .truncate(),
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(time_label)
+                    .text_size(px(9.5))
+                    .text_color(theme::text_tertiary()),
+            )
+            .child(
+                ui_small_button("timeline-speed", format!("{speed:.1}x"), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_animation_speed(cx))),
+            )
+            .child(
+                ui_small_button(
+                    "timeline-loop",
+                    if looped { "Loop" } else { "Once" },
+                    looped,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_animation_loop(cx))),
+            )
+            .child(
+                ui_icon_button(
+                    "timeline-toggle",
+                    if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.timeline_open = !this.timeline_open;
+                    this.persist_config();
+                    cx.notify();
+                })),
             );
 
-        let package_list: AnyElement = if packages.is_empty() {
+        let mut bar = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(theme::divider())
+            .bg(theme::surface())
+            .child(controls);
+        if open {
+            bar = bar.child(
+                div()
+                    .h(px(18.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(bounds) = bounds.first() {
+                            *timeline_rect.borrow_mut() = Some((
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y),
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                            ));
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            let Some((x, _y, width, _height)) = *this.timeline_rect.borrow() else {
+                                return;
+                            };
+                            let total = this
+                                .selected_animation
+                                .and_then(|index| this.animations.get(index))
+                                .map(|animation| animation.duration())
+                                .unwrap_or(0.0);
+                            if total <= 0.0 || width <= 1.0 {
+                                return;
+                            }
+                            let fraction =
+                                ((f32::from(event.position.x) - x) / width).clamp(0.0, 1.0);
+                            this.animation_time = fraction * total;
+                            this.apply_animation_pose(cx);
+                            this.render_viewport();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded(px(999.))
+                            .bg(theme::surface_soft())
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w(relative(progress))
+                                    .rounded(px(999.))
+                                    .bg(theme::accent()),
+                            ),
+                    ),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    fn render_package_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let packages = Rc::clone(&self.packages);
+        let query = self.query.read(cx).value().to_string();
+        let filtered = self.visible_packages(&query);
+        let total = packages.len();
+        let shown = filtered.as_ref().map_or(total, |matching| matching.len());
+        let category = self.package_category;
+        let selected_package = self.selected_package.clone();
+        let recent = self.recent_packages.clone();
+        let entity = cx.entity();
+
+        let results: AnyElement = if shown == 0 {
             ui_empty(
-                "browser-no-packages",
-                IconName::Package,
-                if loading {
-                    "Scanning…"
-                } else {
-                    "No packages"
-                },
-                if loading {
-                    "Mounting the game files."
-                } else {
-                    "Choose a game folder in the workspace card."
-                },
-            )
-            .into_any_element()
-        } else if package_shown == 0 {
-            ui_empty(
-                "browser-no-package-match",
+                "picker-no-results",
                 IconName::Search,
-                "No matching packages",
+                "No packages found",
                 "Try another name or category.",
             )
             .into_any_element()
         } else {
             let list_packages = Rc::clone(&packages);
-            let list_filter = filtered_packages.clone();
-            let list_entity = entity.clone();
+            let list_filter = filtered.clone();
             let list_selected = selected_package.clone();
-            uniform_list("browser-packages", package_shown, move |range, _, _| {
-                let packages = list_packages.clone();
+            let list_entity = entity.clone();
+            uniform_list("package-picker-results", shown, move |range, _, _| {
+                let packages = Rc::clone(&list_packages);
                 let filter = list_filter.clone();
-                let entity = list_entity.clone();
                 let selected = list_selected.clone();
+                let entity = list_entity.clone();
                 range
                     .map(|row| {
                         let index = filter.as_ref().map_or(row, |matching| matching[row]);
@@ -3778,16 +3741,14 @@ impl UModelApp {
                         let click_path = path.clone();
                         let entity = entity.clone();
                         div()
-                            .relative()
-                            .id(SharedString::from(format!("bpkg-{index}")))
+                            .id(SharedString::from(format!("picker-package-{index}")))
                             .w_full()
-                            .h(px(43.))
-                            .mb(px(1.))
+                            .h(px(46.))
+                            .px(px(10.))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .px(px(9.))
                             .rounded(px(theme::RADIUS_SM))
                             .cursor_pointer()
                             .bg(if is_selected {
@@ -3795,8 +3756,7 @@ impl UModelApp {
                             } else {
                                 theme::transparent()
                             })
-                            .hover(|s| s.bg(theme::surface_hover()))
-                            .children(is_selected.then(|| theme::selection_pill()))
+                            .hover(|style| style.bg(theme::surface_hover()))
                             .child(Icon::new(IconName::Package).size(px(14.)).text_color(
                                 if is_selected {
                                     theme::accent()
@@ -3818,11 +3778,16 @@ impl UModelApp {
                                             .truncate(),
                                     ),
                             )
+                            .children(is_selected.then(|| theme::pill("current", theme::accent())))
                             .on_click(move |_, _, app: &mut App| {
                                 let entity = entity.clone();
                                 let click_path = click_path.clone();
-                                entity
-                                    .update(app, move |this, cx| this.load_package(click_path, cx));
+                                entity.update(app, move |this, cx| {
+                                    this.load_package(click_path, cx);
+                                    this.show_package_picker = false;
+                                    this.viewport_dirty = true;
+                                    cx.notify();
+                                });
                             })
                             .into_any_element()
                     })
@@ -3833,209 +3798,325 @@ impl UModelApp {
             .into_any_element()
         };
 
-        let package_panel = theme::panel()
-            .w(px(280.))
+        let recent_bar: AnyElement = if recent.is_empty() {
+            div().into_any_element()
+        } else {
+            let chips: Vec<AnyElement> = recent
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(index, (name, path))| {
+                    let click_path = path.clone();
+                    let entity = cx.entity();
+                    div()
+                        .id(SharedString::from(format!("picker-recent-{index}")))
+                        .h(px(24.))
+                        .max_w(px(210.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(theme::surface_soft())
+                        .border_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface_hover()))
+                        .child(
+                            Label::new(name.clone())
+                                .text_size(px(9.5))
+                                .text_color(theme::text_secondary())
+                                .truncate(),
+                        )
+                        .on_click(move |_, _, app: &mut App| {
+                            let entity = entity.clone();
+                            let click_path = click_path.clone();
+                            entity.update(app, move |this, cx| {
+                                this.load_package(click_path, cx);
+                                this.show_package_picker = false;
+                                this.viewport_dirty = true;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    Label::new("Recent")
+                        .text_size(px(9.))
+                        .text_color(theme::text_muted()),
+                )
+                .children(chips)
+                .into_any_element()
+        };
+
+        let header = div()
             .flex_shrink_0()
-            .min_h_0()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme::divider())
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(
-                                Icon::new(IconName::Package)
-                                    .size(px(14.))
-                                    .text_color(theme::text_tertiary()),
-                            )
-                            .child(
-                                Label::new("Packages")
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD),
-                            )
-                            .child(theme::count_chip(package_shown))
-                            .children((package_shown != package_total).then(|| {
-                                Label::new(format!("/ {}", theme::format_count(package_total)))
-                                    .text_size(px(9.))
-                                    .text_color(theme::text_muted())
-                            })),
-                    ),
-            )
-            .child(theme::divider_line())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(8.))
-                    .py(px(8.))
-                    .child(
-                        Input::new(&self.query)
-                            .appearance(false)
-                            .bordered(false)
-                            .w(px(188.)),
-                    )
-                    .child(
-                        ui_icon_button("browser-package-search", IconName::Search, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                    ),
+                Icon::new(IconName::Package)
+                    .size(px(16.))
+                    .text_color(theme::accent()),
             )
             .child(
-                div()
+                Label::new("Open package")
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD),
+            )
+            .child(theme::count_chip(total))
+            .child(div().flex_1())
+            .child(
+                Label::new(format!("{} shown", theme::format_count(shown)))
+                    .text_size(px(9.5))
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                ui_icon_button("picker-close", IconName::X, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
+            );
+
+        let search = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(theme::surface_soft())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                Icon::new(IconName::Search)
+                    .size(px(13.))
+                    .text_color(theme::text_tertiary()),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.query)
+                        .appearance(false)
+                        .bordered(false)
+                        .w_full(),
+                ),
+            );
+
+        let categories = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                ui_small_button("picker-cat-all", "All", category == PackageCategory::All)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.package_category = PackageCategory::All;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                ui_small_button(
+                    "picker-cat-characters",
+                    "Characters",
+                    category == PackageCategory::Characters,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.package_category = PackageCategory::Characters;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button(
+                    "picker-cat-weapons",
+                    "Weapons",
+                    category == PackageCategory::Weapons,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.package_category = PackageCategory::Weapons;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button(
+                    "picker-cat-environment",
+                    "Environment",
+                    category == PackageCategory::Environment,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.package_category = PackageCategory::Environment;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button(
+                    "picker-cat-effects",
+                    "Effects",
+                    category == PackageCategory::Effects,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.package_category = PackageCategory::Effects;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui_small_button("picker-cat-ui", "UI", category == PackageCategory::Ui).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.package_category = PackageCategory::Ui;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                ui_small_button(
+                    "picker-cat-audio",
+                    "Audio",
+                    category == PackageCategory::Audio,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.package_category = PackageCategory::Audio;
+                    cx.notify();
+                })),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x050608B8))
+            .child(
+                theme::panel()
+                    .w(px(920.))
+                    .h(px(600.))
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
-                    .px(px(8.))
-                    .py(px(4.))
+                    .child(header)
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .child(search)
+                            .child(categories)
+                            .child(recent_bar),
+                    )
+                    .child(theme::divider_line())
+                    .child(results)
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
-                            .gap(px(3.))
+                            .items_center()
+                            .justify_between()
+                            .px(px(14.))
+                            .py(px(7.))
+                            .border_t_1()
+                            .border_color(theme::divider())
                             .child(
-                                ui_small_button(
-                                    "pkgcat-all",
-                                    "All",
-                                    category == PackageCategory::All,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::All;
-                                        cx.notify();
-                                    },
-                                )),
+                                Label::new(format!(
+                                    "{} of {} packages",
+                                    theme::format_count(shown),
+                                    theme::format_count(total)
+                                ))
+                                .text_size(px(9.5))
+                                .text_color(theme::text_muted()),
                             )
                             .child(
-                                ui_small_button(
-                                    "pkgcat-characters",
-                                    "Characters",
-                                    category == PackageCategory::Characters,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::Characters;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                ui_small_button(
-                                    "pkgcat-weapons",
-                                    "Weapons",
-                                    category == PackageCategory::Weapons,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::Weapons;
-                                        cx.notify();
-                                    },
-                                )),
+                                Label::new("Click a package to open it")
+                                    .text_size(px(9.5))
+                                    .text_color(theme::text_muted()),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(3.))
-                            .child(
-                                ui_small_button(
-                                    "pkgcat-env",
-                                    "Env",
-                                    category == PackageCategory::Environment,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::Environment;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                ui_small_button(
-                                    "pkgcat-fx",
-                                    "FX",
-                                    category == PackageCategory::Effects,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::Effects;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                ui_small_button("pkgcat-ui", "UI", category == PackageCategory::Ui)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.package_category = PackageCategory::Ui;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui_small_button(
-                                    "pkgcat-audio",
-                                    "Audio",
-                                    category == PackageCategory::Audio,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.package_category = PackageCategory::Audio;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
+                    .with_animation(
+                        "package-picker",
+                        Animation::new(Duration::from_millis(150))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                        |this, delta| this.opacity(delta),
                     ),
             )
-            .child(theme::divider_line())
-            .child(package_list);
+            .into_any_element()
+    }
 
-        let list_objects = objects.clone();
-        let objects_panel = theme::panel()
-            .flex_1()
-            .min_w_0()
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let loading = self.loading;
+        let status = self.status.clone();
+        let keys = self.keys_total();
+        let root = self.root_path.clone();
+        let card = div()
+            .w(px(760.))
+            .p(px(28.))
+            .rounded(px(18.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(28.), hsla(0.0, 0.0, 0.0, 0.6))
+                    .blur_radius(px(64.)),
+            ])
             .flex()
             .flex_col()
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .px(px(14.))
-                    .py(px(10.))
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(46.))
+                            .rounded(px(13.))
+                            .bg(linear_gradient(
+                                135.0,
+                                linear_color_stop(theme::accent(), 0.0),
+                                linear_color_stop(theme::accent_warm(), 1.0),
+                            ))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Label::new("U")
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::accent_text()),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.))
+                            .flex_col()
                             .child(
-                                Icon::new(IconName::Boxes)
-                                    .size(px(14.))
-                                    .text_color(theme::text_tertiary()),
-                            )
-                            .child(
-                                Label::new("Objects")
-                                    .text_size(px(12.5))
+                                Label::new("UEViewer")
+                                    .text_size(px(22.))
                                     .font_weight(FontWeight::BOLD),
                             )
-                            .child(theme::count_chip(visible.len())),
-                    )
-                    .child(
-                        Label::new("Click to inspect · open from details")
-                            .text_size(px(10.))
-                            .text_color(theme::text_muted()),
+                            .child(
+                                Label::new("Unreal Asset Studio")
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_tertiary()),
+                            ),
                     ),
+            )
+            .child(
+                Label::new(
+                    "Mount Wuthering Waves to browse all 534,211 packages, inspect any character, and export meshes.",
+                )
+                .text_size(px(12.5))
+                .text_color(theme::text_secondary()),
             )
             .child(
                 div()
@@ -4043,359 +4124,187 @@ impl UModelApp {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(6.))
+                    .child(if loading {
+                        Spinner::new()
+                            .color(theme::accent_warm())
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(14.))
+                            .text_color(theme::warning())
+                            .into_any_element()
+                    })
                     .child(
-                        Label::new("NAME")
-                            .text_size(px(9.))
-                            .text_color(theme::text_muted())
-                            .flex_1(),
-                    )
-                    .child(
-                        Label::new("TYPE")
-                            .text_size(px(9.))
-                            .text_color(theme::text_muted()),
+                        Label::new(if loading {
+                            "Scanning game files…".to_string()
+                        } else {
+                            status
+                        })
+                        .text_size(px(11.))
+                        .text_color(if loading {
+                            theme::text_tertiary()
+                        } else {
+                            theme::warning()
+                        })
+                        .truncate(),
                     ),
             )
             .child(theme::divider_line())
             .child(
-                uniform_list("browser-objects", visible.len(), move |range, _, _| {
-                    let objects = list_objects.clone();
-                    let visible = visible.clone();
-                    let entity = entity.clone();
-                    range
-                        .map(|row| {
-                            let original = visible[row];
-                            let (name, class) = objects[original].clone();
-                            let is_mesh = class.contains("Mesh");
-                            let is_morph = class.contains("MorphTarget");
-                            let selected = selected_object == Some(original);
-                            let is_current = current_mesh == Some(original);
-                            let entity = entity.clone();
-                            let mut pill_color = theme::text_tertiary();
-                            if is_mesh {
-                                pill_color = theme::accent();
-                            } else if is_morph {
-                                pill_color = theme::accent_warm();
-                            }
-                            div()
-                                .relative()
-                                .id(SharedString::from(format!("bobj-{original}")))
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(9.))
-                                .px(px(10.))
-                                .py(px(7.))
-                                .mb(px(1.))
-                                .rounded(px(theme::RADIUS_SM))
-                                .cursor_pointer()
-                                .bg(if selected {
-                                    theme::selection()
-                                } else if is_current {
-                                    theme::surface_soft()
-                                } else {
-                                    theme::transparent()
-                                })
-                                .hover(|s| s.bg(theme::surface_hover()))
-                                .children(selected.then(|| theme::selection_pill()))
-                                .child(
-                                    Icon::new(if is_mesh {
-                                        IconName::Box
-                                    } else if is_morph {
-                                        IconName::Sparkles
-                                    } else {
-                                        IconName::FileBox
-                                    })
-                                    .size(px(14.))
-                                    .text_color(pill_color),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Label::new(name).text_size(px(11.5)).truncate()),
-                                )
-                                .child(theme::pill(
-                                    if is_mesh {
-                                        "mesh"
-                                    } else if is_morph {
-                                        "morph"
-                                    } else {
-                                        "object"
-                                    },
-                                    pill_color,
-                                ))
-                                .on_click(move |_, _, app: &mut App| {
-                                    let entity = entity.clone();
-                                    entity.update(app, move |this, cx| {
-                                        this.select_object(original, cx)
-                                    });
-                                })
-                                .into_any_element()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .flex_1()
-                .min_h_0(),
-            );
-
-        let details_body = if let Some(index) = selected_object {
-            let (name, class) = objects
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
-            let is_mesh = class.contains("Mesh");
-            let is_morph = class.contains("MorphTarget");
-            let package_path = selected_package.clone().unwrap_or_default();
-            let mut color = theme::text_tertiary();
-            if is_mesh {
-                color = theme::accent();
-            } else if is_morph {
-                color = theme::accent_warm();
-            }
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .p(px(14.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .size(px(46.))
-                                .rounded(px(12.))
-                                .bg(theme::surface_soft())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(if is_mesh {
-                                        IconName::Box
-                                    } else if is_morph {
-                                        IconName::Sparkles
-                                    } else {
-                                        IconName::FileBox
-                                    })
-                                    .size(px(22.))
-                                    .text_color(color),
-                                ),
-                        )
-                        .child(
-                            Label::new(name)
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD),
-                        )
-                        .child(
-                            Label::new(class)
-                                .text_size(px(10.5))
-                                .text_color(theme::text_tertiary()),
-                        )
-                        .child(
-                            Label::new(package_path)
-                                .text_size(px(9.5))
-                                .text_color(theme::text_muted())
-                                .truncate(),
-                        ),
-                )
-                .child(theme::divider_line())
-                .child(ui_stat_row(
-                    "details-type",
-                    "Type",
-                    if is_mesh {
-                        "Skeletal mesh"
-                    } else if is_morph {
-                        "Morph target"
-                    } else {
-                        "Object"
-                    },
-                ))
-                .child(ui_stat_row(
-                    "details-lod",
-                    "LOD",
-                    format!("{} / {}", lod + 1, lod_count),
-                ))
-                .child(ui_stat_row("details-bones", "Bones", bones.to_string()))
-                .child(ui_stat_row(
-                    "details-animations",
-                    "Animations",
-                    animations.to_string(),
-                ))
-                .child(ui_stat_row(
-                    "details-materials",
-                    "Materials",
-                    materials.len().to_string(),
-                ))
-                .child(div().h(px(4.)))
-                .child(
-                    ui_button("details-open", "Open in viewer", true, Some(IconName::Box))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.inspector_tab = InspectorTab::Objects;
-                            this.set_view(AppView::Viewer, cx);
-                        })),
-                )
-                .child(
-                    ui_button(
-                        "details-export",
-                        "Export mesh",
-                        false,
-                        Some(IconName::Download),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Exports, cx))),
-                )
-                .into_any_element()
-        } else {
-            ui_empty(
-                "details-empty",
-                IconName::ScanEye,
-                "Nothing selected",
-                "Pick an object to inspect its mesh, skeleton and materials.",
+                Label::new("Game folder")
+                    .text_size(px(11.))
+                    .text_color(theme::text_secondary()),
             )
-            .into_any_element()
-        };
-
-        let details = theme::panel()
-            .w(px(300.))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(7.))
-                    .px(px(14.))
-                    .py(px(10.))
+                    .gap(px(6.))
                     .child(
-                        Icon::new(IconName::ScanEye)
-                            .size(px(14.))
-                            .text_color(theme::text_tertiary()),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.settings_root).w_full()),
                     )
                     .child(
-                        Label::new("Details")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::BOLD),
+                        ui_button(
+                            "welcome-browse",
+                            "Browse",
+                            false,
+                            Some(IconName::FolderOpen),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_game_folder(cx))),
                     ),
             )
-            .child(theme::divider_line())
+            .child(
+                Label::new("Point at …\\Client\\Content so the SD/UHD texture paks are mounted too.")
+                    .text_size(px(9.5))
+                    .text_color(theme::text_muted()),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(details_body),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui_button("welcome-open", "Open game", true, Some(IconName::Box))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_settings(window, cx)
+                            })),
+                    )
+                    .child(
+                        ui_button(
+                            "welcome-keys",
+                            "AES keys",
+                            false,
+                            Some(IconName::KeyRound),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_keys(cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(theme::pill(
+                        format!("{keys} keys"),
+                        if keys > 0 {
+                            theme::success()
+                        } else {
+                            theme::danger()
+                        },
+                    )),
+            )
+            .child(
+                Label::new(root)
+                    .text_size(px(9.5))
+                    .text_color(theme::text_muted())
+                    .truncate(),
             );
 
         div()
-            .flex_1()
-            .min_h_0()
+            .absolute()
+            .inset_0()
             .flex()
-            .flex_col()
-            .p(px(14.))
-            .gap(px(12.))
-            .child(toolbar)
+            .items_center()
+            .justify_center()
+            .bg(linear_gradient(
+                160.0,
+                linear_color_stop(theme::window_top(), 0.0),
+                linear_color_stop(theme::window_bottom(), 1.0),
+            ))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
+                div().absolute().right(px(60.)).bottom(px(40.)).child(
+                    Icon::new(IconName::Gamepad2)
+                        .size(px(280.))
+                        .text_color(theme::surface_soft()),
+                ),
+            )
+            .child(card.with_animation(
+                "welcome-card",
+                Animation::new(Duration::from_millis(280)).with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                |this, delta| this.opacity(delta),
+            ))
+            .into_any_element()
+    }
+
+    fn render_keys_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                theme::panel()
+                    .w(px(1040.))
+                    .h(px(680.))
                     .flex()
-                    .flex_row()
-                    .gap(px(12.))
-                    .child(package_panel)
-                    .child(objects_panel)
-                    .child(details),
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_keys(cx)),
+                    )
+                    .with_animation(
+                        "keys-sheet",
+                        Animation::new(Duration::from_millis(160))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                        |this, delta| this.opacity(delta),
+                    ),
             )
             .into_any_element()
     }
 
-    fn render_viewer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mesh_label = self
-            .current_mesh
-            .and_then(|index| self.objects.get(index).map(|(name, _)| name.clone()))
-            .unwrap_or_else(|| "No mesh loaded".to_string());
-        let mesh_class = self
-            .current_mesh
-            .and_then(|index| self.objects.get(index).map(|(_, class)| class.clone()))
-            .unwrap_or_default();
-        let show_skeleton = self.show_skeleton;
-        let lod_label = format!("LOD {}/{}", self.lod + 1, self.lod_count);
-
-        let toolbar = div()
-            .h(px(46.))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(14.))
-            .border_b_1()
-            .border_color(theme::divider())
-            .child(
-                Icon::new(IconName::Box)
-                    .size(px(15.))
-                    .text_color(theme::accent()),
-            )
-            .child(
-                Label::new(mesh_label)
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate(),
-            )
-            .child(theme::pill(lod_label, theme::info()))
-            .child(
-                Label::new(mesh_class)
-                    .text_size(px(10.))
-                    .text_color(theme::text_muted()),
-            )
-            .child(div().flex_1())
-            .child(
-                ui_small_button(
-                    "viewer-skeleton",
-                    if show_skeleton {
-                        "Skeleton on"
-                    } else {
-                        "Skeleton"
-                    },
-                    show_skeleton,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_skeleton(cx))),
-            )
-            .child(
-                ui_small_button("viewer-lod", "Next LOD", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.next_lod(cx))),
-            )
-            .child(
-                ui_small_button("viewer-reset-cam", "Reset cam", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_camera(cx))),
-            )
-            .child(
-                ui_button("viewer-export", "Export", true, Some(IconName::Download))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(AppView::Exports, cx))),
-            );
-
+    fn render_export_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .flex_1()
-            .min_h_0()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x05060866))
             .flex()
-            .flex_col()
-            .child(toolbar)
+            .justify_end()
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
+                theme::panel()
+                    .w(px(460.))
+                    .h_full()
                     .flex()
-                    .flex_row()
-                    .p(px(12.))
-                    .gap(px(12.))
-                    .child(self.render_viewport_card(cx))
-                    .child(self.render_inspector(cx)),
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_exports(cx)),
+                    )
+                    .with_animation(
+                        "export-drawer",
+                        Animation::new(Duration::from_millis(180))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                        |this, delta| this.mr(px(-460. + 460. * delta)),
+                    ),
             )
             .into_any_element()
     }
@@ -4612,42 +4521,19 @@ impl UModelApp {
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.inspector_tab;
-        let objects = self.objects.clone();
-        let selected_object = self.selected_object;
-        let current_mesh = self.current_mesh;
-        let bones = self.bones.clone();
-        let selected_bone = self.selected_bone;
-        let show_skeleton = self.show_skeleton;
-        let animations = self.animations.clone();
-        let selected_animation = self.selected_animation;
-        let animation_playing = self.animation_playing;
-        let animation_loading = self.animation_loading;
-        let animation_speed = self.animation_speed;
-        let animation_time = self.animation_time;
-        let animation_total = selected_animation
-            .and_then(|index| animations.get(index))
-            .map(|anim| anim.duration())
-            .unwrap_or(0.0);
-        let animation_progress = if animation_total > 0.0 {
-            (animation_time / animation_total).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let time_label = format!("{:.1}s / {:.1}s", animation_time, animation_total);
-        let materials = self.materials.clone();
-        let colorize_materials = self.colorize_materials;
         let entity = cx.entity();
 
         let tabs = div()
             .flex()
             .flex_row()
+            .items_center()
             .gap(px(2.))
             .p(px(4.))
             .m(px(8.))
             .rounded(px(9.))
             .bg(theme::surface_soft())
             .child(
-                ui_tab("tab-objects", "Objects", tab == InspectorTab::Objects).on_click(
+                ui_tab("tab-details", "Details", tab == InspectorTab::Objects).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.inspector_tab = InspectorTab::Objects;
                         cx.notify();
@@ -4663,7 +4549,7 @@ impl UModelApp {
                 ),
             )
             .child(
-                ui_tab("tab-animation", "Animate", tab == InspectorTab::Animation).on_click(
+                ui_tab("tab-animation", "Animation", tab == InspectorTab::Animation).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.inspector_tab = InspectorTab::Animation;
                         cx.notify();
@@ -4677,109 +4563,232 @@ impl UModelApp {
                         cx.notify();
                     }),
                 ),
+            )
+            .child(
+                ui_icon_button("inspector-collapse", IconName::PanelRightClose, false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.inspector_collapsed = true;
+                        this.viewport_dirty = true;
+                        cx.notify();
+                    }),
+                ),
             );
 
         let content: AnyElement = match tab {
             InspectorTab::Objects => {
-                let plane = entity.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .child(
-                                        Label::new("Objects")
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::BOLD),
-                                    )
-                                    .child(theme::count_chip(objects.len())),
-                            )
-                            .child(
-                                Label::new("Click to load")
-                                    .text_size(px(9.5))
-                                    .text_color(theme::text_muted()),
-                            ),
+                let current_mesh = self.current_mesh;
+                if current_mesh.is_none() {
+                    ui_empty(
+                        "details-no-mesh",
+                        IconName::Box,
+                        "No mesh selected",
+                        "Pick a mesh in the object library.",
                     )
-                    .child(theme::divider_line())
-                    .child(
-                        uniform_list("inspector-objects", objects.len(), move |range, _, _| {
-                            let objects = objects.clone();
-                            let plane = plane.clone();
+                    .into_any_element()
+                } else {
+                    let index = current_mesh.unwrap();
+                    let (name, class) = self
+                        .objects
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
+                    let package_path = self.selected_package.clone().unwrap_or_default();
+                    let morph_names = self.morph_names.clone();
+                    let active_morphs = self.active_morphs.clone();
+                    let morph_entity = entity.clone();
+                    let top = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .p(px(12.))
+                        .child(theme::eyebrow("MESH"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    Icon::new(IconName::Box)
+                                        .size(px(16.))
+                                        .text_color(theme::accent()),
+                                )
+                                .child(
+                                    Label::new(name)
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            Label::new(class)
+                                .text_size(px(10.))
+                                .text_color(theme::text_tertiary()),
+                        )
+                        .child(
+                            Label::new(package_path)
+                                .text_size(px(9.))
+                                .text_color(theme::text_muted())
+                                .truncate(),
+                        )
+                        .child(theme::divider_line())
+                        .child(ui_stat_row(
+                            "details-lod",
+                            "LOD",
+                            format!("{} / {}", self.lod + 1, self.lod_count),
+                        ))
+                        .child(ui_stat_row(
+                            "details-bones",
+                            "Bones",
+                            theme::format_count(self.bones.len()),
+                        ))
+                        .child(ui_stat_row(
+                            "details-animations",
+                            "Animations",
+                            theme::format_count(self.animations.len()),
+                        ))
+                        .child(ui_stat_row(
+                            "details-materials",
+                            "Materials",
+                            theme::format_count(self.materials.len()),
+                        ))
+                        .child(ui_stat_row(
+                            "details-sections",
+                            "Sections",
+                            theme::format_count(self.mesh_sections.len()),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .pt(px(3.))
+                                .child(ui_small_button("details-frame", "Frame", false).on_click(
+                                    cx.listener(|this, _, _, _| this.frame_current_pose()),
+                                ))
+                                .child(
+                                    ui_small_button("details-reset", "Reset", false).on_click(
+                                        cx.listener(|this, _, _, cx| this.reset_pose(cx)),
+                                    ),
+                                )
+                                .child(
+                                    ui_small_button("details-clear-morphs", "Clear", false)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.clear_morph(cx)),
+                                        ),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    ui_button(
+                                        "details-export",
+                                        "Export",
+                                        true,
+                                        Some(IconName::Download),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_export(cx))),
+                                ),
+                        );
+
+                    let morph_header = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Label::new("Morph targets")
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_secondary()),
+                                )
+                                .child(theme::count_chip(morph_names.len())),
+                        )
+                        .child(
+                            Label::new(format!("{} active", active_morphs.len()))
+                                .text_size(px(9.))
+                                .text_color(theme::text_muted()),
+                        );
+
+                    let morph_body: AnyElement = if morph_names.is_empty() {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Label::new("No morph targets on this mesh")
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .into_any_element()
+                    } else {
+                        uniform_list("inspector-morphs", morph_names.len(), move |range, _, _| {
+                            let names = morph_names.clone();
+                            let active = active_morphs.clone();
+                            let entity = morph_entity.clone();
                             range
                                 .map(|index| {
-                                    let (name, class) = objects[index].clone();
-                                    let is_mesh = class.contains("Mesh");
-                                    let is_morph = class.contains("MorphTarget");
-                                    let selected = selected_object == Some(index);
-                                    let active = current_mesh == Some(index);
-                                    let plane = plane.clone();
-                                    let mut color = theme::text_tertiary();
-                                    if is_mesh {
-                                        color = theme::accent();
-                                    } else if is_morph {
-                                        color = theme::accent_warm();
-                                    }
+                                    let is_active = active.contains(&index);
+                                    let name = names[index].clone();
+                                    let entity = entity.clone();
                                     div()
-                                        .relative()
-                                        .id(SharedString::from(format!("iobj-{index}")))
+                                        .id(SharedString::from(format!("morph-{index}")))
+                                        .h(px(28.))
                                         .w_full()
+                                        .px(px(10.))
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(7.))
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .mb(px(1.))
                                         .rounded(px(theme::RADIUS_SM))
                                         .cursor_pointer()
-                                        .bg(if selected || active {
-                                            theme::selection()
+                                        .bg(if is_active {
+                                            theme::accent_soft()
                                         } else {
                                             theme::transparent()
                                         })
-                                        .hover(|s| s.bg(theme::surface_hover()))
-                                        .children(
-                                            (selected || active).then(|| theme::selection_pill()),
-                                        )
+                                        .hover(|style| style.bg(theme::surface_hover()))
                                         .child(
-                                            Icon::new(if is_mesh {
-                                                IconName::Box
-                                            } else if is_morph {
-                                                IconName::Sparkles
-                                            } else {
-                                                IconName::FileBox
-                                            })
-                                            .size(px(13.))
-                                            .text_color(color),
+                                            div()
+                                                .size(px(14.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(if is_active {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::border_strong()
+                                                })
+                                                .bg(if is_active {
+                                                    theme::accent_soft()
+                                                } else {
+                                                    theme::transparent()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .children(is_active.then(|| {
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(10.))
+                                                        .text_color(theme::accent_warm())
+                                                })),
                                         )
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Label::new(name).text_size(px(11.)).truncate(),
-                                            ),
-                                        )
-                                        .child(
-                                            Label::new(class)
-                                                .text_size(px(9.))
-                                                .text_color(theme::text_muted()),
-                                        )
+                                        .child(div().flex_1().min_w_0().child(
+                                            Label::new(name.clone()).text_size(px(10.5)).truncate(),
+                                        ))
                                         .on_click(move |_, _, app: &mut App| {
-                                            let plane = plane.clone();
-                                            plane.update(app, move |this, cx| {
-                                                this.select_object(index, cx)
+                                            let entity = entity.clone();
+                                            let name = name.clone();
+                                            entity.update(app, move |this, cx| {
+                                                this.apply_morph(name, cx)
                                             });
                                         })
                                         .into_any_element()
@@ -4787,31 +4796,47 @@ impl UModelApp {
                                 .collect::<Vec<_>>()
                         })
                         .flex_1()
-                        .min_h_0(),
-                    )
-                    .into_any_element()
+                        .min_h_0()
+                        .into_any_element()
+                    };
+
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(top)
+                        .child(theme::divider_line())
+                        .child(morph_header)
+                        .child(morph_body)
+                        .into_any_element()
+                }
             }
             InspectorTab::Skeleton => {
+                let bones = self.bones.clone();
+                let selected_bone = self.selected_bone;
+                let show_skeleton = self.show_skeleton;
                 let plane = entity.clone();
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .px(px(12.))
-                            .py(px(8.))
+                            .py(px(7.))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(7.))
+                                    .gap(px(6.))
                                     .child(
                                         Label::new("Skeleton")
                                             .text_size(px(12.))
@@ -4823,10 +4848,10 @@ impl UModelApp {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(4.))
+                                    .gap(px(3.))
                                     .child(
                                         ui_small_button(
-                                            "inspector-skeleton-toggle",
+                                            "skeleton-toggle",
                                             if show_skeleton { "Hide" } else { "Show" },
                                             show_skeleton,
                                         )
@@ -4835,7 +4860,7 @@ impl UModelApp {
                                         ),
                                     )
                                     .child(
-                                        ui_small_button("inspector-lod", "LOD", false).on_click(
+                                        ui_small_button("skeleton-lod", "LOD", false).on_click(
                                             cx.listener(|this, _, _, cx| this.next_lod(cx)),
                                         ),
                                     ),
@@ -4853,15 +4878,14 @@ impl UModelApp {
                                     let plane = plane.clone();
                                     div()
                                         .relative()
-                                        .id(SharedString::from(format!("ibone-{index}")))
+                                        .id(SharedString::from(format!("bone-row-{index}")))
+                                        .h(px(26.))
                                         .w_full()
+                                        .px(px(10.))
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(7.))
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .mb(px(1.))
                                         .rounded(px(theme::RADIUS_SM))
                                         .cursor_pointer()
                                         .bg(if selected {
@@ -4869,12 +4893,12 @@ impl UModelApp {
                                         } else {
                                             theme::transparent()
                                         })
-                                        .hover(|s| s.bg(theme::surface_hover()))
+                                        .hover(|style| style.bg(theme::surface_hover()))
                                         .children(selected.then(|| theme::selection_pill()))
                                         .child(
                                             div().flex_1().min_w_0().child(
                                                 Label::new(bone.name.clone())
-                                                    .text_size(px(11.))
+                                                    .text_size(px(10.5))
                                                     .truncate(),
                                             ),
                                         )
@@ -4899,26 +4923,31 @@ impl UModelApp {
                     .into_any_element()
             }
             InspectorTab::Animation => {
+                let animations = self.animations.clone();
+                let selected_animation = self.selected_animation;
+                let animation_playing = self.animation_playing;
+                let animation_loading = self.animation_loading;
                 let plane = entity.clone();
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .px(px(12.))
-                            .py(px(8.))
+                            .py(px(7.))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(7.))
+                                    .gap(px(6.))
                                     .child(
                                         Label::new("Animation")
                                             .text_size(px(12.))
@@ -4930,10 +4959,10 @@ impl UModelApp {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(4.))
+                                    .gap(px(3.))
                                     .child(
                                         ui_small_button(
-                                            "inspector-anim-load",
+                                            "animation-load",
                                             if animation_loading { "Loading" } else { "Load" },
                                             false,
                                         )
@@ -4943,7 +4972,7 @@ impl UModelApp {
                                     )
                                     .child(
                                         ui_small_button(
-                                            "inspector-anim-play",
+                                            "animation-play",
                                             if animation_playing { "Pause" } else { "Play" },
                                             animation_playing,
                                         )
@@ -4951,6 +4980,16 @@ impl UModelApp {
                                             cx.listener(|this, _, window, cx| {
                                                 this.toggle_playback(window, cx)
                                             }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui_icon_button(
+                                            "animation-reset",
+                                            IconName::RefreshCcw,
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.clear_animation(cx)),
                                         ),
                                     ),
                             ),
@@ -4965,20 +5004,21 @@ impl UModelApp {
                                 let plane = plane.clone();
                                 range
                                     .map(|index| {
-                                        let anim = &animations[index];
+                                        let animation = &animations[index];
                                         let selected = selected_animation == Some(index);
                                         let plane = plane.clone();
                                         div()
                                             .relative()
-                                            .id(SharedString::from(format!("ianim-{index}")))
+                                            .id(SharedString::from(format!(
+                                                "animation-row-{index}"
+                                            )))
+                                            .h(px(28.))
                                             .w_full()
+                                            .px(px(10.))
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(7.))
-                                            .px(px(10.))
-                                            .py(px(6.))
-                                            .mb(px(1.))
                                             .rounded(px(theme::RADIUS_SM))
                                             .cursor_pointer()
                                             .bg(if selected {
@@ -4986,17 +5026,17 @@ impl UModelApp {
                                             } else {
                                                 theme::transparent()
                                             })
-                                            .hover(|s| s.bg(theme::surface_hover()))
+                                            .hover(|style| style.bg(theme::surface_hover()))
                                             .children(selected.then(|| theme::selection_pill()))
                                             .child(
                                                 div().flex_1().min_w_0().child(
-                                                    Label::new(anim.name.clone())
-                                                        .text_size(px(11.))
+                                                    Label::new(animation.name.clone())
+                                                        .text_size(px(10.5))
                                                         .truncate(),
                                                 ),
                                             )
                                             .child(
-                                                Label::new(format!("{:.1}s", anim.duration()))
+                                                Label::new(format!("{:.1}s", animation.duration()))
                                                     .text_size(px(9.))
                                                     .text_color(theme::text_muted()),
                                             )
@@ -5014,74 +5054,19 @@ impl UModelApp {
                         .flex_1()
                         .min_h_0(),
                     )
+                    .child(theme::divider_line())
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .border_t_1()
-                            .border_color(theme::divider())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .h(px(5.))
-                                            .w(px(150.))
-                                            .rounded(px(999.))
-                                            .bg(theme::surface_soft())
-                                            .child(
-                                                div()
-                                                    .h(px(5.))
-                                                    .w(px(150.0 * animation_progress))
-                                                    .rounded(px(999.))
-                                                    .bg(theme::accent()),
-                                            ),
-                                    )
-                                    .child(
-                                        Label::new(time_label)
-                                            .text_size(px(9.5))
-                                            .text_color(theme::text_tertiary()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(ui_small_button("anim-back", "-1s", false).on_click(
-                                        cx.listener(|this, _, _, cx| this.seek_animation(-1.0, cx)),
-                                    ))
-                                    .child(ui_small_button("anim-forward", "+1s", false).on_click(
-                                        cx.listener(|this, _, _, cx| this.seek_animation(1.0, cx)),
-                                    ))
-                                    .child(ui_small_button("anim-reset", "Reset", false).on_click(
-                                        cx.listener(|this, _, _, cx| this.clear_animation(cx)),
-                                    ))
-                                    .child(div().flex_1())
-                                    .child(
-                                        ui_small_button(
-                                            "anim-speed",
-                                            format!("{:.1}x", animation_speed),
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.cycle_animation_speed(cx)
-                                            }),
-                                        ),
-                                    ),
-                            ),
+                        Label::new("Select a clip to show the timeline below the viewport.")
+                            .text_size(px(9.))
+                            .text_color(theme::text_muted())
+                            .px(px(12.))
+                            .py(px(6.)),
                     )
                     .into_any_element()
             }
             InspectorTab::Materials => {
+                let materials = self.materials.clone();
+                let colorize = self.colorize_materials;
                 let rows: Vec<AnyElement> = materials
                     .iter()
                     .enumerate()
@@ -5092,12 +5077,12 @@ impl UModelApp {
                             material.diffuse_name.clone()
                         };
                         div()
-                            .id(SharedString::from(format!("imat-{index}")))
+                            .id(SharedString::from(format!("material-row-{index}")))
+                            .w_full()
                             .px(px(10.))
                             .py(px(6.))
-                            .mb(px(1.))
                             .rounded(px(theme::RADIUS_SM))
-                            .hover(|s| s.bg(theme::surface_hover()))
+                            .hover(|style| style.bg(theme::surface_hover()))
                             .child(
                                 div()
                                     .flex()
@@ -5110,14 +5095,16 @@ impl UModelApp {
                                             .text_color(theme::text_muted()),
                                     )
                                     .child(
-                                        Label::new(material.name.clone())
-                                            .text_size(px(11.))
-                                            .truncate(),
+                                        div().flex_1().min_w_0().child(
+                                            Label::new(material.name.clone())
+                                                .text_size(px(10.5))
+                                                .truncate(),
+                                        ),
                                     ),
                             )
                             .child(
                                 Label::new(format!("{} · {}", material.class_name, diffuse))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.))
                                     .text_color(theme::text_tertiary())
                                     .truncate(),
                             )
@@ -5125,24 +5112,25 @@ impl UModelApp {
                     })
                     .collect();
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .px(px(12.))
-                            .py(px(8.))
+                            .py(px(7.))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(7.))
+                                    .gap(px(6.))
                                     .child(
                                         Label::new("Materials")
                                             .text_size(px(12.))
@@ -5152,9 +5140,9 @@ impl UModelApp {
                             )
                             .child(
                                 ui_small_button(
-                                    "inspector-material-color",
-                                    if colorize_materials { "Grey" } else { "Color" },
-                                    colorize_materials,
+                                    "materials-color",
+                                    if colorize { "Grey" } else { "Color" },
+                                    colorize,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_material_colors(cx)),
@@ -5164,8 +5152,6 @@ impl UModelApp {
                     .child(theme::divider_line())
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
                             .flex_1()
                             .min_h_0()
                             .p(px(6.))
@@ -5176,11 +5162,12 @@ impl UModelApp {
             }
         };
 
-        theme::panel()
-            .w(px(340.))
-            .flex_shrink_0()
+        div()
+            .h_full()
+            .min_w_0()
             .flex()
             .flex_col()
+            .bg(theme::surface())
             .child(tabs)
             .child(theme::divider_line())
             .child(content)
@@ -5238,6 +5225,10 @@ impl UModelApp {
                     Some(IconName::RefreshCw),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.persist_keys(true, cx))),
+            )
+            .child(
+                ui_icon_button("keys-close", IconName::X, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
             );
 
         let list_keys = keys.clone();
@@ -5812,8 +5803,7 @@ impl UModelApp {
             );
 
         let summary = theme::panel()
-            .w(px(340.))
-            .flex_shrink_0()
+            .w_full()
             .p(px(16.))
             .flex()
             .flex_col()
@@ -5898,6 +5888,10 @@ impl UModelApp {
                     this.open_export_folder();
                     cx.notify();
                 })),
+            )
+            .child(
+                ui_icon_button("export-close", IconName::X, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
             );
 
         div()
@@ -5916,10 +5910,10 @@ impl UModelApp {
                     .child(
                         div()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .gap(px(16.))
-                            .child(form)
-                            .child(summary),
+                            .child(summary)
+                            .child(form),
                     ),
             )
             .into_any_element()
@@ -5931,18 +5925,35 @@ impl Render for UModelApp {
         if self.animation_playing && !self.animation_loop_running {
             self.start_animation_loop(window, cx);
         }
-        if self.overlay_active {
-            if self.view == AppView::Viewer {
-                if self.viewport_dirty {
-                    self.viewport_dirty = false;
-                    self.render_viewport();
-                } else {
-                    let _ = self.sync_overlay_geometry();
+
+        // Keep the persisted pane widths in sync with the resizable state.
+        {
+            let sizes = self.workspace_state.read(cx).sizes();
+            if sizes.len() == 3 && !self.library_collapsed && !self.inspector_collapsed {
+                let library = f32::from(sizes[0]);
+                let inspector = f32::from(sizes[2]);
+                if library > 100.0 {
+                    self.library_width = library;
                 }
-            } else if let Some(overlay) = self.overlay.as_mut() {
-                overlay.hide();
+                if inspector > 100.0 {
+                    self.inspector_width = inspector;
+                }
             }
         }
+
+        if self.overlay_active {
+            if self.overlay_hidden() {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.hide();
+                }
+            } else if self.viewport_dirty {
+                self.viewport_dirty = false;
+                self.render_viewport();
+            } else {
+                let _ = self.sync_overlay_geometry();
+            }
+        }
+
         if std::env::var("UMODEL_FORCE_REDRAW").is_ok() {
             match render_image(&mut self.renderer, self.camera) {
                 Ok(image) => self.image = image,
@@ -5954,52 +5965,78 @@ impl Render for UModelApp {
             });
         }
 
-        let content = match self.view {
-            AppView::Home => self.render_home(cx),
-            AppView::Browser => self.render_browser(cx),
-            AppView::Viewer => self.render_viewer(cx),
-            AppView::Keys => self.render_keys(cx),
-            AppView::Exports => self.render_exports(cx),
-        };
-        let titlebar = self.render_titlebar(cx);
-        let rail = self.render_rail(cx);
+        let topbar = self.render_topbar(cx);
+        let workspace = self.render_workspace(cx);
         let statusbar = self.render_statusbar();
 
         let mut root = div()
             .relative()
+            .size_full()
             .flex()
             .flex_col()
-            .size_full()
             .bg(linear_gradient(
                 160.0,
                 linear_color_stop(theme::window_top(), 0.0),
                 linear_color_stop(theme::window_bottom(), 1.0),
             ))
             .text_color(theme::text())
-            .child(titlebar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .child(rail)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .child(content),
-                    ),
-            )
+            .child(topbar)
+            .child(workspace)
             .child(statusbar);
 
+        if self.welcome_visible() {
+            root = root.child(self.render_welcome(cx));
+        }
+        if self.show_package_picker {
+            root = root.child(self.render_package_picker(cx));
+        }
+        if self.show_keys {
+            root = root.child(self.render_keys_sheet(cx));
+        }
+        if self.show_export {
+            root = root.child(self.render_export_drawer(cx));
+        }
         if self.show_settings {
             root = root.child(self.render_settings(cx));
         }
         root
+    }
+}
+
+fn window_bounds_from_config(config: &Config, cx: &App) -> WindowBounds {
+    if config.window_w > 0.0 && config.window_h > 0.0 {
+        let bounds = Bounds::new(
+            point(px(config.window_x), px(config.window_y)),
+            size(px(config.window_w), px(config.window_h)),
+        );
+        if config.window_maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    } else {
+        let display = cx.primary_display().map(|display| display.visible_bounds());
+        let bounds = if let Some(display) = display {
+            let width = if display.size.width > px(1480.) {
+                px(1400.)
+            } else {
+                display.size.width - px(80.)
+            };
+            let height = if display.size.height > px(960.) {
+                px(880.)
+            } else {
+                display.size.height - px(80.)
+            };
+            let dx = (f32::from(display.size.width) - f32::from(width)) / 2.0;
+            let dy = (f32::from(display.size.height) - f32::from(height)) / 2.0;
+            Bounds::new(
+                point(display.origin.x + px(dx), display.origin.y + px(dy)),
+                size(width, height),
+            )
+        } else {
+            Bounds::new(point(px(60.), px(40.)), size(px(1400.), px(880.)))
+        };
+        WindowBounds::Windowed(bounds)
     }
 }
 
@@ -6009,12 +6046,11 @@ fn main() {
         .run(|cx| {
             init(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            let config = load_config();
+            let window_bounds = window_bounds_from_config(&config, cx);
             open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Maximized(Bounds::new(
-                        point(px(80.), px(60.)),
-                        size(px(1440.), px(900.)),
-                    ))),
+                    window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("UEViewer · Unreal Asset Studio".into()),
                         ..Default::default()
@@ -6026,7 +6062,10 @@ fn main() {
                 |window, cx| {
                     let app =
                         cx.new(|cx| UModelApp::new(window, cx).expect("failed to create viewport"));
-                    app.update(cx, |app, cx| app.start_loading(cx));
+                    app.update(cx, |app, cx| {
+                        app.start_loading(cx);
+                        app.install_window_hooks(window, cx);
+                    });
                     app
                 },
             )
