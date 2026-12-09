@@ -1,15 +1,69 @@
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[repr(C)]
 pub struct UModelPackageList {
     pub count: c_int,
     pub names: *const *const c_char,
     pub paths: *const *const c_char,
+    pub sizes: *const i64,
+    pub num_skeletal: *const u16,
+    pub num_static: *const u16,
+    pub num_animations: *const u16,
+    pub num_textures: *const u16,
+    pub scanned: *const u8,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PackageMeta {
+    pub size: i64,
+    pub skeletal: u16,
+    pub stat: u16,
+    pub animations: u16,
+    pub textures: u16,
+    pub scanned: bool,
 }
 
 pub struct PackageList {
     pub names: Vec<String>,
     pub paths: Vec<String>,
+    pub meta: Vec<PackageMeta>,
+}
+
+/// Shared progress for a background package scan. The C core invokes the
+/// callback on the scanning thread; the UI reads these atomics without locks.
+#[derive(Default)]
+pub struct ScanProgress {
+    pub done: AtomicI32,
+    pub total: AtomicI32,
+    pub cancel: AtomicBool,
+    pub finished: AtomicBool,
+}
+
+pub type UModelScanProgressFn = unsafe extern "C" fn(
+    done: c_int,
+    total: c_int,
+    current: *const c_char,
+    user: *mut c_void,
+) -> c_int;
+
+unsafe extern "C" fn scan_progress_callback(
+    done: c_int,
+    total: c_int,
+    _current: *const c_char,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() {
+        return 1;
+    }
+    let progress = unsafe { &*(user as *const ScanProgress) };
+    progress.done.store(done, Ordering::Relaxed);
+    progress.total.store(total, Ordering::Relaxed);
+    if progress.cancel.load(Ordering::Relaxed) {
+        0
+    } else {
+        1
+    }
 }
 
 #[repr(C)]
@@ -148,6 +202,12 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn umodel_release_package_list(list: *mut UModelPackageList);
     pub fn umodel_clear_packages(session: *mut UModelSession);
+    pub fn umodel_scan_packages(
+        session: *mut UModelSession,
+        force: c_int,
+        progress: Option<UModelScanProgressFn>,
+        user: *mut c_void,
+    ) -> c_int;
     pub fn umodel_get_mesh_section_count(
         session: *mut UModelSession,
         object_index: c_int,
@@ -330,17 +390,32 @@ impl Session {
             count: 0,
             names: std::ptr::null(),
             paths: std::ptr::null(),
+            sizes: std::ptr::null(),
+            num_skeletal: std::ptr::null(),
+            num_static: std::ptr::null(),
+            num_animations: std::ptr::null(),
+            num_textures: std::ptr::null(),
+            scanned: std::ptr::null(),
         };
         let count =
             unsafe { umodel_find_packages(self.raw, pattern.as_ptr(), &mut raw) }.max(0) as usize;
         let mut names = Vec::with_capacity(count);
         let mut paths = Vec::with_capacity(count);
+        let mut meta = Vec::with_capacity(count);
         for i in 0..count {
             unsafe {
                 let name = *raw.names.add(i);
                 let path = *raw.paths.add(i);
                 names.push(CStr::from_ptr(name).to_string_lossy().into_owned());
                 paths.push(CStr::from_ptr(path).to_string_lossy().into_owned());
+                meta.push(PackageMeta {
+                    size: *raw.sizes.add(i),
+                    skeletal: *raw.num_skeletal.add(i),
+                    stat: *raw.num_static.add(i),
+                    animations: *raw.num_animations.add(i),
+                    textures: *raw.num_textures.add(i),
+                    scanned: *raw.scanned.add(i) != 0,
+                });
             }
         }
         unsafe {
@@ -349,7 +424,23 @@ impl Session {
             // duplicate of hundreds of thousands of name/path strings.
             umodel_clear_packages(self.raw);
         }
-        PackageList { names, paths }
+        PackageList { names, paths, meta }
+    }
+
+    /// Scan package export tables. Returns false if cancelled or if no
+    /// packages are mounted. Progress is reported through shared atomics so
+    /// the UI can poll it while this call blocks on the scanning thread.
+    pub fn scan_packages(&self, force: bool, progress: Option<&ScanProgress>) -> bool {
+        unsafe {
+            umodel_scan_packages(
+                self.raw,
+                force as c_int,
+                progress.map(|_| scan_progress_callback as UModelScanProgressFn),
+                progress
+                    .map(|p| p as *const ScanProgress as *mut c_void)
+                    .unwrap_or(std::ptr::null_mut()),
+            ) != 0
+        }
     }
 
     pub fn mesh_data(&self, object_index: i32, lod: i32) -> Option<MeshData> {

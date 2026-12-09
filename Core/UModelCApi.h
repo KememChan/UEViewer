@@ -60,6 +60,12 @@ typedef struct UModelPackageList
 	int          count;
 	const char** names;
 	const char** paths;
+	const int64_t* sizes;          // file size in bytes
+	const uint16_t* num_skeletal;  // counts, valid when scanned != 0
+	const uint16_t* num_static;
+	const uint16_t* num_animations;
+	const uint16_t* num_textures;
+	const uint8_t*  scanned;       // 1 when the package metrics are known
 } UModelPackageList;
 
 typedef struct UModelMeshSection
@@ -103,6 +109,13 @@ void umodel_release_mesh_data(UModelMeshData* data);
 
 int umodel_find_packages(UModelSession* session, const char* pattern, UModelPackageList* out);
 void umodel_release_package_list(UModelPackageList* list);
+
+// Scan package export tables to fill the asset counts in UModelPackageList.
+// This is the same scan the classic package browser runs; results are cached
+// on disk next to the executable. The callback is invoked periodically from
+// the calling thread and may return 0 to cancel.
+typedef int (*UModelScanProgressFn)(int done, int total, const char* current, void* user);
+int umodel_scan_packages(UModelSession* session, int force, UModelScanProgressFn progress, void* user);
 // Free the session-owned package name/path arrays after the caller has copied
 // them. With the full asset tree this is hundreds of thousands of strings.
 void umodel_clear_packages(UModelSession* session);

@@ -34,6 +34,12 @@ struct UModelSession
 	TArray<FString> PackagePaths;
 	TArray<const char*> PackageNamePtrs;
 	TArray<const char*> PackagePathPtrs;
+	TArray<int64> PackageSizes;
+	TArray<uint16> PackageSkeletal;
+	TArray<uint16> PackageStatic;
+	TArray<uint16> PackageAnimations;
+	TArray<uint16> PackageTextures;
+	TArray<uint8> PackageScanned;
 	TArray<UModelMeshSection> MeshSections;
 	TArray<UModelMaterialInfo> Materials;
 	TArray<FString> MaterialNames;
@@ -258,6 +264,10 @@ int umodel_set_root(UModelSession* session, const char* path)
 	LoadCoreAesKeys(path);
 	appSetRootDirectory(path);
 	UModelRegisterClasses(GForceGame >= 0 ? GForceGame : GAME_UE4(26));
+	// Restore metrics from a previous scan so the package browser can show
+	// skeletal/static/animation/texture counts without rescanning the whole
+	// asset tree.
+	LoadPackageScanCache();
 	session->LastError.Empty();
 	return 1;
 }
@@ -531,6 +541,13 @@ int umodel_find_packages(UModelSession* session, const char* pattern, UModelPack
 	session->PackagePaths.Empty();
 	session->PackageNamePtrs.Empty();
 	session->PackagePathPtrs.Empty();
+	session->PackageSizes.Empty();
+	session->PackageSkeletal.Empty();
+	session->PackageStatic.Empty();
+	session->PackageAnimations.Empty();
+	session->PackageTextures.Empty();
+	session->PackageScanned.Empty();
+	int count = 0;
 	for (const CGameFileInfo* file : files)
 	{
 		if (!file->IsPackage()) continue;
@@ -540,17 +557,30 @@ int umodel_find_packages(UModelSession* session, const char* pattern, UModelPack
 		shortName = shortName ? shortName + 1 : p;
 		session->PackageNames.Add(shortName);
 		session->PackagePaths.Add(path);
+		session->PackageSizes.Add(file->Size);
+		session->PackageSkeletal.Add(file->NumSkeletalMeshes);
+		session->PackageStatic.Add(file->NumStaticMeshes);
+		session->PackageAnimations.Add(file->NumAnimations);
+		session->PackageTextures.Add(file->NumTextures);
+		session->PackageScanned.Add(file->IsPackageScanned ? 1 : 0);
+		count++;
 	}
 	appPrintf("UModel core: find_packages '%s' -> %d package(s) from %d file(s)\n",
-		pattern, session->PackageNames.Num(), files.Num());
-	for (int i = 0; i < session->PackageNames.Num(); i++)
+		pattern, count, files.Num());
+	for (int i = 0; i < count; i++)
 	{
 		session->PackageNamePtrs.Add(*session->PackageNames[i]);
 		session->PackagePathPtrs.Add(*session->PackagePaths[i]);
 	}
-	out->count = session->PackageNames.Num();
+	out->count = count;
 	out->names = session->PackageNamePtrs.GetData();
 	out->paths = session->PackagePathPtrs.GetData();
+	out->sizes = session->PackageSizes.GetData();
+	out->num_skeletal = session->PackageSkeletal.GetData();
+	out->num_static = session->PackageStatic.GetData();
+	out->num_animations = session->PackageAnimations.GetData();
+	out->num_textures = session->PackageTextures.GetData();
+	out->scanned = session->PackageScanned.GetData();
 	return out->count;
 }
 
@@ -567,6 +597,56 @@ void umodel_clear_packages(UModelSession* session)
 	session->PackagePaths.Empty();
 	session->PackageNamePtrs.Empty();
 	session->PackagePathPtrs.Empty();
+	session->PackageSizes.Empty();
+	session->PackageSkeletal.Empty();
+	session->PackageStatic.Empty();
+	session->PackageAnimations.Empty();
+	session->PackageTextures.Empty();
+	session->PackageScanned.Empty();
+}
+
+//-----------------------------------------------------------------------------
+// Package content scan
+//-----------------------------------------------------------------------------
+
+namespace
+{
+	struct CScanProgress : public IProgressCallback
+	{
+		UModelScanProgressFn Callback;
+		void* User;
+
+		virtual bool Progress(const char* package, int index, int total) override
+		{
+			if (!Callback) return true;
+			return Callback(index, total, package, User) != 0;
+		}
+	};
+
+	bool CollectPackageFile(const CGameFileInfo* file, TArray<const CGameFileInfo*>& out)
+	{
+		if (file->IsPackage())
+			out.Add(file);
+		return true;
+	}
+}
+
+int umodel_scan_packages(UModelSession* session, int force, UModelScanProgressFn progress, void* user)
+{
+	if (!session) return 0;
+	TArray<const CGameFileInfo*> files;
+	appEnumGameFiles(CollectPackageFile, files);
+	if (files.Num() == 0)
+	{
+		session->LastError = "no packages mounted";
+		return 0;
+	}
+	CScanProgress scanProgress;
+	scanProgress.Callback = progress;
+	scanProgress.User = user;
+	bool ok = ScanContent(files, progress ? &scanProgress : nullptr, force != 0);
+	session->LastError.Empty();
+	return ok ? 1 : 0;
 }
 
 //-----------------------------------------------------------------------------

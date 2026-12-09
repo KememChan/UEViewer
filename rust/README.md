@@ -93,21 +93,50 @@ Override them with:
   than maximised, and restores the last bounds.
 - Panels collapse from the top bar or their own header; the viewport takes the
   freed space and the GPU overlay follows each resize.
-- Contextual **sheets** rather than screens: package picker, AES keys,
-  Workspace settings, and an Export drawer. They fade/slide in, dim the
+- Contextual **sheets** rather than screens: the package browser, AES keys,
+  Startup Options, and an Export drawer. They fade/slide in, dim the
   workspace, and pause the 3D overlay while open.
-- A **Welcome** overlay appears when no game is mounted (first run or an
-  invalid folder), with the folder field, Browse, Open game and key status.
+- **Startup Options** opens on first run (or when the game folder is invalid)
+  and from the top-bar gear. It mirrors the classic UE Viewer startup dialog:
+  game directory + Browse, engine override + generation, asset-type checkboxes
+  (which filter the Library), target platform/compression, startup package,
+  filter and export format, plus About / Exit / Open Game.
 
 ### Library
 
 - Shows the current package and its **meshes** first; **All objects** adds
   materials, sockets and other objects. A live object filter narrows the list.
 - **Morph targets live in Details**, not as hundreds of fake objects.
-- **Change** (or the top-bar Search packages) opens the package picker.
-- The package picker searches and filters all **534,211** packages in memory,
-  with All / Characters / Weapons / Environment / Effects / UI / Audio
-  categories, recent packages, and a virtualized result list.
+- **Change** (or the top-bar Search packages) opens the Package Browser.
+
+### Package browser
+
+- Classic two-pane layout, rebuilt for the full WuWa tree: a searchable
+  **Folder Navigation** tree (Client / Engine / Game with recursive counts,
+  Expand/Collapse, Root, Include Subfolders, Flat view) and a virtualized
+  package table.
+- Columns: Package Name, **Skel / Stat / Anim / Tex**, and Size. Click a
+  heading to sort (and click again to reverse). Double-click a row, or select
+  it and press **Open package**.
+- Category chips (All / Characters / Weapons / Environment / Effects / UI /
+  Audio) combine with the folder selection and free-text search.
+- **Scan all / Rescan** runs the core's package-export scan on a background
+  thread with live progress and Cancel, then fills the asset-count columns.
+  Results are cached to `UmodelCache/pkgcache_*.dat` next to the executable
+  and restored on later launches, so scanning is a one-time cost.
+
+### Search performance
+
+The old filter lowercased and scanned every path on each keystroke. The
+browser now keeps a **single lowercase copy of every package path** built on
+the loading thread, searches it with `memchr` (SIMD substring search), maps
+hits back to package indices without re-scanning, and precomputes category
+bits. Typing is debounced by 170 ms, and one/two-letter queries skip the name
+sort while the results stay in path order. Folder selections use a
+binary-searched contiguous slice instead of touching all 534,211 packages.
+
+Measured on the full WuWa tree in this debug build: `lili` ≈ 12 ms,
+`li` ≈ 9 ms, `lili model` ≈ 6 ms, folder selection ≈ 0.3 ms.
 
 ### Viewport
 
@@ -147,8 +176,9 @@ Override them with:
 - **AES keys** is a sheet with the 525-key ring (virtualized), reveal/copy/
   delete, add/import, and Save & reload (writes `keys.json`, reloads the core
   key list, rescans).
-- **Settings** is a sheet with the game root (with Browse), startup package,
-  initial package filter, export format, and **Reset layout**.
+- **Startup Options** (the top-bar gear) is the sheet described above; it
+  also carries the startup package, initial filter, export format, asset-type
+  filters, engine override and **Reset layout**.
 
 ### Rendering / input
 
@@ -161,7 +191,8 @@ Override them with:
   element ids; the duplicate-a11y-node panic is gone.
 - Dev hooks: `UMODEL_START_SHEET` (`packages`, `keys`, `export`,
   `settings`), `UMODEL_START_TAB` (`skeleton`, `animation`,
-  `materials`), `UMODEL_START_SETTINGS`.
+  `materials`), `UMODEL_START_SETTINGS`, `UMODEL_SEARCH_DEBUG`
+  (filter timings on stderr), `UMODEL_SCAN_DEBUG` (scan start/finish).
 
 ### Next
 
@@ -174,8 +205,9 @@ The core now enumerates the entire mounted asset tree. `umodel_find_packages`
 no longer caps the result (it used to stop at 500): the Lili workspace exposes
 534,211 packages. The Rust binding copies the list and calls
 `umodel_clear_packages`, so the session does not keep a duplicate of hundreds
-of thousands of name/path strings. The package picker filters the list in
-memory and virtualizes it.
+of thousands of name/path strings. `umodel_find_packages` also returns each
+file's size and scanned export counts; the browser filters the list in memory,
+searches it with the lowercase index, and virtualizes the rows.
 
 A diagnostic example prints the totals and a sample of character mesh
 candidates:

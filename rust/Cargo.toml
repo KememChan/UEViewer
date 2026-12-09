@@ -20,6 +20,7 @@ incremental = true
 debug = false
 
 [profile.dev.package]
+memchr = { opt-level = 3 }
 taffy = { opt-level = 3 }
 cosmic-text = { opt-level = 3 }
 swash = { opt-level = 3 }
