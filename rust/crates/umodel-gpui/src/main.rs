@@ -16,12 +16,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use umodel_core_sys::{
-    BoneInfo, BonePose, MaterialInfo, MeshData, PackageMeta, ScanProgress, Session,
+    BoneInfo, BonePose, MaterialInfo, MeshData, MeshSection, PackageMeta, ScanProgress, Session,
 };
 use umodel_viewport::{OrbitCamera, ViewportRenderer, ViewportSection, ViewportTexture};
 use windows::Win32::Foundation::HWND;
@@ -57,6 +58,232 @@ fn overlay_view_rect(rect: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)>
         width,
         height,
     ))
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The C++ exporter mirrors the package tree under the chosen destination.
+fn export_output_folder(directory: &str, package: &str) -> PathBuf {
+    let normalized = package
+        .trim_start_matches(|ch| ch == '/' || ch == '\\')
+        .replace('\\', "/");
+    let parent = normalized
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    Path::new(directory).join(parent)
+}
+
+fn write_character_manifest(
+    directory: &str,
+    package: &str,
+    object: &str,
+    class: &str,
+    format_name: &str,
+    lod: i32,
+    lod_count: i32,
+    sections: &[MeshSection],
+    bones: &[BoneInfo],
+    materials: &[MaterialInfo],
+    animations: &[AnimationInfo],
+    morphs: &[String],
+    session: &Session,
+    object_index: i32,
+) -> Option<PathBuf> {
+    let folder = export_output_folder(directory, package);
+    std::fs::create_dir_all(&folder).ok()?;
+
+    let texture_dir = folder.join("textures");
+    let mut textures = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&texture_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    textures.push(format!("textures/{name}"));
+                }
+            }
+        }
+    }
+    textures.sort();
+
+    let mut json = String::with_capacity(16 * 1024);
+    json.push_str("{\n");
+    json.push_str("  \"schema\": \"ueviewer.character/1\",\n");
+    json.push_str(&format!(
+        "  \"source\": {{ \"package\": \"{}\", \"object\": \"{}\", \"class\": \"{}\" }},\n",
+        json_escape(package),
+        json_escape(object),
+        json_escape(class)
+    ));
+    json.push_str(&format!(
+        "  \"export\": {{ \"format\": \"{}\", \"textures\": {}, \"animations\": {} }},\n",
+        json_escape(format_name),
+        !textures.is_empty(),
+        animations.len()
+    ));
+    json.push_str(&format!(
+        "  \"mesh\": {{ \"lod\": {}, \"lod_index\": {}, \"lod_count\": {}, \"sections\": {}, \"bones\": {}, \"morph_targets\": {} }},\n",
+        lod + 1,
+        lod,
+        lod_count,
+        sections.len(),
+        bones.len(),
+        morphs.len()
+    ));
+
+    json.push_str("  \"sections\": [");
+    for (index, section) in sections.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "\n    {{ \"first_index\": {}, \"index_count\": {}, \"material\": {} }}",
+            section.first_index, section.index_count, section.material_index
+        ));
+    }
+    json.push_str(if sections.is_empty() {
+        "],\n"
+    } else {
+        "\n  ],\n"
+    });
+
+    json.push_str("  \"bones\": [");
+    for (index, bone) in bones.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "\n    {{ \"name\": \"{}\", \"parent\": {}, \"position\": [{:.6}, {:.6}, {:.6}], \"orientation\": [{:.6}, {:.6}, {:.6}, {:.6}] }}",
+            json_escape(&bone.name),
+            bone.parent_index,
+            bone.position[0],
+            bone.position[1],
+            bone.position[2],
+            bone.orientation[0],
+            bone.orientation[1],
+            bone.orientation[2],
+            bone.orientation[3]
+        ));
+    }
+    json.push_str(if bones.is_empty() { "],\n" } else { "\n  ],\n" });
+
+    json.push_str("  \"materials\": [");
+    for (index, material) in materials.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let texture = if !material.diffuse_name.is_empty()
+            && texture_dir
+                .join(format!("{}.png", material.diffuse_name))
+                .is_file()
+        {
+            format!("\"textures/{}.png\"", json_escape(&material.diffuse_name))
+        } else {
+            "null".to_string()
+        };
+        json.push_str(&format!(
+            "\n    {{ \"index\": {}, \"name\": \"{}\", \"class\": \"{}\", \"diffuse\": \"{}\", \"texture\": {} }}",
+            index,
+            json_escape(&material.name),
+            json_escape(&material.class_name),
+            json_escape(&material.diffuse_name),
+            texture
+        ));
+    }
+    json.push_str(if materials.is_empty() {
+        "],\n"
+    } else {
+        "\n  ],\n"
+    });
+
+    json.push_str("  \"animations\": [");
+    for (index, animation) in animations.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "\n    {{ \"index\": {}, \"name\": \"{}\", \"frames\": {}, \"rate\": {:.6}, \"duration\": {:.6}, \"additive\": {} }}",
+            index,
+            json_escape(&animation.name),
+            animation.frames,
+            animation.rate,
+            animation.duration(),
+            animation.additive != 0
+        ));
+    }
+    json.push_str(if animations.is_empty() {
+        "],\n"
+    } else {
+        "\n  ],\n"
+    });
+
+    json.push_str("  \"morph_targets\": [");
+    for (index, morph) in morphs.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let deltas = session.morph_deltas(object_index, index, lod);
+        json.push_str(&format!(
+            "\n    {{ \"name\": \"{}\", \"deltas\": [",
+            json_escape(morph)
+        ));
+        for (delta_index, delta) in deltas.iter().enumerate() {
+            if delta_index > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{ \"vertex\": {}, \"position\": [{:.6}, {:.6}, {:.6}], \"normal\": [{:.6}, {:.6}, {:.6}] }}",
+                delta.vertex_index,
+                delta.position_delta[0],
+                delta.position_delta[1],
+                delta.position_delta[2],
+                delta.normal_delta[0],
+                delta.normal_delta[1],
+                delta.normal_delta[2]
+            ));
+        }
+        json.push_str("] }");
+    }
+    json.push_str(if morphs.is_empty() {
+        "],\n"
+    } else {
+        "\n  ],\n"
+    });
+
+    json.push_str("  \"textures\": [");
+    for (index, texture) in textures.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("\n    \"{}\"", json_escape(texture)));
+    }
+    json.push_str(if textures.is_empty() {
+        "]\n}\n"
+    } else {
+        "\n  ]\n}\n"
+    });
+
+    let manifest = folder.join(format!("{object}.character.json"));
+    std::fs::write(&manifest, json).ok()?;
+    Some(manifest)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,6 +910,7 @@ struct UModelApp {
     selected_bone: Option<usize>,
     base_mesh: Option<MeshData>,
     mesh_sections: Vec<ViewportSection>,
+    mesh_sections_raw: Vec<MeshSection>,
     morph_names: Vec<String>,
     active_morphs: Vec<usize>,
     materials: Vec<MaterialInfo>,
@@ -1021,6 +1249,7 @@ impl UModelApp {
             selected_bone: None,
             base_mesh: None,
             mesh_sections: Vec::new(),
+            mesh_sections_raw: Vec::new(),
             morph_names: Vec::new(),
             active_morphs: Vec::new(),
             materials: Vec::new(),
@@ -1548,6 +1777,8 @@ impl UModelApp {
                     None => {
                         this.objects = objects;
                         this.current_mesh = None;
+                        this.mesh_sections.clear();
+                        this.mesh_sections_raw.clear();
                         this.animations.clear();
                         this.selected_animation = None;
                         this.animation_playing = false;
@@ -1643,6 +1874,7 @@ impl UModelApp {
             Ok::<_, String>((
                 mesh,
                 sections,
+                raw_sections,
                 materials,
                 textured,
                 bones,
@@ -1651,7 +1883,7 @@ impl UModelApp {
                 lod_count,
             ))
         };
-        let (mesh, sections, materials, textured, bones, morph_names, lod, lod_count) =
+        let (mesh, sections, raw_sections, materials, textured, bones, morph_names, lod, lod_count) =
             match fetched {
                 Ok(value) => value,
                 Err(error) => {
@@ -1666,6 +1898,7 @@ impl UModelApp {
         self.lod_count = lod_count;
         self.base_mesh = Some(mesh.clone());
         self.mesh_sections = sections.clone();
+        self.mesh_sections_raw = raw_sections;
         self.morph_names = morph_names;
         self.active_morphs.clear();
         self.materials = materials.clone();
@@ -2138,19 +2371,31 @@ impl UModelApp {
     }
 
     fn browse_export_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose export folder");
-        let start = std::path::Path::new(&self.export_dir);
+        // Use the async picker and parent it to this window. Running the
+        // native modal dialog synchronously from the event loop is fragile;
+        // the async path avoids re-entering GPUI/COM while the dialog is open.
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Choose export folder")
+            .set_parent(window);
+        let start = Path::new(&self.export_dir);
         if start.exists() {
             dialog = dialog.set_directory(start);
         }
-        let Some(path) = dialog.pick_folder() else {
-            return;
-        };
-        let directory = path.to_string_lossy().into_owned();
-        self.export_dir = directory.clone();
-        self.export_dir_input
-            .update(cx, |state, cx| state.set_value(directory, window, cx));
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = dialog.pick_folder().await else {
+                return;
+            };
+            let directory = handle.path().to_string_lossy().into_owned();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.export_dir = directory.clone();
+                this.export_dir_input.update(cx, |state, cx| {
+                    state.set_value(directory.clone(), window, cx)
+                });
+                this.status = format!("Export destination: {}", this.export_dir);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_export_folder(&mut self) {
@@ -2201,6 +2446,25 @@ impl UModelApp {
             3 => "MD5",
             _ => "uemodel",
         };
+        let object_name = self
+            .objects
+            .get(index)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "mesh".to_string());
+        let object_class = self
+            .objects
+            .get(index)
+            .map(|(_, class)| class.clone())
+            .unwrap_or_default();
+        let package = self.selected_package.clone().unwrap_or_default();
+        let manifest_lod = self.lod;
+        let manifest_lod_count = self.lod_count;
+        let manifest_sections = self.mesh_sections_raw.clone();
+        let manifest_bones = self.bones.clone();
+        let manifest_materials = self.materials.clone();
+        let manifest_animations = self.animations.clone();
+        let manifest_morphs = self.morph_names.clone();
+
         let Some(session) = self.take_session() else {
             let message = "No session is available for export".to_string();
             self.export_message = Some((message.clone(), false));
@@ -2215,7 +2479,7 @@ impl UModelApp {
 
         let task_directory = directory.clone();
         cx.spawn(async move |this, cx| {
-            let (session, exported, error) = cx
+            let (session, exported, error, manifest) = cx
                 .background_executor()
                 .spawn(async move {
                     let exported =
@@ -2225,7 +2489,27 @@ impl UModelApp {
                     } else {
                         session.last_error()
                     };
-                    (session, exported, error)
+                    let manifest = if exported {
+                        write_character_manifest(
+                            &task_directory,
+                            &package,
+                            &object_name,
+                            &object_class,
+                            format_name,
+                            manifest_lod,
+                            manifest_lod_count,
+                            &manifest_sections,
+                            &manifest_bones,
+                            &manifest_materials,
+                            &manifest_animations,
+                            &manifest_morphs,
+                            &session,
+                            index as i32,
+                        )
+                    } else {
+                        None
+                    };
+                    (session, exported, error, manifest)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2241,9 +2525,15 @@ impl UModelApp {
                 }
                 this.exporting = false;
                 if exported {
-                    let message = format!("Exported {format_name} to {directory}");
+                    let message = if manifest.is_some() {
+                        format!("Exported {format_name} + textures + JSON to {directory}")
+                    } else if format == 1 {
+                        format!("Exported {format_name} + textures to {directory}")
+                    } else {
+                        format!("Exported {format_name} to {directory}")
+                    };
                     if std::env::var("UMODEL_EXPORT_DEBUG").is_ok() {
-                        eprintln!("export ok: {message}");
+                        eprintln!("export ok: {message} manifest={manifest:?}");
                     }
                     this.export_message = Some((message.clone(), true));
                     this.status = message;
@@ -8733,20 +9023,22 @@ impl UModelApp {
         let materials = self.materials.len();
         let bones = self.bones.len();
         let sections = self.mesh_sections.len();
+        let animations = self.animations.len();
         let lod = self.lod;
         let lod_count = self.lod_count;
+        let is_gltf = export_format.eq_ignore_ascii_case("gltf");
 
-        let format_card = |id: &'static str,
+        let format_tile = |id: &'static str,
                            value: &'static str,
                            title: &'static str,
-                           body: &'static str,
                            extension: &'static str| {
             let selected = export_format.eq_ignore_ascii_case(value);
             div()
                 .id(id)
                 .flex_1()
-                .p(px(12.))
-                .rounded(px(9.))
+                .min_w_0()
+                .p(px(10.))
+                .rounded(px(8.))
                 .bg(if selected {
                     theme::accent_soft()
                 } else {
@@ -8762,7 +9054,7 @@ impl UModelApp {
                 .hover(|s| s.bg(theme::surface_hover()))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
                         .flex()
@@ -8776,109 +9068,174 @@ impl UModelApp {
                         )
                         .children(selected.then(|| {
                             Icon::new(IconName::Check)
-                                .size(px(13.))
+                                .size(px(12.))
                                 .text_color(theme::accent_warm())
                         })),
                 )
                 .child(
-                    Label::new(body)
-                        .text_size(px(10.))
-                        .text_color(theme::text_tertiary()),
-                )
-                .child(
                     Label::new(extension)
                         .text_size(px(9.5))
-                        .text_color(theme::text_muted()),
+                        .text_color(theme::text_muted())
+                        .truncate(),
                 )
         };
 
-        let formats = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.))
-                    .child(
-                        format_card(
-                            "fmt-uemodel",
-                            "uemodel",
-                            "UEViewer",
-                            "Native mesh export",
-                            ".uemodel",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_format = "uemodel".to_string();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        format_card("fmt-gltf", "gltf", "glTF", "Scene interchange", ".glb")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_format = "gltf".to_string();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.))
-                    .child(
-                        format_card("fmt-psk", "psk", "PSK", "Unreal skeletal mesh", ".psk")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_format = "psk".to_string();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        format_card("fmt-md5", "md5", "MD5", "id Tech character", ".md5").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.export_format = "md5".to_string();
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-
-        let destination =
+        let formats =
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .child(
-                    Label::new("Destination")
-                        .text_size(px(11.))
-                        .text_color(theme::text_secondary()),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.))
+                        .child(
+                            format_tile("fmt-gltf", "gltf", "glTF", ".gltf + textures").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.export_format = "gltf".to_string();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            format_tile("fmt-uemodel", "uemodel", "UEViewer", ".uemodel").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.export_format = "uemodel".to_string();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
                         .gap(px(6.))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.export_dir_input).w_full()),
+                            format_tile("fmt-psk", "psk", "PSK", ".psk").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.export_format = "psk".to_string();
+                                    cx.notify();
+                                },
+                            )),
                         )
-                        .child(
-                            ui_button("export-browse", "Browse", false, Some(IconName::FolderOpen))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_export_dir(window, cx)
-                                })),
-                        )
-                        .child(ui_small_button("export-open", "Open", false).on_click(
+                        .child(format_tile("fmt-md5", "md5", "MD5", ".md5mesh").on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.open_export_folder();
+                                this.export_format = "md5".to_string();
                                 cx.notify();
                             }),
                         )),
                 );
+
+        let format_note = if is_gltf {
+            "Scene, skeleton, animations, textured materials and a JSON data file."
+        } else if export_format.eq_ignore_ascii_case("uemodel") {
+            "Native UE Viewer mesh plus textures and a character JSON manifest."
+        } else if export_format.eq_ignore_ascii_case("psk") {
+            "Unreal skeletal mesh plus textures and a character JSON manifest."
+        } else {
+            "id Tech character mesh plus textures and a character JSON manifest."
+        };
+
+        let destination = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.export_dir_input).w_full()),
+            )
+            .child(
+                ui_button("export-browse", "Browse", false, Some(IconName::FolderOpen)).on_click(
+                    cx.listener(|this, _, window, cx| this.browse_export_dir(window, cx)),
+                ),
+            );
+
+        let included = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(5.))
+            .child(theme::pill("Mesh", theme::info()).id("export-pill-mesh"))
+            .child(theme::pill("Skeleton", theme::info()).id("export-pill-skeleton"))
+            .child(
+                theme::pill(
+                    format!("{} clips", animations),
+                    if animations > 0 {
+                        theme::success()
+                    } else {
+                        theme::text_muted()
+                    },
+                )
+                .id("export-pill-animations"),
+            )
+            .child(theme::pill("Textures", theme::success()).id("export-pill-textures"))
+            .child(theme::pill("JSON", theme::accent_warm()).id("export-pill-json"));
+
+        let file_row = |id: &'static str, name: String, hint: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    Label::new(name)
+                        .text_size(px(10.))
+                        .text_color(theme::text_secondary())
+                        .truncate(),
+                )
+                .child(
+                    Label::new(hint)
+                        .text_size(px(9.))
+                        .text_color(theme::text_muted()),
+                )
+        };
+
+        let stat = |id: &'static str, label: &'static str, value: String| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    Label::new(label)
+                        .text_size(px(9.5))
+                        .text_color(theme::text_muted()),
+                )
+                .child(
+                    Label::new(value)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary()),
+                )
+        };
+
+        let stats = div()
+            .flex()
+            .flex_row()
+            .gap(px(16.))
+            .child(stat(
+                "export-stat-lod",
+                "LOD",
+                format!("{} / {}", lod + 1, lod_count),
+            ))
+            .child(stat(
+                "export-stat-sections",
+                "SECTIONS",
+                sections.to_string(),
+            ))
+            .child(stat(
+                "export-stat-materials",
+                "MATERIALS",
+                materials.to_string(),
+            ))
+            .child(stat("export-stat-bones", "BONES", bones.to_string()));
 
         let banner: Option<AnyElement> = message.as_ref().map(|(text, ok)| {
             let color = if *ok {
@@ -8889,175 +9246,175 @@ impl UModelApp {
             let mut fill = color;
             fill.a = 0.1;
             div()
-                .p(px(10.))
+                .p(px(9.))
                 .rounded(px(7.))
                 .bg(fill)
                 .border_1()
                 .border_color(fill)
                 .child(
                     Label::new(text.clone())
-                        .text_size(px(11.))
+                        .text_size(px(10.5))
                         .text_color(color),
                 )
                 .into_any_element()
         });
 
-        let form = theme::panel()
-            .flex_1()
-            .min_w_0()
+        let header = div()
             .p(px(18.))
+            .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(theme::eyebrow("Format"))
-            .child(formats)
-            .child(theme::divider_line())
-            .child(theme::eyebrow("Destination"))
-            .child(destination)
-            .children(banner)
-            .child(theme::divider_line())
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
                     .child(
-                        Label::new(format!(
-                            "Write {mesh_label} as .{}",
-                            if export_format.is_empty() {
-                                "uemodel"
-                            } else {
-                                &export_format
-                            }
-                        ))
-                        .text_size(px(11.))
-                        .text_color(theme::text_tertiary())
-                        .truncate(),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                Label::new("Export character")
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                Label::new(mesh_label.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_secondary())
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(mesh_class)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted()),
+                            ),
                     )
-                    .child(div().flex_1())
                     .child(
-                        ui_button(
-                            "export-run",
-                            if exporting {
-                                "Exporting…"
-                            } else {
-                                "Export now"
-                            },
-                            !exporting,
-                            Some(IconName::Download),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.exporting {
-                                this.export_now(cx);
-                            }
-                        })),
+                        ui_icon_button("export-close", IconName::X, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
                     ),
-            );
+            )
+            .child(stats)
+            .child(theme::divider_line());
 
-        let summary = theme::panel()
-            .w_full()
-            .p(px(16.))
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .px(px(18.))
+            .py(px(14.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(theme::eyebrow("Selected mesh"))
+            .gap(px(14.))
+            .child(theme::eyebrow("FORMAT"))
+            .child(formats)
             .child(
-                Label::new(mesh_label)
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate(),
-            )
-            .child(
-                Label::new(mesh_class)
-                    .text_size(px(10.5))
+                Label::new(format_note)
+                    .text_size(px(10.))
                     .text_color(theme::text_tertiary()),
             )
             .child(theme::divider_line())
-            .child(ui_stat_row(
-                "export-stat-lod",
-                "LOD",
-                format!("{} / {}", lod + 1, lod_count),
-            ))
-            .child(ui_stat_row(
-                "export-stat-sections",
-                "Sections",
-                sections.to_string(),
-            ))
-            .child(ui_stat_row(
-                "export-stat-materials",
-                "Materials",
-                materials.to_string(),
-            ))
-            .child(ui_stat_row("export-stat-bones", "Bones", bones.to_string()))
+            .child(theme::eyebrow("DESTINATION"))
+            .child(destination)
             .child(theme::divider_line())
-            .child(theme::eyebrow("Output folder"))
+            .child(theme::eyebrow("INCLUDED"))
+            .child(included)
+            .child(theme::divider_line())
+            .child(theme::eyebrow("OUTPUT"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(file_row(
+                        "export-file-main",
+                        format!(
+                            "{mesh_label}.{}",
+                            if is_gltf {
+                                "gltf"
+                            } else if export_format.eq_ignore_ascii_case("uemodel") {
+                                "uemodel"
+                            } else if export_format.eq_ignore_ascii_case("psk") {
+                                "psk"
+                            } else {
+                                "md5mesh"
+                            }
+                        ),
+                        if is_gltf { "scene" } else { "mesh" },
+                    ))
+                    .children(is_gltf.then(|| {
+                        file_row("export-file-bin", format!("{mesh_label}.bin"), "geometry")
+                    }))
+                    .child(file_row(
+                        "export-file-json",
+                        format!("{mesh_label}.character.json"),
+                        "data",
+                    ))
+                    .child(file_row(
+                        "export-file-textures",
+                        "textures/".to_string(),
+                        "PNG set",
+                    )),
+            )
+            .children(banner);
+
+        let footer = div()
+            .p(px(18.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .child(
                 Label::new(export_dir)
-                    .text_size(px(10.5))
-                    .text_color(theme::text_secondary())
+                    .text_size(px(9.5))
+                    .text_color(theme::text_muted())
                     .truncate(),
             )
             .child(
-                ui_small_button("export-open-summary", "Open folder", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.open_export_folder();
-                        cx.notify();
-                    },
-                )),
-            );
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div().flex().flex_col().gap(px(3.)).flex_1().child(
-                    Label::new("Export")
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-            )
-            .child(
                 ui_button(
-                    "export-open-header",
-                    "Open folder",
-                    false,
-                    Some(IconName::FolderOpen),
+                    "export-run",
+                    if exporting {
+                        "Exporting…"
+                    } else if is_gltf {
+                        "Export glTF character"
+                    } else {
+                        "Export mesh"
+                    },
+                    !exporting,
+                    Some(IconName::Download),
                 )
+                .w_full()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_export_folder();
-                    cx.notify();
+                    if !this.exporting {
+                        this.export_now(cx);
+                    }
                 })),
             )
             .child(
-                ui_icon_button("export-close", IconName::X, false)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_sheets(cx))),
+                ui_small_button("export-open", "Open output folder", false)
+                    .w_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_export_folder();
+                        cx.notify();
+                    })),
             );
 
         div()
             .flex_1()
             .min_h_0()
-            .overflow_y_scrollbar()
-            .p(px(22.))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(1460.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(header)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.))
-                            .child(summary)
-                            .child(form),
-                    ),
-            )
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .child(footer)
             .into_any_element()
     }
 }

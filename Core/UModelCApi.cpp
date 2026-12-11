@@ -1117,6 +1117,10 @@ int umodel_export_mesh_format(UModelSession* session, int object_index, const ch
 				case 3: ExportMd5Mesh(converted); result = 1; break;
 				default: session->LastError = "unknown export format"; break;
 				}
+				// glTF writes its own material textures; the native formats still
+				// need the character's texture set beside the mesh.
+				if (result && format != 1)
+					ExportSkeletalMeshTextures(converted);
 			}
 		}
 		else if (obj->IsA("StaticMesh4"))
@@ -1136,6 +1140,8 @@ int umodel_export_mesh_format(UModelSession* session, int object_index, const ch
 				case 2: ExportStaticMesh(converted); result = 1; break;
 				default: session->LastError = "format not supported for static meshes"; break;
 				}
+				if (result && format != 1)
+					ExportStaticMeshTextures(converted);
 			}
 		}
 		else

@@ -154,8 +154,10 @@ Override them with:
 - The animation timeline appears under the viewport with play/pause, time,
   speed, loop/once and **drag-to-scrub** (the pose and 3D render follow the
   pointer, with UI notification throttled to 16 ms).
-- **Export** opens the same right-side drawer: uemodel, glTF, PSK or MD5,
+- **Export** opens the same right-side drawer: glTF, uemodel, PSK or MD5,
   destination picker and background export with progress/result banner.
+  Every format writes the character's PNG textures and a complete
+  `.character.json` manifest beside the mesh.
 - Meshes are selected from the package that was opened, so opening Katixiya
   never falls back to a previously loaded Lili mesh.
 - The core currently keeps one global Unreal object array, so only one model
@@ -255,11 +257,28 @@ longer exists: packages are opened from the explorer.
 ## Export
 
 Open the Export drawer from the viewport header or the Details tab. It
-pre-fills the selected mesh, format and destination; **Browse** picks a folder
-(set `UMODEL_EXPORT_DIR` to pre-fill it) and **Export now** writes on a
-background thread. Files use the package path from the game:
+pre-fills the selected mesh, format and destination, shows what will be
+written, and exports on a background thread. **Browse** opens the native
+folder picker asynchronously and parents it to the viewer window (set
+`UMODEL_EXPORT_DIR` to pre-fill it).
 
-    exported/Game/Aki/Character/.../R2T1LiliMd10011.uemodel
+glTF is the default because it carries the whole character: the scene, skin,
+skeleton, animation clips, textured PBR materials and a JSON manifest. Every
+format also writes the character's textures and manifest:
+
+    exported/Game/Aki/Character/.../S_NH_FemaleMS_009/Model/
+        S_NH_FemaleMS_009.gltf
+        S_NH_FemaleMS_009.bin
+        S_NH_FemaleMS_009.character.json
+        textures/T_S_NH_FemaleMS_009_Up_D.png
+        textures/T_S_NH_FemaleMS_009_Up_N.png
+        ...
+
+The `.character.json` manifest records the source package/object/class, LOD
+and section layout, bone hierarchy, materials with their diffuse texture
+paths, animation clips, all texture files, and every morph target delta.
+The C API is used directly by `cargo run -p umodel-core-sys --example
+export_character -- <package> <format> <directory>` for headless checks.
 
 Set a fixed directory and format with:
 

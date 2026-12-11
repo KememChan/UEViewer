@@ -80,6 +80,8 @@ void RegisterSingleAnimExporter(SingleAnimExporterFunc_t Func);
 // glTF
 void ExportSkeletalMeshGLTF(const CSkeletalMesh* Mesh);
 void ExportStaticMeshGLTF(const CStaticMesh* Mesh);
+void ExportSkeletalMeshTextures(const CSkeletalMesh* Mesh);
+void ExportStaticMeshTextures(const CStaticMesh* Mesh);
 // UEFormat (uemodel)
 void ExportSkeletalMeshUEModel(const CSkeletalMesh* Mesh);
 void ExportStaticMeshUEModel(const CStaticMesh* Mesh);
