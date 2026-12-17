@@ -17,8 +17,17 @@ enum class EIoStoreTocVersion : uint8
 	Initial,
 	DirectoryIndex,
 	PartitionSize,		// UE4.27, allows to use multi-volume (partitioned) ucas files
+	PerfectHash,
+	PerfectHashWithOverflow,
+	OnDemandMetaData,
+	RemovedOnDemandMetaData,
+	ReplaceIoChunkHashWithIoHash,
+	AddedSourceHashes,
+	ContainerEncryptionMethod,
+	TocPatchFlags,
+	EncryptedTocSections,
 	LatestPlusOne,
-	Latest = LatestPlusOne - 1
+	Latest = RemovedOnDemandMetaData
 };
 
 enum class EIoContainerFlags : uint8
@@ -128,10 +137,14 @@ struct FIoStoreTocHeader
 	uint32 PartitionCount;
 	uint64 ContainerId;		// FIoContainerId
 	FGuid EncryptionKeyGuid;
-	uint8 ContainerFlags;	// EIoContainerFlags (uint8) + padding
-	uint8 Pad1[7];			// pad to uint64
+	uint8 ContainerFlags;	// EIoContainerFlags
+	uint8 EncryptionMethod;	// EIoEncryptionMethod (UE5.4+; 0=None,1=AES)
+	uint8 Reserved4[2];
+	uint32 TocChunkPerfectHashSeedsCount;
 	uint64 PartitionSize;
-	uint8 Pad[48];
+	uint32 TocChunksWithoutPerfectHashCount;
+	uint32 Reserved7;
+	uint64 CustomGameData[5];
 
 	bool Read(FArchive& Ar)
 	{
@@ -148,6 +161,11 @@ struct FIoStoreTocHeader
 		{
 			PartitionCount = 1;
 			PartitionSize = (uint64)-1;
+		}
+		if (Version < (int)EIoStoreTocVersion::PerfectHash)
+		{
+			TocChunkPerfectHashSeedsCount = 0;
+			TocChunksWithoutPerfectHashCount = 0;
 		}
 		return true;
 	}
@@ -233,7 +251,17 @@ struct FIoStoreTocResource
 
 		if (Header.Version > (int)EIoStoreTocVersion::Latest)
 		{
-			appPrintf("Warning: utok has version %d\n", Header.Version);
+			appPrintf("Warning: utoc has version %d\n", Header.Version);
+		}
+
+		// Resolve encryption key by the container's key GUID (zero GUID -> main key)
+		if (Header.ContainerFlags & (int)EIoContainerFlags::Encrypted)
+		{
+			const FString* GuidKey = FindAesKeyForGuid(Header.EncryptionKeyGuid);
+			if (GuidKey)
+				PakEncryptionKey = *GuidKey;
+			else if (PakEncryptionKey.IsEmpty() && GAesKeys.Num() > 0)
+				PakEncryptionKey = GAesKeys[0];
 		}
 
 		// Read remaining data
@@ -248,6 +276,17 @@ struct FIoStoreTocResource
 
 		CopyArrayView(ChunkOffsetLengths, DataPtr, Header.TocEntryCount);
 		DataPtr += sizeof(FIoOffsetAndLength) * Header.TocEntryCount;
+
+		// Perfect hash tables (version 4+)
+		if (Header.Version >= (int)EIoStoreTocVersion::PerfectHashWithOverflow)
+		{
+			DataPtr += sizeof(int32) * Header.TocChunkPerfectHashSeedsCount;
+			DataPtr += sizeof(int32) * Header.TocChunksWithoutPerfectHashCount;
+		}
+		else if (Header.Version >= (int)EIoStoreTocVersion::PerfectHash)
+		{
+			DataPtr += sizeof(int32) * Header.TocChunkPerfectHashSeedsCount;
+		}
 
 		CopyArrayView(CompressionBlocks, DataPtr, Header.TocCompressedBlockEntryCount);
 		DataPtr += sizeof(FIoStoreTocCompressedBlockEntry) * Header.TocCompressedBlockEntryCount;
@@ -276,6 +315,11 @@ struct FIoStoreTocResource
 			assert(DataPtr + Header.DirectoryIndexSize <= Buffer + BufferSize);
 			if ((Header.ContainerFlags & (int)EIoContainerFlags::Encrypted) != 0)
 			{
+				if (PakEncryptionKey.IsEmpty())
+				{
+					appPrintf("Missing AES key for encrypted utoc\n");
+					return false;
+				}
 				appDecryptAES(const_cast<byte*>(DataPtr), Header.DirectoryIndexSize, &PakEncryptionKey[0], PakEncryptionKey.Len());
 			}
 			FMemReader IndexReader(DataPtr, Header.DirectoryIndexSize);
@@ -760,6 +804,23 @@ FArchive* FIOStoreFileSystem::CreateReaderForChunk(EIoChunkType ChunkType)
 		appPrintf("Error in %s: %s\n", Filename, *Error);
 		delete tocReader;
 		delete globalContainer;
+	}
+
+	bool bUE5 = (GForceGame & GAME_ENGINE) == GAME_UE5_BASE;
+	int Type5ScriptObjects = -1;
+	int Type5ContainerHeader = -1;
+	for (int i = 0; i < globalContainer->ChunkIds.Num(); i++)
+	{
+		uint8 t = globalContainer->ChunkIds[i].Data[11];
+		if (t == 5 && Type5ScriptObjects < 0) Type5ScriptObjects = i;
+		if (t == 6 && Type5ContainerHeader < 0) Type5ContainerHeader = i;
+	}
+	if (bUE5 && Type5ScriptObjects >= 0)
+	{
+		FArchive* ScriptObjectsReader = globalContainer->CreateReader(Type5ScriptObjects);
+		UnPackage::LoadGlobalData5(ScriptObjectsReader);
+		delete ScriptObjectsReader;
+		return true;
 	}
 
 	// Find name hashes to compute number of global names

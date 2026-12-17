@@ -1003,4 +1003,96 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 	unguard;
 }
 
+
+
+/*static*/ void UnPackage::LoadGlobalData5(FArchive* ScriptObjectsReader)
+{
+	guard(UnPackage::LoadGlobalData5);
+
+	// UE5 global container stores a single ScriptObjects chunk:
+	// name batch (with batch header) followed by script object entries.
+	int BufSize = ScriptObjectsReader->GetFileSize();
+	byte* Buf = new byte[BufSize];
+	ScriptObjectsReader->Serialize(Buf, BufSize);
+
+	const byte* p = Buf;
+	const byte* end = Buf + BufSize;
+	const char** GlobalNameTable = NULL;
+	int NameCount = 0;
+
+	if (p + 4 <= end)
+	{
+		NameCount = *(const int*)p; p += 4;
+		if (NameCount > 0 && p + 12 <= end)
+		{
+			// uint32 NumStringBytes; uint64 HashVersion
+			p += 4;
+			p += 8;
+			p += NameCount * sizeof(uint64);
+			const byte* headers = p;
+			p += NameCount * 2;
+			GlobalNameTable = new const char* [NameCount];
+			char temp[MAX_FNAME_LEN + 1];
+			for (int i = 0; i < NameCount; i++)
+			{
+				uint8 b0 = headers[i * 2];
+				uint8 b1 = headers[i * 2 + 1];
+				int len = ((b0 & 0x7F) << 8) | b1;
+				bool isUtf16 = (b0 & 0x80) != 0;
+				if (len > MAX_FNAME_LEN) len = MAX_FNAME_LEN;
+				if (isUtf16)
+				{
+					if ((p - Buf) & 1) p++;
+					int n = 0;
+					for (int j = 0; j < len && p + 2 <= end && n < MAX_FNAME_LEN; j++)
+					{
+						uint16 c = *(const uint16*)p; p += 2;
+						temp[n++] = (c < 128) ? (char)c : '?';
+					}
+					temp[n] = 0;
+				}
+				else
+				{
+					int n = (p + len <= end) ? len : (int)(end - p);
+					memcpy(temp, p, n);
+					temp[n] = 0;
+					p += len;
+				}
+				GlobalNameTable[i] = appStrdupPool(temp);
+			}
+		}
+	}
+
+	int NumObjects = 0;
+	if (p + 4 <= end)
+	{
+		NumObjects = *(const int*)p; p += 4;
+	}
+	const int MaxObjects = (int)((end - p) / sizeof(FScriptObjectEntry));
+	if (NumObjects > MaxObjects) NumObjects = MaxObjects;
+	const FScriptObjectEntry* ScriptObjects = (const FScriptObjectEntry*)p;
+
+	if (GlobalNameTable && NumObjects > 0)
+	{
+		ObjectHashStore = new ObjectIndexHashEntry[NumObjects];
+		memset(ObjectHashHeads, 0, sizeof(ObjectHashHeads));
+		for (int i = 0; i < NumObjects; i++)
+		{
+			const FScriptObjectEntry& E = ScriptObjects[i];
+			int NameIndex = (E.ObjectName.NameIndex) & 0x7fffffff;
+			if (NameIndex >= NameCount) continue;
+			ObjectIndexHashEntry& Entry = ObjectHashStore[i];
+			Entry.Name = GlobalNameTable[NameIndex];
+			Entry.ObjectIndex = E.GlobalIndex;
+			int Hash = ObjectIndexToHash(E.GlobalIndex);
+			Entry.Next = ObjectHashHeads[Hash];
+			ObjectHashHeads[Hash] = &Entry;
+		}
+	}
+
+	delete[] GlobalNameTable;
+	delete[] Buf;
+
+	unguard;
+}
 #endif // UNREAL4

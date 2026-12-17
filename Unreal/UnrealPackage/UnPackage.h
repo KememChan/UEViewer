@@ -303,6 +303,7 @@ public:
 #if UNREAL4
 	// Loaded for global IO Store container data
 	static void LoadGlobalData4(FArchive* NameAr, FArchive* MetaAr, int NameCount);
+	static void LoadGlobalData5(FArchive* ScriptObjectsReader);
 #endif
 
 protected:
