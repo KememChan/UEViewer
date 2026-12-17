@@ -699,6 +699,239 @@ CGameFileInfo* CGameFileInfo::Register(FVirtualFileSystem* parentVfs, const CReg
 	unguardf("%s", RegisterInfo.Filename);
 }
 
+static bool SpPathExists(const char* Path)
+{
+#if _WIN32
+	_finddatai64_t found;
+	intptr_t h = _findfirsti64(Path, &found);
+	if (h == -1) return false;
+	_findclose(h);
+	return true;
+#else
+	struct stat64 buf;
+	return stat64(Path, &buf) == 0;
+#endif
+}
+
+static void SpNormalizeRoot(const char* dir, char* Out, int OutSize)
+{
+	appStrncpyz(Out, dir, OutSize);
+	for (char* p = Out; *p; p++)
+		if (*p == '\\') *p = '/';
+	int len = strlen(Out);
+	while (len > 1 && Out[len - 1] == '/') Out[--len] = 0;
+}
+
+static bool IsSilverPalaceLayout(const char* dir)
+{
+	char root[MAX_PACKAGE_PATH];
+	SpNormalizeRoot(dir, root, ARRAY_COUNT(root));
+	char path[MAX_PACKAGE_PATH];
+	appSprintf(ARRAY_ARG(path), "%s/Saved/PersistentDownloadDir/Paks", root);
+	if (SpPathExists(path)) return true;
+	appSprintf(ARRAY_ARG(path), "%s/Content/Paks/global.utoc", root);
+	if (SpPathExists(path))
+	{
+		appSprintf(ARRAY_ARG(path), "%s/Content/Paks/pakchunk0-Project-WindowsClient.utoc", root);
+		if (SpPathExists(path)) return true;
+	}
+	return false;
+}
+
+struct FSpContainerEntry
+{
+	FString FullPath;
+	FString RelPath;
+	int Group;
+	int Version[4];
+	bool bIsPatch;
+	int PatchNum;
+};
+
+static bool SpParseVersionFromFolder(const char* relPath, int ver[4])
+{
+	ver[0] = ver[1] = ver[2] = ver[3] = 0;
+	const char* lastSlash = strrchr(relPath, '/');
+	if (!lastSlash) return false;
+	const char* folderEnd = lastSlash;
+	const char* folderStart = folderEnd;
+	while (folderStart > relPath && folderStart[-1] != '/') folderStart--;
+	for (const char* p = folderStart; p < folderEnd; p++)
+	{
+		if (*p < '0' || *p > '9') continue;
+		int vals[4] = {0, 0, 0, 0};
+		int count = 0;
+		const char* q = p;
+		while (q < folderEnd && count < 4)
+		{
+			if (*q < '0' || *q > '9') break;
+			int v = 0;
+			while (q < folderEnd && *q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+			vals[count++] = v;
+			if (q < folderEnd && *q == '.') { q++; continue; }
+			break;
+		}
+		if (count >= 3)
+		{
+			for (int i = 0; i < 4; i++) ver[i] = vals[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+static void SpParsePatchFromName(const char* relPath, bool& bIsPatch, int& patchNum)
+{
+	bIsPatch = false;
+	patchNum = 0;
+	const char* name = strrchr(relPath, '/');
+	name = name ? name + 1 : relPath;
+	const char* dot = strrchr(name, '.');
+	const char* end = dot ? dot : name + strlen(name);
+	if (end - name >= 2 && end[-2] == '_' && (end[-1] == 'P' || end[-1] == 'p'))
+	{
+		bIsPatch = true;
+		const char* q = end - 2;
+		int num = 0, mul = 1, digits = 0;
+		while (q > name && q[-1] >= '0' && q[-1] <= '9')
+		{
+			num += (q[-1] - '0') * mul;
+			mul *= 10;
+			q--;
+			digits++;
+		}
+		if (digits > 0) patchNum = num;
+	}
+}
+
+static void SpCollectPakFiles(const char* dir, const char* root, int group, TArray<FSpContainerEntry>& Out)
+{
+	char pattern[MAX_PACKAGE_PATH];
+	appSprintf(ARRAY_ARG(pattern), "%s/*.*", dir);
+#if _WIN32
+	_finddatai64_t found;
+	intptr_t hFind = _findfirsti64(pattern, &found);
+	if (hFind == -1) return;
+	do
+	{
+		if (found.name[0] == '.') continue;
+		if (found.attrib & _A_SUBDIR)
+		{
+			char sub[MAX_PACKAGE_PATH];
+			appSprintf(ARRAY_ARG(sub), "%s/%s", dir, found.name);
+			SpCollectPakFiles(sub, root, group, Out);
+		}
+		else
+		{
+			const char* ext = strrchr(found.name, '.');
+			if (!ext || stricmp(ext, ".pak") != 0) continue;
+			char full[MAX_PACKAGE_PATH];
+			appSprintf(ARRAY_ARG(full), "%s/%s", dir, found.name);
+			FSpContainerEntry e;
+			e.FullPath = full;
+			const char* rel = full;
+			size_t rootLen = strlen(root);
+			if (strnicmp(full, root, rootLen) == 0)
+			{
+				rel = full + rootLen;
+				if (*rel == '/') rel++;
+			}
+			e.RelPath = rel;
+			e.Group = group;
+			SpParseVersionFromFolder(*e.RelPath, e.Version);
+			SpParsePatchFromName(*e.RelPath, e.bIsPatch, e.PatchNum);
+			Out.Add(e);
+		}
+	} while (_findnexti64(hFind, &found) != -1);
+	_findclose(hFind);
+#else
+	DIR* find = opendir(dir);
+	if (!find) return;
+	struct dirent* ent;
+	while ((ent = readdir(find)))
+	{
+		if (ent->d_name[0] == '.') continue;
+		char full[MAX_PACKAGE_PATH];
+		appSprintf(ARRAY_ARG(full), "%s/%s", dir, ent->d_name);
+		struct stat64 buf;
+		if (stat64(full, &buf) < 0) continue;
+		if (S_ISDIR(buf.st_mode))
+		{
+			SpCollectPakFiles(full, root, group, Out);
+		}
+		else
+		{
+			const char* ext = strrchr(ent->d_name, '.');
+			if (!ext || stricmp(ext, ".pak") != 0) continue;
+			FSpContainerEntry e;
+			e.FullPath = full;
+			const char* rel = full;
+			size_t rootLen = strlen(root);
+			if (strnicmp(full, root, rootLen) == 0)
+			{
+				rel = full + rootLen;
+				if (*rel == '/') rel++;
+			}
+			e.RelPath = rel;
+			e.Group = group;
+			SpParseVersionFromFolder(*e.RelPath, e.Version);
+			SpParsePatchFromName(*e.RelPath, e.bIsPatch, e.PatchNum);
+			Out.Add(e);
+		}
+	}
+	closedir(find);
+#endif
+}
+
+static void ScanSilverPalaceContainers(const char* rootDir)
+{
+	char root[MAX_PACKAGE_PATH];
+	SpNormalizeRoot(rootDir, root, ARRAY_COUNT(root));
+
+	TArray<FSpContainerEntry> Entries;
+	static const struct { const char* Sub; int Group; } Sources[] =
+	{
+		{ "Content/Paks", 0 },
+		{ "Saved/Paks", 1 },
+		{ "Saved/PersistentDownloadDir/Paks", 2 },
+		{ "Plugins", 3 },
+	};
+	bool bMatchedAny = false;
+	for (int i = 0; i < ARRAY_COUNT(Sources); i++)
+	{
+		char path[MAX_PACKAGE_PATH];
+		appSprintf(ARRAY_ARG(path), "%s/%s", root, Sources[i].Sub);
+		if (SpPathExists(path))
+		{
+			bMatchedAny = true;
+			SpCollectPakFiles(path, root, Sources[i].Group, Entries);
+		}
+	}
+	if (!bMatchedAny)
+	{
+		// Path points to a single Paks folder or similar: scan it recursively
+		SpCollectPakFiles(root, root, 4, Entries);
+	}
+
+	Entries.Sort([](const FSpContainerEntry& a, const FSpContainerEntry& b) -> int
+	{
+		if (a.Group != b.Group) return a.Group - b.Group;
+		for (int i = 0; i < 4; i++)
+		{
+			if (a.Version[i] != b.Version[i]) return a.Version[i] - b.Version[i];
+		}
+		if (a.bIsPatch != b.bIsPatch) return a.bIsPatch ? 1 : -1;
+		if (a.PatchNum != b.PatchNum) return a.PatchNum - b.PatchNum;
+		return stricmp(*a.RelPath, *b.RelPath);
+	});
+
+	appPrintf("Mounting %d Silver Palace container(s)\n", Entries.Num());
+	for (int i = 0; i < Entries.Num(); i++)
+	{
+		RegisterGameFile(*Entries[i].FullPath);
+	}
+}
+
 static bool ScanGameDirectory(const char *dir, bool recurse)
 {
 	guard(ScanGameDirectory);
@@ -799,7 +1032,15 @@ void appSetRootDirectory(const char *dir, bool recurse)
 
 	if (dir[0] == 0) dir = ".";	// using dir="" will cause scanning of "/dir1", "/dir2" etc (i.e. drive root)
 	appStrncpyz(GRootDirectory, dir, ARRAY_COUNT(GRootDirectory));
-	ScanGameDirectory(GRootDirectory, recurse);
+	if (GForceGame == GAME_UNKNOWN && IsSilverPalaceLayout(GRootDirectory))
+	{
+		GForceGame = GAME_SilverPalace;
+		appPrintf("Detected Silver Palace\n");
+	}
+	if (GForceGame == GAME_SilverPalace)
+		ScanSilverPalaceContainers(GRootDirectory);
+	else
+		ScanGameDirectory(GRootDirectory, recurse);
 
 #if GEARS4
 	if (GForceGame == GAME_Gears4)

@@ -530,6 +530,10 @@ bool FPakVFS::AttachReader(FArchive* reader, FString& error)
 		appPrintf("WARNING: Pak file \"%s\" has unsupported version %d\n", *Filename, info.Version);
 	}
 
+	// Prefer key assigned to this pak's encryption key GUID (zero GUID -> main key)
+	if (const FString* GuidKey = FindAesKeyForGuid(info.EncryptionKeyGuid))
+		PakEncryptionKey = *GuidKey;
+
 	mainVer = info.Version;
 
 	if (info.bEncryptedIndex)
@@ -682,22 +686,34 @@ bool FPakVFS::DecryptPakIndex(TArray<byte>& IndexData, FString& ErrorString)
 {
 	guard(FPakVFS::DecryptPakIndex);
 
-	// Find an encryption key which will match this pak file
-	for (const FString& Key : GAesKeys)
+	// First try key resolved from FPakInfo::EncryptionKeyGuid, then fall back to all loaded keys
+	auto TryDecryptKey = [&](const FString& Key) -> bool
 	{
-		// Try decrypting a small amount of data with a current key
+		if (Key.Len() == 0) return false;
 		byte TestBuffer[256];
 		int TestLen = min(IndexData.Num(), ARRAY_COUNT(TestBuffer));
 		memcpy(TestBuffer, IndexData.GetData(), TestLen);
 		appDecryptAES(TestBuffer, TestLen, &Key[0], Key.Len());
 		FMemReader ValidatorReader(TestBuffer, TestLen);
-		if (ValidateString(ValidatorReader))
+		return ValidateString(ValidatorReader);
+	};
+	FString MatchedKey;
+	if (!PakEncryptionKey.IsEmpty() && TryDecryptKey(PakEncryptionKey))
+	{
+		MatchedKey = PakEncryptionKey;
+	}
+	else
+	{
+		for (const FString& Key : GAesKeys)
 		{
-			// Matching key
-			PakEncryptionKey = Key;
-			break;
+			if (TryDecryptKey(Key))
+			{
+				MatchedKey = Key;
+				break;
+			}
 		}
 	}
+	PakEncryptionKey = MatchedKey;
 	if (PakEncryptionKey.IsEmpty())
 	{
 		char buf[1024];
