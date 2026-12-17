@@ -529,6 +529,48 @@ void RegisterPackageId(FPackageId PackageId, const CGameFileInfo* File)
 	Entry->File = File;
 }
 
+// Reverse map: CGameFileInfo -> FPackageId
+struct FileIdHashEntry
+{
+	const CGameFileInfo* File;
+	FPackageId Id;
+	FileIdHashEntry* Next;
+};
+
+static FileIdHashEntry* FileIdHashHeads[1 << PACKAGE_HASH_BITS];
+static FileIdHashEntry* FileIdHashStore = NULL;
+static CMemoryChain* FileIdHashMemory = NULL;
+
+static void RegisterFileId(FPackageId PackageId, const CGameFileInfo* File)
+{
+	int Hash = (int)(((uintptr_t)File >> 4) & PACKAGE_HASH_MASK);
+	for (FileIdHashEntry* E = FileIdHashHeads[Hash]; E; E = E->Next)
+	{
+		if (E->File == File)
+		{
+			E->Id = PackageId;
+			return;
+		}
+	}
+	if (!FileIdHashMemory) FileIdHashMemory = new CMemoryChain();
+	FileIdHashEntry* Entry = (FileIdHashEntry*)FileIdHashMemory->Alloc(sizeof(FileIdHashEntry));
+	Entry->File = File;
+	Entry->Id = PackageId;
+	Entry->Next = FileIdHashHeads[Hash];
+	FileIdHashHeads[Hash] = Entry;
+}
+
+FPackageId FindPackageIdForFile(const CGameFileInfo* File)
+{
+	if (!File) return 0;
+	int Hash = (int)(((uintptr_t)File >> 4) & PACKAGE_HASH_MASK);
+	for (FileIdHashEntry* E = FileIdHashHeads[Hash]; E; E = E->Next)
+	{
+		if (E->File == File) return E->Id;
+	}
+	return 0;
+}
+
 
 /*-----------------------------------------------------------------------------
 	FIOStoreFileSystem implementation
@@ -538,6 +580,8 @@ FIOStoreFileSystem::FIOStoreFileSystem(const char* InFilename, bool InIsGlobalCo
 :	Filename(InFilename)
 ,	Reader(NULL)
 ,	bIsGlobalContainer(InIsGlobalContainer)
+,	ContainerHeaderChunkIndex(-1)
+,	bHeaderImportsParsed(false)
 {}
 
 FIOStoreFileSystem::~FIOStoreFileSystem()
@@ -645,6 +689,18 @@ bool FIOStoreFileSystem::AttachReader(FArchive* reader, FString& error)
 	}
 #endif // PRINT_CHUNKS
 
+	if ((GForceGame & GAME_ENGINE) == GAME_UE5_BASE)
+	{
+		for (int index = 0; index < ChunkIds.Num(); index++)
+		{
+			if (ChunkIds[index].Data[11] == 6) // EIoChunkType5::ContainerHeader
+			{
+				ContainerHeaderChunkIndex = index;
+				break;
+			}
+		}
+	}
+
 	if (!bIsGlobalContainer)
 	{
 		// We don't need ChunkIds here
@@ -715,7 +771,9 @@ void FIOStoreFileSystem::WalkDirectoryTreeRecursive(struct FIoDirectoryIndexReso
 				FileIndex = File.NextFileEntry;
 				if (file->IsPackage())
 				{
-					RegisterPackageId(ChunkIds[File.UserData].GetPackageId(), file);
+					FPackageId PkgId = ChunkIds[File.UserData].GetPackageId();
+					RegisterPackageId(PkgId, file);
+					RegisterFileId(PkgId, file);
 				}
 			}
 		}
@@ -753,6 +811,106 @@ void FIOStoreFileSystem::WalkDirectoryTreeRecursive(struct FIoDirectoryIndexReso
 		}
 #endif
 	}
+}
+
+bool FIOStoreFileSystem::GetPackageImports(FPackageId PackageId, TArray<FPackageId>& OutImports)
+{
+	guard(FIOStoreFileSystem::GetPackageImports);
+
+	if (!bHeaderImportsParsed)
+	{
+		bHeaderImportsParsed = true;
+		if (ContainerHeaderChunkIndex < 0) return false;
+		FArchive* Ar = CreateReader(ContainerHeaderChunkIndex);
+		if (!Ar) return false;
+		int Size = Ar->GetFileSize();
+		byte* Buf = new byte[Size];
+		Ar->Serialize(Buf, Size);
+		delete Ar;
+
+		const byte* p = Buf;
+		const byte* end = Buf + Size;
+		if (Size < 16) { delete[] Buf; return false; }
+		uint32 Signature = *(const uint32*)p; p += 4;
+		int32 Version = *(const int32*)p; p += 4;
+		if (Signature != 0x496f436e)
+		{
+			appPrintf("WARNING: %s: bad container header signature %X\n", *Filename, Signature);
+			delete[] Buf;
+			return false;
+		}
+		p += 8; // ContainerId
+
+		uint32 PackageCount = 0;
+		int32 StoreEntriesSize = 0;
+		const byte* PackageIdsPtr = NULL;
+		if (Version >= 7) // AlignedArrays
+		{
+			if (p + 8 > end) { delete[] Buf; return false; }
+			PackageCount = *(const uint32*)p; p += 4;
+			StoreEntriesSize = *(const int32*)p; p += 4;
+			PackageIdsPtr = p;
+			p += (size_t)PackageCount * sizeof(FPackageId);
+		}
+		else
+		{
+			if (p + 4 > end) { delete[] Buf; return false; }
+			PackageCount = *(const uint32*)p; p += 4;
+			PackageIdsPtr = p;
+			p += (size_t)PackageCount * sizeof(FPackageId);
+			if (p + 4 > end) { delete[] Buf; return false; }
+			StoreEntriesSize = *(const int32*)p; p += 4;
+		}
+		const byte* EntriesStart = p;
+		const byte* EntriesEnd = EntriesStart + StoreEntriesSize;
+		if (EntriesEnd > end)
+		{
+			appPrintf("WARNING: %s: bad container header store entries size\n", *Filename);
+			delete[] Buf;
+			return false;
+		}
+
+		HeaderPackageIds.SetNumUninitialized(PackageCount);
+		HeaderPackageImports.Empty(PackageCount);
+		HeaderPackageImports.AddDefaulted(PackageCount);
+		if (PackageCount > 0)
+			memcpy(HeaderPackageIds.GetData(), PackageIdsPtr, PackageCount * sizeof(FPackageId));
+
+		// FFilePackageStoreEntry layout for version >= NoExportInfo(3):
+		// CArrayView<FPackageId> ImportedPackages (8 bytes) + shader map hashes view (8 bytes)
+		for (uint32 i = 0; i < PackageCount; i++)
+		{
+			const byte* EntryPos = EntriesStart + (size_t)i * 16;
+			if (EntryPos + 16 > EntriesEnd) break;
+			int32 Count = *(const int32*)EntryPos;
+			int32 Offset = *(const int32*)(EntryPos + 4);
+			if (Count > 0)
+			{
+				const byte* DataPos = EntryPos + Offset;
+				if (DataPos >= EntriesStart && DataPos + (size_t)Count * sizeof(FPackageId) <= EntriesEnd)
+				{
+					HeaderPackageImports[i].SetNumUninitialized(Count);
+					memcpy(HeaderPackageImports[i].GetData(), DataPos, Count * sizeof(FPackageId));
+				}
+			}
+		}
+		delete[] Buf;
+	}
+
+	for (int i = 0; i < HeaderPackageIds.Num(); i++)
+	{
+		if (HeaderPackageIds[i] == PackageId)
+		{
+			OutImports.Empty(HeaderPackageImports[i].Num());
+			OutImports.AddUninitialized(HeaderPackageImports[i].Num());
+			if (HeaderPackageImports[i].Num() > 0)
+				memcpy(OutImports.GetData(), HeaderPackageImports[i].GetData(), HeaderPackageImports[i].Num() * sizeof(FPackageId));
+			return true;
+		}
+	}
+	return false;
+
+	unguard;
 }
 
 FArchive* FIOStoreFileSystem::CreateReader(int index)

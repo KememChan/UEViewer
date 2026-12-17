@@ -696,6 +696,118 @@ void UnPackage::LoadPackageIoStore()
 // Forward
 const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex);
 
+void UnPackage::LoadImportTableIoStore5(const byte* Data, int ImportCount, const TArray<uint64>& ImportedIds, CImportTableErrorStats& ErrorStats)
+{
+	guard(UnPackage::LoadImportTableIoStore5);
+
+	ImportTable = new FObjectImport[ImportCount];
+	memset(ImportTable, 0, sizeof(FObjectImport) * ImportCount);
+	Summary.ImportCount = ImportCount;
+	const FPackageObjectIndex* ImportMap = (const FPackageObjectIndex*)Data;
+
+	// Load dependency packages (indexed like ImportedIds)
+	TArray<UnPackage*> ImportedPackages;
+	ImportedPackages.Empty(ImportedIds.Num());
+	for (int i = 0; i < ImportedIds.Num(); i++)
+	{
+		const CGameFileInfo* f = FindPackageById(ImportedIds[i]);
+		if (f && f != FileInfo)
+		{
+			ImportedPackages.Add(UnPackage::LoadPackage(f, true));
+		}
+		else
+		{
+			ImportedPackages.Add(NULL);
+			ErrorStats.MissedPackages++;
+		}
+	}
+	ErrorStats.TotalPackages = ImportedIds.Num();
+
+	TArray<int32> AllocatedPackageImports;
+	AllocatedPackageImports.Empty(ImportedIds.Num());
+	for (int i = 0; i < ImportedIds.Num(); i++) AllocatedPackageImports.Add(-1);
+
+	auto GetPackageImportIndex = [&](int pkgIndex) -> int
+	{
+		if (pkgIndex < 0 || pkgIndex >= AllocatedPackageImports.Num()) return -1;
+		int existing = AllocatedPackageImports[pkgIndex];
+		if (existing >= 0) return existing;
+		int slot = -1;
+		for (int j = 0; j < ImportCount; j++)
+		{
+			if (ImportMap[j].IsNull() && ImportTable[j].ObjectName.Str == NULL && ImportTable[j].ClassName.Str == NULL)
+			{
+				slot = j;
+				break;
+			}
+		}
+		if (slot < 0) return -1;
+		const CGameFileInfo* f = FindPackageById(ImportedIds[pkgIndex]);
+		FString relName;
+		if (f) f->GetRelativeName(relName);
+		else relName = va("package_%llX", ImportedIds[pkgIndex]);
+		char* ext = strrchr(&relName[0], '.');
+		if (ext) *ext = 0;
+		FObjectImport& PkgImp = ImportTable[slot];
+		PkgImp.ObjectName.Str = appStrdupPool(*relName);
+		PkgImp.ClassName.Str = "Package";
+		PkgImp.PackageIndex = 0;
+		AllocatedPackageImports[pkgIndex] = slot;
+		return slot;
+	};
+
+	for (int ImportIndex = 0; ImportIndex < ImportCount; ImportIndex++)
+	{
+		const FPackageObjectIndex& ObjectIndex = ImportMap[ImportIndex];
+		FObjectImport& Imp = ImportTable[ImportIndex];
+		if (ObjectIndex.IsNull()) continue;
+
+		if (ObjectIndex.IsScriptImport())
+		{
+			const char* Name = FindScriptEntryName(ObjectIndex);
+			Imp.ObjectName.Str = Name;
+			Imp.ClassName.Str = Name[0] == '/' ? "Package" : "Class";
+			Imp.PackageIndex = 0;
+		}
+		else if (ObjectIndex.IsImport())
+		{
+			uint64 Value = ObjectIndex.Value & ((1ULL << 62) - 1);
+			uint32 PackageIndex = (uint32)(Value >> 32);
+			uint32 HashIndex = (uint32)ObjectIndex.Value;
+			if (HashIndex >= (uint32)ImportedPublicExportHashes.Num() || PackageIndex >= (uint32)ImportedPackages.Num() || !ImportedPackages[PackageIndex])
+			{
+				ErrorStats.MissedImports++;
+				continue;
+			}
+			uint64 ExportHash = ImportedPublicExportHashes[HashIndex];
+			UnPackage* TargetPkg = ImportedPackages[PackageIndex];
+			int FoundExport = -1;
+			for (int j = 0; j < TargetPkg->ExportPublicHashes.Num(); j++)
+			{
+				if (TargetPkg->ExportPublicHashes[j] == ExportHash)
+				{
+					FoundExport = j;
+					break;
+				}
+			}
+			if (FoundExport >= 0)
+			{
+				const FObjectExport& E = TargetPkg->ExportTable[FoundExport];
+				Imp.ObjectName.Str = *E.ObjectName;
+				Imp.ClassName.Str = TargetPkg->GetClassNameFor(E);
+				int Slot = GetPackageImportIndex((int)PackageIndex);
+				Imp.PackageIndex = (Slot >= 0) ? (-Slot - 1) : 0;
+			}
+			else
+			{
+				ErrorStats.MissedImports++;
+			}
+		}
+	}
+
+	unguard;
+}
+
 // Reference: IoPackage.cs (CUE4Parse) - UE5 Zen IoStore package reader
 void UnPackage::LoadPackageIoStore5()
 {
@@ -773,9 +885,33 @@ void UnPackage::LoadPackageIoStore5()
 	if (ExportCount < 0) ExportCount = 0;
 	LoadExportTableIoStore5(HeaderData + Sum.ExportMapOffset, ExportCount, HeaderSize);
 
-	// Imports are resolved in a later step (Task 6); create an empty import table for now
-	ImportTable = new FObjectImport[ImportCount];
-	memset(ImportTable, 0, sizeof(FObjectImport) * ImportCount);
+	// Resolve imports via container header store entries (UE5 public export hashes)
+	if (ImportCount > 0)
+	{
+		CImportTableErrorStats ErrorStats;
+		TArray<FPackageId> ImportedIds;
+		FIOStoreFileSystem* vfs = (FileInfo && FileInfo->IsIOStoreFile() && FileInfo->FileSystem) ? (FIOStoreFileSystem*)FileInfo->FileSystem : NULL;
+		FPackageId SelfId = FindPackageIdForFile(FileInfo);
+		if (vfs && SelfId && vfs->GetPackageImports(SelfId, ImportedIds))
+		{
+			LoadImportTableIoStore5(HeaderData + Sum.ImportMapOffset, ImportCount, ImportedIds, ErrorStats);
+		}
+		else
+		{
+			ImportTable = new FObjectImport[ImportCount];
+			memset(ImportTable, 0, sizeof(FObjectImport) * ImportCount);
+			appPrintf("Warning: %s: unable to locate imported packages\n", *GetFilename());
+		}
+		if (ErrorStats.MissedPackages || ErrorStats.MissedImports)
+		{
+			appPrintf("%s: missed %d imports from %d/%d unknown packages\n", *GetFilename(),
+				ErrorStats.MissedImports, ErrorStats.MissedPackages, ErrorStats.TotalPackages);
+		}
+	}
+	else
+	{
+		ImportTable = new FObjectImport[0];
+	}
 
 	delete[] HeaderData;
 

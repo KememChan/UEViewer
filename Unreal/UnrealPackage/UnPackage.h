@@ -478,6 +478,7 @@ private:
 		const byte* Data, int ExportCount, int TableSize, int PackageHeaderSize,
 		const TArray<struct FExportBundleHeader>& BundleHeaders, const TArray<struct FExportBundleEntry>& BundleEntries);
 	void LoadImportTableIoStore(const byte* Data, int ImportCount, const TArray<const CGameFileInfo*>& ImportPackages, struct CImportTableErrorStats& ErrorStats);
+	void LoadImportTableIoStore5(const byte* Data, int ImportCount, const TArray<uint64>& ImportedIds, struct CImportTableErrorStats& ErrorStats);
 #endif // UNREAL4
 
 	static TArray<UnPackage*> PackageMap;

@@ -78,6 +78,9 @@ public:
 	int FindChunkByType(EIoChunkType ChunkType);
 	FArchive* CreateReaderForChunk(EIoChunkType ChunkType);
 
+	// Parse container header (lazily) and return imported package ids for PackageId
+	bool GetPackageImports(FPackageId PackageId, TArray<FPackageId>& OutImports);
+
 	static bool LoadGlobalContainer(const char* Filename);
 
 	FString PakEncryptionKey;
@@ -103,9 +106,16 @@ protected:
 	int CompressionMethods[MAX_COMPRESSION_METHODS];
 	uint64 PartitionSize;
 	uint32 PartitionCount;
+
+	// Container header (parsed lazily on first import lookup)
+	int ContainerHeaderChunkIndex;
+	bool bHeaderImportsParsed;
+	TArray<FPackageId> HeaderPackageIds;
+	TArray<TArray<FPackageId>> HeaderPackageImports;
 };
 
 const CGameFileInfo* FindPackageById(FPackageId PackageId);
+FPackageId FindPackageIdForFile(const CGameFileInfo* File);
 
 #endif // UNREAL4
 
