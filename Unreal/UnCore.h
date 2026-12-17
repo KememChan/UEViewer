@@ -2737,6 +2737,17 @@ int appDecompress(byte *CompressedBuffer, int CompressedSize, byte *Uncompressed
 
 extern TArray<FString> GAesKeys;
 
+// Silver Palace / UE5: FModel-style AES key store with GUID-keyed dynamic keys
+struct FAesDynamicKey
+{
+	FGuid Guid;
+	FString Key;
+};
+extern FString GAesMainKey;
+extern TArray<FAesDynamicKey> GAesDynamicKeys;
+// Returns matched key for non-zero Guid, main key (or first key) for zero Guid, NULL if not found.
+const FString* FindAesKeyForGuid(const FGuid& Guid);
+
 // Decrypt with arbitrary key
 void appDecryptAES(byte* Data, int Size, const char* Key, int KeyLen = -1);
 

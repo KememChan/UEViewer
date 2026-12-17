@@ -630,6 +630,84 @@ static void CheckHexAesKey(FString& Key)
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* hModule, char* lpFilename, unsigned long nSize);
 #endif
 
+static void AddGlobalAesKey(const FString& Key, TArray<FString>& FileKeys)
+{
+	for (int i = 0; i < FileKeys.Num(); i++)
+		if (FileKeys[i] == Key) return;
+	FileKeys.Add(Key);
+	for (int i = 0; i < GAesKeys.Num(); i++)
+		if (GAesKeys[i] == Key) return;
+	GAesKeys.Add(Key);
+}
+
+static void AddGlobalDynamicKey(const FGuid& Guid, const FString& Key)
+{
+	for (int i = 0; i < GAesDynamicKeys.Num(); i++)
+	{
+		FAesDynamicKey& Entry = GAesDynamicKeys[i];
+		if (Entry.Guid.A == Guid.A && Entry.Guid.B == Guid.B && Entry.Guid.C == Guid.C && Entry.Guid.D == Guid.D)
+		{
+			Entry.Key = Key;
+			return;
+		}
+	}
+	FAesDynamicKey Entry;
+	Entry.Guid = Guid;
+	Entry.Key = Key;
+	GAesDynamicKeys.Add(Entry);
+}
+
+// Parse optional quoted / 0x-prefixed 64 hex chars AES key. Returns number of characters consumed or 0.
+static int ParseHexKeyToken(const char* p, FString& OutKey, int* OutHexChars = NULL)
+{
+	const char* start = p;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	bool quoted = false;
+	if (*p == '"') { quoted = true; p++; }
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+	int hexCount = 0;
+	while (hexCount < 64)
+	{
+		char c = p[hexCount];
+		bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+		if (!isHex) break;
+		hexCount++;
+	}
+	if (hexCount != 64) return 0;
+	if (quoted && p[64] != '"') return 0;
+	char buf[68];
+	buf[0] = '0'; buf[1] = 'x';
+	memcpy(buf + 2, p, 64);
+	buf[66] = 0;
+	OutKey = buf;
+	CheckHexAesKey(OutKey);
+	if (OutHexChars) *OutHexChars = 64;
+	while (quoted && *p) { p++; if (*(p-1) == '"') break; }
+	return int(p - start);
+}
+
+static bool ParseGuidHexString(const char* s, FGuid& Out)
+{
+	uint32 vals[4];
+	for (int i = 0; i < 4; i++)
+	{
+		uint32 v = 0;
+		for (int j = 0; j < 8; j++)
+		{
+			char c = s[i * 8 + j];
+			int d;
+			if (c >= '0' && c <= '9') d = c - '0';
+			else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+			else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+			else return false;
+			v = (v << 4) | d;
+		}
+		vals[i] = v;
+	}
+	Out.A = vals[0]; Out.B = vals[1]; Out.C = vals[2]; Out.D = vals[3];
+	return true;
+}
+
 static bool LoadAesKeysFromJson(const char* filename)
 {
 	FILE* f = fopen(filename, "rb");
@@ -669,96 +747,135 @@ static bool LoadAesKeysFromJson(const char* filename)
 	fclose(f);
 	buffer[bytesRead] = '\0';
 
-	auto IsHex = [](char c) -> bool {
-		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-	};
+	TArray<FString> FileKeys;
+	TArray<FAesDynamicKey> FileDynamic;
+	int dynamicCount = 0;
+	bool bFModel = false;
 
-	int keysLoaded = 0;
-	const char* ptr = buffer;
-	while (*ptr)
+	// FModel key file schema: { "mainKey": "0x...", "dynamicKeys": [ { "guid": "...", "key": "0x..." }, ... ] }
+	const char* mainPos = strstr(buffer, "\"mainKey\"");
+	if (mainPos)
 	{
-		// 1. Check for "0x" or "0X" followed by 64 hex characters
-		if (ptr[0] == '0' && (ptr[1] == 'x' || ptr[1] == 'X'))
+		const char* p = mainPos + 9;
+		while (*p && *p != ':') p++;
+		if (*p == ':') p++;
+		FString Key;
+		if (ParseHexKeyToken(p, Key) > 0)
 		{
-			const char* hexStart = ptr + 2;
-			int hexCount = 0;
-			while (hexCount < 64 && IsHex(hexStart[hexCount]))
-			{
-				hexCount++;
-			}
-			if (hexCount == 64 && !IsHex(hexStart[64]))
-			{
-				char hexKeyStr[68];
-				memcpy(hexKeyStr, ptr, 66);
-				hexKeyStr[66] = '\0';
-
-				FString Key = hexKeyStr;
-				CheckHexAesKey(Key);
-
-				bool exists = false;
-				for (int i = 0; i < GAesKeys.Num(); i++)
-				{
-					if (GAesKeys[i] == Key)
-					{
-						exists = true;
-						break;
-					}
-				}
-				if (!exists)
-				{
-					GAesKeys.Add(Key);
-					keysLoaded++;
-				}
-				ptr += 66;
-				continue;
-			}
+			bFModel = true;
+			GAesMainKey = Key;
+			AddGlobalAesKey(Key, FileKeys);
 		}
-		// 2. Check for quoted 64-hex string: "..."
-		else if (ptr[0] == '"')
-		{
-			const char* hexStart = ptr + 1;
-			int hexCount = 0;
-			while (hexCount < 64 && IsHex(hexStart[hexCount]))
-			{
-				hexCount++;
-			}
-			if (hexCount == 64 && hexStart[64] == '"')
-			{
-				char hexKeyStr[68];
-				hexKeyStr[0] = '0';
-				hexKeyStr[1] = 'x';
-				memcpy(hexKeyStr + 2, hexStart, 64);
-				hexKeyStr[66] = '\0';
-
-				FString Key = hexKeyStr;
-				CheckHexAesKey(Key);
-
-				bool exists = false;
-				for (int i = 0; i < GAesKeys.Num(); i++)
-				{
-					if (GAesKeys[i] == Key)
-					{
-						exists = true;
-						break;
-					}
-				}
-				if (!exists)
-				{
-					GAesKeys.Add(Key);
-					keysLoaded++;
-				}
-				ptr += 65;
-				continue;
-			}
-		}
-		ptr++;
 	}
 
+	const char* dynPos = strstr(buffer, "\"dynamicKeys\"");
+	if (dynPos)
+	{
+		const char* p = dynPos + 13;
+		while (*p && *p != '[') p++;
+		if (*p == '[')
+		{
+			bFModel = true;
+			p++;
+			while (*p && *p != ']')
+			{
+				if (*p == '{')
+				{
+					const char* objStart = p + 1;
+					const char* objEnd = strchr(objStart, '}');
+					if (!objEnd) break;
+					FGuid Guid = {0, 0, 0, 0};
+					bool bHasGuid = false, bHasKey = false;
+					FString Key;
+					// GUID: 32 hex chars after "guid"
+					const char* gp = strstr(objStart, "\"guid\"");
+					if (gp && gp < objEnd)
+					{
+						gp += 6;
+						while (gp < objEnd && *gp != '"') gp++;
+						if (gp < objEnd && *gp == '"' && gp + 33 <= objEnd && gp[33] == '"')
+						{
+							bHasGuid = ParseGuidHexString(gp + 1, Guid);
+						}
+					}
+					const char* kp = strstr(objStart, "\"key\"");
+					if (kp && kp < objEnd)
+					{
+						kp += 5;
+						while (kp < objEnd && *kp != ':') kp++;
+						if (kp < objEnd && *kp == ':') kp++;
+						bHasKey = ParseHexKeyToken(kp, Key) > 0;
+					}
+					if (bHasGuid && bHasKey)
+					{
+						bool exists = false;
+						for (int i = 0; i < FileDynamic.Num(); i++)
+						{
+							const FAesDynamicKey& E = FileDynamic[i];
+							if (E.Guid.A == Guid.A && E.Guid.B == Guid.B && E.Guid.C == Guid.C && E.Guid.D == Guid.D)
+							{
+								FileDynamic[i].Key = Key;
+								exists = true;
+								break;
+							}
+						}
+						if (!exists)
+						{
+							FAesDynamicKey E;
+							E.Guid = Guid; E.Key = Key;
+							FileDynamic.Add(E);
+						}
+						dynamicCount = FileDynamic.Num();
+						AddGlobalDynamicKey(Guid, Key);
+						AddGlobalAesKey(Key, FileKeys);
+					}
+										p = objEnd + 1;
+					continue;
+				}
+				p++;
+			}
+		}
+	}
+
+	if (!bFModel)
+	{
+		// Legacy: scan for 0x-prefixed or quoted 64-hex keys
+		FileKeys.Empty();
+		const char* ptr = buffer;
+		while (*ptr)
+		{
+			if (ptr[0] == '0' && (ptr[1] == 'x' || ptr[1] == 'X'))
+			{
+				FString Key;
+				int consumed = ParseHexKeyToken(ptr, Key);
+				if (consumed > 0)
+				{
+					AddGlobalAesKey(Key, FileKeys);
+					ptr += consumed;
+					continue;
+				}
+			}
+			else if (ptr[0] == '"')
+			{
+				FString Key;
+				int consumed = ParseHexKeyToken(ptr, Key);
+				if (consumed > 0)
+				{
+					AddGlobalAesKey(Key, FileKeys);
+					ptr += consumed;
+					continue;
+				}
+			}
+			ptr++;
+		}
+	}
+
+	int keysLoaded = FileKeys.Num();
 	appFree(buffer);
 
 	if (keysLoaded > 0)
 	{
-		appPrintf("Loaded %d AES key(s) from %s\n", keysLoaded, filename);
+		appPrintf("Loaded %d AES key(s) from %s (%d GUID-keyed)\n", keysLoaded, filename, dynamicCount);
 		return true;
 	}
 	return false;
@@ -797,6 +914,9 @@ static bool AutoLoadAesKeys()
 		appSprintf(ARRAY_ARG(jsonPath), "%s/keys.json", *GSettings.Startup.GamePath);
 		if (LoadAesKeysFromJson(jsonPath))
 			loaded = true;
+		appSprintf(ARRAY_ARG(jsonPath), "%s/Content/Paks/keys.json", *GSettings.Startup.GamePath);
+		if (LoadAesKeysFromJson(jsonPath))
+			loaded = true;
 	}
 
 	return (GAesKeys.Num() > 0);
@@ -826,6 +946,7 @@ static void HandleAesKeyOption(const char* value)
 		if (f)
 		{
 			char buffer[1024];
+			int added = 0;
 			while (!feof(f))
 			{
 				if (fgets(buffer, ARRAY_COUNT(buffer), f))
@@ -836,10 +957,13 @@ static void HandleAesKeyOption(const char* value)
 					{
 						CheckHexAesKey(Line);
 						GAesKeys.Add(Line);
+						added++;
 					}
 				}
 			}
 			fclose(f);
+			if (added > 0)
+				appPrintf("Loaded %d AES key(s) from %s (0 GUID-keyed)\n", added, KeyFile);
 		}
 		else
 		{

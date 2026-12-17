@@ -561,6 +561,27 @@ restart_decompress:
 #if UNREAL4
 
 TArray<FString> GAesKeys;
+FString GAesMainKey;
+TArray<FAesDynamicKey> GAesDynamicKeys;
+
+const FString* FindAesKeyForGuid(const FGuid& Guid)
+{
+	if (Guid.A == 0 && Guid.B == 0 && Guid.C == 0 && Guid.D == 0)
+	{
+		if (!GAesMainKey.IsEmpty())
+			return &GAesMainKey;
+		if (GAesKeys.Num() > 0)
+			return &GAesKeys[0];
+		return NULL;
+	}
+	for (int i = 0; i < GAesDynamicKeys.Num(); i++)
+	{
+		const FAesDynamicKey& Entry = GAesDynamicKeys[i];
+		if (Entry.Guid.A == Guid.A && Entry.Guid.B == Guid.B && Entry.Guid.C == Guid.C && Entry.Guid.D == Guid.D)
+			return &Entry.Key;
+	}
+	return NULL;
+}
 
 #define AES_KEYBITS		256
 
