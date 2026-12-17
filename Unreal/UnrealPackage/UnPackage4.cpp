@@ -5,6 +5,7 @@
 #include "UnCore.h"
 #include "UnPackage.h"
 #include "UE4Version.h"
+#include "UE5Version.h"
 
 #include "FileSystem/GameFileSystem.h"		// just required for next header
 #include "FileSystem/IOStoreFileSystem.h"	// for FindPackageById()
@@ -518,6 +519,29 @@ struct FScriptObjectEntry
 	FPackageObjectIndex CDOClassIndex;
 };
 
+
+struct FZenPackageSummary
+{
+	uint32 bHasVersioningInfo;
+	uint32 HeaderSize;
+	FMappedName Name;
+	uint32 PackageFlags;
+	uint32 CookedHeaderSize;
+	int32 ImportedPublicExportHashesOffset;
+	int32 ImportMapOffset;
+	int32 ExportMapOffset;
+	int32 ExportBundleEntriesOffset;
+	int32 DependencyBundleHeadersOffset;
+	int32 DependencyBundleEntriesOffset;
+	int32 ImportedPackageNamesOffset;
+};
+
+struct FZenPackageCellOffsets
+{
+	int32 CellImportMapOffset;
+	int32 CellExportMapOffset;
+};
+
 struct CImportTableErrorStats
 {
 	uint32 TotalPackages;
@@ -583,6 +607,12 @@ void UnPackage::LoadPackageIoStore()
 #if DEBUG_PACKAGE
 	appPrintf("Loading AsyncPackage %s\n", *GetFilename());
 #endif
+
+	if ((Game & GAME_ENGINE) == GAME_UE5_BASE)
+	{
+		LoadPackageIoStore5();
+		return;
+	}
 
 	FPackageSummary Sum;
 	Loader->Serialize(&Sum, sizeof(Sum));
@@ -659,6 +689,200 @@ void UnPackage::LoadPackageIoStore()
 	FArchive* NewLoader = new FReaderWrapper(Loader, 0);
 	NewLoader->SetupFrom(*this);
 	Loader = NewLoader;
+
+	unguard;
+}
+
+// Forward
+const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex);
+
+// Reference: IoPackage.cs (CUE4Parse) - UE5 Zen IoStore package reader
+void UnPackage::LoadPackageIoStore5()
+{
+	guard(UnPackage::LoadPackageIoStore5);
+
+	FZenPackageSummary Sum;
+	Loader->SetupFrom(*this);
+	Loader->ArVer = 522;
+	Loader->Serialize(&Sum, sizeof(Sum));
+	Summary.PackageFlags = Sum.PackageFlags;
+
+	// Versioning info
+	if (Sum.bHasVersioningInfo != 0)
+	{
+		uint32 ZenVersion = 0;
+		int32 FileVersionUE4 = 0, FileVersionUE5 = 0, Licensee = 0;
+		Loader->Serialize(&ZenVersion, sizeof(ZenVersion));
+		Loader->Serialize(&FileVersionUE4, sizeof(FileVersionUE4));
+		Loader->Serialize(&FileVersionUE5, sizeof(FileVersionUE5));
+		Loader->Serialize(&Licensee, sizeof(Licensee));
+		ArVer = Loader->ArVer = FileVersionUE4;
+		ArVerUE5 = Loader->ArVerUE5 = FileVersionUE5;
+		ArLicenseeVer = Loader->ArLicenseeVer = Licensee;
+		Summary.CustomVersionContainer.Serialize(*Loader, -6);
+	}
+	else
+	{
+		Summary.IsUnversioned = true;
+		if (Game == GAME_SilverPalace)
+		{
+			ArVer = Loader->ArVer = 522;
+			ArVerUE5 = Loader->ArVerUE5 = (int)EUnrealEngineObjectUE5Version::IMPORT_TYPE_HIERARCHIES;
+		}
+	}
+
+	// Cell offsets
+	FZenPackageCellOffsets CellOffsets;
+	if (ArVerUE5 >= (int)EUnrealEngineObjectUE5Version::VERSE_CELLS)
+	{
+		Loader->Serialize(&CellOffsets, sizeof(CellOffsets));
+	}
+	else
+	{
+		CellOffsets.CellImportMapOffset = Sum.ExportBundleEntriesOffset;
+		CellOffsets.CellExportMapOffset = Sum.ExportBundleEntriesOffset;
+	}
+
+	// Name map follows immediately
+	int NameBatchOffset = Loader->Tell();
+
+	int HeaderSize = (int)Sum.HeaderSize;
+	if (HeaderSize <= 0 || HeaderSize > Loader->GetFileSize())
+		appError("Package %s: invalid Zen header size %d", *GetFilename(), HeaderSize);
+	byte* HeaderData = new byte[HeaderSize];
+	Loader->Seek(0);
+	Loader->Serialize(HeaderData, HeaderSize);
+
+	int Consumed = 0;
+	LoadNameTableZen(HeaderData + NameBatchOffset, HeaderSize - NameBatchOffset, Consumed);
+
+	// Imported public export hashes
+	int HashCount = (Sum.ImportMapOffset - Sum.ImportedPublicExportHashesOffset) / (int)sizeof(uint64);
+	if (HashCount > 0 && Sum.ImportedPublicExportHashesOffset >= 0 && (Sum.ImportedPublicExportHashesOffset + HashCount * 8) <= HeaderSize)
+	{
+		ImportedPublicExportHashes.SetNum(HashCount);
+		memcpy(ImportedPublicExportHashes.GetData(), HeaderData + Sum.ImportedPublicExportHashesOffset, HashCount * sizeof(uint64));
+	}
+
+	// Import / export tables
+	int ImportCount = (Sum.ExportMapOffset - Sum.ImportMapOffset) / (int)sizeof(FPackageObjectIndex);
+	if (ImportCount < 0) ImportCount = 0;
+	Summary.ImportCount = ImportCount;
+
+	int ExportCount = (CellOffsets.CellImportMapOffset - Sum.ExportMapOffset) / (int)sizeof(FExportMapEntry);
+	if (ExportCount < 0) ExportCount = 0;
+	LoadExportTableIoStore5(HeaderData + Sum.ExportMapOffset, ExportCount, HeaderSize);
+
+	// Imports are resolved in a later step (Task 6); create an empty import table for now
+	ImportTable = new FObjectImport[ImportCount];
+	memset(ImportTable, 0, sizeof(FObjectImport) * ImportCount);
+
+	delete[] HeaderData;
+
+	// Same loader wrapper as UE4 path
+	FArchive* NewLoader = new FReaderWrapper(Loader, 0);
+	NewLoader->SetupFrom(*this);
+	Loader = NewLoader;
+
+	unguard;
+}
+
+// Reference: UnrealNames.cpp, LoadNameBatch() and FNameEntrySerialized.cs
+void UnPackage::LoadNameTableZen(const byte* Data, int DataSize, int& OutConsumed)
+{
+	guard(UnPackage::LoadNameTableZen);
+
+	OutConsumed = 0;
+	const byte* Start = Data;
+	const byte* End = Data + DataSize;
+	if (DataSize < 4) appError("Package %s: truncated name table", *GetFilename());
+	int NumNames = *(const int*)Data;
+	Data += 4;
+	if (NumNames < 0 || NumNames > 10000000) appError("Package %s: bad name count %d", *GetFilename(), NumNames);
+	Summary.NameCount = NumNames;
+	NameTable = new const char* [NumNames];
+	if (NumNames == 0)
+	{
+		OutConsumed = (int)(Data - Start);
+		return;
+	}
+	if (Data + 12 + NumNames * 2 > End) appError("Package %s: truncated name batch header", *GetFilename());
+	// uint32 NumStringBytes; uint64 HashVersion; uint64 Hashes[NumNames]
+	Data += 4;
+	Data += 8;
+	Data += (size_t)NumNames * 8;
+	const byte* Headers = Data;
+	Data += (size_t)NumNames * 2;
+
+	for (int i = 0; i < NumNames; i++)
+	{
+		uint8 b0 = Headers[i * 2];
+		uint8 b1 = Headers[i * 2 + 1];
+		int Len = ((b0 & 0x7F) << 8) | b1;
+		bool bUtf16 = (b0 & 0x80) != 0;
+		FStaticString<MAX_FNAME_LEN> NameStr;
+		if (bUtf16)
+		{
+			if ((Data - Start) & 1) Data++;
+			if (Data + Len * 2 > End) appError("Package %s: truncated UTF-16 name", *GetFilename());
+			char temp[MAX_FNAME_LEN + 1];
+			int n = 0;
+			for (int j = 0; j < Len && n < MAX_FNAME_LEN; j++)
+			{
+				uint16 c = *(const uint16*)(Data + j * 2);
+				temp[n++] = (c < 128) ? (char)c : '?';
+			}
+			temp[n] = 0;
+			Data += Len * 2;
+			NameStr = temp;
+		}
+		else
+		{
+			if (Data + Len > End) appError("Package %s: truncated name", *GetFilename());
+			NameStr.GetDataArray().SetNumUninitialized(Len + 1);
+			memcpy(&NameStr[0], Data, Len);
+			NameStr[Len] = 0;
+			Data += Len;
+		}
+		NameTable[i] = appStrdupPool(*NameStr);
+	}
+	OutConsumed = (int)(Data - Start);
+
+	unguard;
+}
+
+void UnPackage::LoadExportTableIoStore5(const byte* Data, int ExportCount, int PackageHeaderSize)
+{
+	guard(UnPackage::LoadExportTableIoStore5);
+
+	Summary.ExportCount = ExportCount;
+	ExportTable = new FObjectExport[ExportCount];
+	memset(ExportTable, 0, sizeof(FObjectExport) * ExportCount);
+	ExportIndices_IOS = new FPackageObjectIndex[ExportCount];
+	ExportPublicHashes.SetNumUninitialized(ExportCount);
+	memset(ExportPublicHashes.GetData(), 0, ExportCount * sizeof(uint64));
+
+	const FExportMapEntry* ExportEntries = (const FExportMapEntry*)Data;
+	for (int i = 0; i < ExportCount; i++)
+	{
+		const FExportMapEntry& E = ExportEntries[i];
+		FObjectExport& Exp = ExportTable[i];
+		Exp.SerialOffset = (int32)E.CookedSerialOffset;
+		Exp.SerialSize = (int32)E.CookedSerialSize;
+		Exp.ObjectName.Str = E.ObjectName.ToString(NameTable);
+		Exp.ClassName_IO = FindScriptEntryName(E.ClassIndex);
+		Exp.RealSerialOffset = PackageHeaderSize + (uint32)E.CookedSerialOffset;
+		int64 OuterIndex = int64(E.OuterIndex.Value + 1);
+		if (OuterIndex < 0 || OuterIndex > ExportCount)
+		{
+			appPrintf("Warning: package %s export %d has bad outer index %lld\n", *GetFilename(), i, OuterIndex);
+			OuterIndex = 0;
+		}
+		Exp.PackageIndex = int(OuterIndex);
+		// For UE5 the field at GlobalImportIndex slot is PublicExportHash
+		ExportIndices_IOS[i] = E.GlobalImportIndex;
+		ExportPublicHashes[i] = E.GlobalImportIndex.Value;
+	}
 
 	unguard;
 }
@@ -1079,7 +1303,7 @@ const char* FindScriptEntryName(const FPackageObjectIndex& ObjectIndex)
 		for (int i = 0; i < NumObjects; i++)
 		{
 			const FScriptObjectEntry& E = ScriptObjects[i];
-			int NameIndex = (E.ObjectName.NameIndex) & 0x7fffffff;
+			int NameIndex = (E.ObjectName.NameIndex) & 0x3fffffff;
 			if (NameIndex >= NameCount) continue;
 			ObjectIndexHashEntry& Entry = ObjectHashStore[i];
 			Entry.Name = GlobalNameTable[NameIndex];

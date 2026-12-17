@@ -252,6 +252,8 @@ public:
 	FObjectExport*			ExportTable;
 #if UNREAL4
 	struct FPackageObjectIndex* ExportIndices_IOS;
+	TArray<uint64> ExportPublicHashes;
+	TArray<uint64> ImportedPublicExportHashes;
 #endif
 
 protected:
@@ -468,7 +470,10 @@ private:
 #if UNREAL4
 	// IsStore AsyncPackage support
 	void LoadPackageIoStore();
+	void LoadPackageIoStore5();
 	void LoadNameTableIoStore(const byte* Data, int NameCount, int TableSize);
+	void LoadNameTableZen(const byte* Data, int DataSize, int& OutConsumed);
+	void LoadExportTableIoStore5(const byte* Data, int ExportCount, int PackageHeaderSize);
 	void LoadExportTableIoStore(
 		const byte* Data, int ExportCount, int TableSize, int PackageHeaderSize,
 		const TArray<struct FExportBundleHeader>& BundleHeaders, const TArray<struct FExportBundleEntry>& BundleEntries);
