@@ -222,6 +222,20 @@ Below is the list of major folders which exists in this repository or which are 
 └── test.sh               # internal script used for testing
 ```
 
+Silver Palace (work in progress)
+-------------------------------
+Classic UEViewer (master) has experimental UE5.4 / Silver Palace support, currently at M1 (open and browse packages; viewing and exporting follow in later milestones).
+
+Silver Palace uses rotating AES keys published by the community at https://github.com/formagGinoo/silverpalace-keys. Keys are not committed to this repository. Download the global or CN key file with:
+
+    powershell -ExecutionPolicy Bypass -File Tools/fetch-silverpalace-keys.ps1 [-Cn] [-OutFile keys.json]
+
+Then run against the Silver Palace game folder:
+
+    umodel_64.exe -game=sp -aes=keys.json -path="<path to SilverPalace folder>"
+
+Silver Palace (UE5.4) support is separate from the existing UE1-UE4 paths; pass -game=sp explicitly or use the bundled game tag.
+
 License
 -------
 UE Viewer is licensed under the MIT License, see [LICENSE.txt](https://github.com/gildor2/UEViewer/blob/master/LICENSE.txt) for more information.
