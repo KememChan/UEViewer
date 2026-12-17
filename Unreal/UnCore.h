@@ -346,6 +346,10 @@ public:
 #define GAME_UE4(x)				(GAME_UE4_BASE + ((x) << 4))
 #define GAME_UE4_GET_MINOR(x)	((x - GAME_UE4_BASE) >> 4)	// reverse operation for GAME_UE4(x)
 
+#define GAME_UE5_BASE			0x2000000
+#define GAME_UE5(x)				(GAME_UE5_BASE + ((x) << 4))
+#define GAME_UE5_GET_MINOR(x)	((x - GAME_UE5_BASE) >> 4)	// reverse operation for GAME_UE5(x)
+
 enum EGame
 {
 	GAME_UNKNOWN   = 0,			// should be 0
@@ -506,6 +510,9 @@ enum EGame
 		GAME_Dauntless = GAME_UE4(26)+1,
 		GAME_WutheringWaves = GAME_UE4(26)+2,
 
+		// UE5.4-based custom engine fork
+		GAME_SilverPalace = GAME_UE5(4)+3,
+
 	GAME_ENGINE    = 0xFFF0000	// mask for game engine
 };
 
@@ -536,6 +543,7 @@ class FArchive
 {
 public:
 	int		ArVer;
+	int		ArVerUE5;
 	int		ArLicenseeVer;
 	bool	IsLoading;
 	bool	ReverseBytes;
@@ -553,6 +561,7 @@ public:
 	:	ArPos(0)
 	,	ArStopper(0)
 	,	ArVer(100000)			//?? something large
+	,	ArVerUE5(0)
 	,	ArLicenseeVer(0)
 	,	IsLoading(true)
 	,	ReverseBytes(false)
@@ -566,6 +575,7 @@ public:
 	void SetupFrom(const FArchive &Other)
 	{
 		ArVer         = Other.ArVer;
+		ArVerUE5      = Other.ArVerUE5;
 		ArLicenseeVer = Other.ArLicenseeVer;
 		ReverseBytes  = Other.ReverseBytes;
 		IsLoading     = Other.IsLoading;

@@ -419,6 +419,7 @@ const GameInfo GListOfGames[] = {
 #	if WUTHERING_WAVES
 		G("Wuthering Waves", wuwa, GAME_WutheringWaves),
 #	endif
+		G("Silver Palace", sp, GAME_SilverPalace),
 #endif // UNREAL4
 
 	// end marker
@@ -448,6 +449,8 @@ const char *GetEngineName(int Game)
 		return "Unreal engine 3";
 	case GAME_UE4_BASE:
 		return "Unreal engine 4";
+	case GAME_UE5_BASE:
+		return "Unreal engine 5";
 	}
 	return "Unknown UE";
 }
