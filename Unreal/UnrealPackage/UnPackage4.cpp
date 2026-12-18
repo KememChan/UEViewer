@@ -814,6 +814,7 @@ void UnPackage::LoadPackageIoStore5()
 	guard(UnPackage::LoadPackageIoStore5);
 
 	FZenPackageSummary Sum;
+	uint32 ZenVersion = 0;
 	Loader->SetupFrom(*this);
 	Loader->ArVer = 522;
 	Loader->Serialize(&Sum, sizeof(Sum));
@@ -822,7 +823,7 @@ void UnPackage::LoadPackageIoStore5()
 	// Versioning info
 	if (Sum.bHasVersioningInfo != 0)
 	{
-		uint32 ZenVersion = 0;
+		ZenVersion = 0;
 		int32 FileVersionUE4 = 0, FileVersionUE5 = 0, Licensee = 0;
 		Loader->Serialize(&ZenVersion, sizeof(ZenVersion));
 		Loader->Serialize(&FileVersionUE4, sizeof(FileVersionUE4));
@@ -867,6 +868,31 @@ void UnPackage::LoadPackageIoStore5()
 
 	int Consumed = 0;
 	LoadNameTableZen(HeaderData + NameBatchOffset, HeaderSize - NameBatchOffset, Consumed);
+
+	// UE5.4 package header bulk data lookup table (Zen < InlineBulkDataSection)
+	bool bHasInlineBulkDataSection = (!Summary.IsUnversioned && ZenVersion >= (uint32)EZenPackageVersion::ZEN_InlineBulkDataSection);
+	if (!bHasInlineBulkDataSection && ArVerUE5 >= (int)EUnrealEngineObjectUE5Version::DATA_RESOURCES && Game >= GAME_UE5(4))
+	{
+		int MapPos = NameBatchOffset + Consumed;
+		Loader->Seek(MapPos);
+		uint64 Pad = 0;
+		Loader->Serialize(&Pad, 8);
+		MapPos += 8;
+		if (Pad <= 1024)
+		{
+			MapPos += (int)Pad;
+			Loader->Seek(MapPos);
+			int64 BulkMapSize = 0;
+			Loader->Serialize(&BulkMapSize, 8);
+			if (BulkMapSize > 0 && BulkMapSize < 64 * 1024 * 1024)
+			{
+				int Count = (int)(BulkMapSize / sizeof(FZenBulkDataLookupEntry));
+				BulkDataLookupTable = new FZenBulkDataLookupEntry[Count];
+				BulkDataLookupCount = Count;
+				Loader->Serialize(BulkDataLookupTable, Count * sizeof(FZenBulkDataLookupEntry));
+			}
+		}
+	}
 
 	// Imported public export hashes
 	int HashCount = (Sum.ImportMapOffset - Sum.ImportedPublicExportHashesOffset) / (int)sizeof(uint64);

@@ -31,8 +31,17 @@ void FTexture2DMipMap::Serialize4(FArchive &Ar, FTexture2DMipMap& Mip)
 	guard(FTexture2DMipMap::Serialize4);
 
 	bool cooked = false;
-	if (Ar.ArVer >= VER_UE4_TEXTURE_SOURCE_ART_REFACTOR)
+	if (Ar.Game >= GAME_UE5_BASE)
+	{
+		// UE5: cooked state is not serialized; it is implied by package filter-editor-only flag
+		const UnPackage* Pkg = Ar.CastTo<UnPackage>();
+		if (!Pkg && UObject::GLoadingObj) Pkg = UObject::GLoadingObj->Package;
+		cooked = Pkg ? ((Pkg->Summary.PackageFlags & PKG_FilterEditorOnly) != 0) : true;
+	}
+	else if (Ar.ArVer >= VER_UE4_TEXTURE_SOURCE_ART_REFACTOR)
+	{
 		Ar << cooked;
+	}
 
 	//?? Can all 'Mip.Data.Skip(Ar)' here, but ensure any mip types will be loaded by LoadBulkTexture().
 	//?? Calling Skip() will eliminate extra seeks when interleaving reading of FTexture2DMipMap and
@@ -64,8 +73,21 @@ void FTexture2DMipMap::Serialize4(FArchive &Ar, FTexture2DMipMap& Mip)
 after_mip_size:
 	if (Ar.ArVer >= VER_UE4_TEXTURE_DERIVED_DATA2 && !cooked)
 	{
-		FString DerivedDataKey;
-		Ar << DerivedDataKey;
+		if (Ar.Game >= GAME_UE5_BASE)
+		{
+			if (Ar.Game >= GAME_UE4(26))
+			{
+				byte FileRegionType = 0;
+				Ar << FileRegionType;
+			}
+			int32 bPagedToDerivedData = 0;
+			Ar << bPagedToDerivedData;
+		}
+		else
+		{
+			FString DerivedDataKey;
+			Ar << DerivedDataKey;
+		}
 	}
 #if 0
 	// Oculus demos ("Henry") can have extra int here
@@ -89,6 +111,73 @@ struct FTexturePlatformData
 	{
 		// see TextureDerivedData.cpp, SerializePlatformData()
 		guard(FTexturePlatformData<<);
+		if (Ar.Game >= GAME_UE5_BASE)
+		{
+			if (Ar.Game >= GAME_UE5(2))
+			{
+				byte bUsingDerivedData = 0;
+				Ar << bUsingDerivedData;
+				if (bUsingDerivedData)
+					appError("FTexturePlatformData: derived data is not supported");
+				byte Placeholder[15];
+				Ar.Serialize(Placeholder, 15);
+			}
+			else
+			{
+				const UnPackage* Pkg = Ar.CastTo<UnPackage>();
+				if (!Pkg && UObject::GLoadingObj) Pkg = UObject::GLoadingObj->Package;
+				if (Pkg && (Pkg->Summary.PackageFlags & PKG_FilterEditorOnly))
+				{
+					byte Placeholder[16];
+					Ar.Serialize(Placeholder, 16);
+				}
+			}
+			int32 SizeX = 0, SizeY = 0;
+			uint32 PackedData = 0;
+			Ar << SizeX << SizeY << PackedData;
+			D.SizeX = SizeX;
+			D.SizeY = SizeY;
+			D.NumSlices = (int32)(PackedData & 0x3fffffff);
+			Ar << D.PixelFormat;
+			if (PackedData & (1u << 30))
+			{
+				uint32 ExtData = 0, NumMipsInTail = 0;
+				Ar << ExtData << NumMipsInTail;
+			}
+			if (PackedData & (1u << 29))
+			{
+				// FSharedImage CPU copy
+				int32 CopyX = 0, CopyY = 0, CopyZ = 0;
+				byte CopyFormat = 0, GammaSpace = 0;
+				int64 DataLen = 0;
+				Ar << CopyX << CopyY << CopyZ << CopyFormat << GammaSpace << DataLen;
+				if (DataLen < 0 || DataLen > (int64)Ar.GetFileSize64())
+					appError("FTexturePlatformData: bad CPU copy size %lld", DataLen);
+				if (DataLen) Ar.Seek64(Ar.Tell64() + DataLen);
+			}
+			int32 FirstMip = 0;
+			Ar << FirstMip;
+			int32 MipCount = 0;
+			Ar << MipCount;
+			if (MipCount < 0 || MipCount > 64)
+				appError("FTexturePlatformData: bad mip count %d", MipCount);
+			D.Mips.Empty(MipCount);
+			for (int32 i = 0; i < MipCount; i++)
+			{
+				FTexture2DMipMap* Mip = new (D.Mips) FTexture2DMipMap;
+				FTexture2DMipMap::Serialize4(Ar, *Mip);
+			}
+			bool bIsVirtual = false;
+			Ar << bIsVirtual;
+			if (bIsVirtual)
+				appError("VirtualTextures are not supported");
+			if (D.Mips.Num() > 0)
+			{
+				D.SizeX = D.Mips[0].SizeX;
+				D.SizeY = D.Mips[0].SizeY;
+			}
+			return Ar;
+		}
 		Ar << D.SizeX << D.SizeY << D.NumSlices;
 		bool bHasOptData = (D.NumSlices & (1 << 30)) != 0;
 		D.NumSlices &= 0x3fffffff; // 2 higher bits are BitMask_CubeMap and BitMask_HasOptData since UE4.24
@@ -192,6 +281,11 @@ void UTexture2D::Serialize4(FArchive& Ar)
 	if (bCooked)
 	{
 		bool bSerializeMipData = true;
+		if (Ar.Game >= GAME_UE5(3))
+		{
+			// UE5.3+: bool controls whether FByteBulkData is serialized for mip data
+			Ar << bSerializeMipData;
+		}
 #if WUTHERING_WAVES
 		if (Ar.Game == GAME_WutheringWaves)
 		{
@@ -219,7 +313,14 @@ void UTexture2D::Serialize4(FArchive& Ar)
 		{
 			DBG("  PixelFormat: %s\n", *PixelFormatEnum);
 			int64 SkipOffset;
-			if (Ar.Game >= GAME_UE4(20))
+			if (Ar.Game >= GAME_UE5_BASE)
+			{
+				int SavePos = Ar.Tell();
+				int64 RelOffset = 0;
+				Ar << RelOffset;
+				SkipOffset = (int64)SavePos + RelOffset;
+			}
+			else if (Ar.Game >= GAME_UE4(20))
 			{
 				Ar << SkipOffset;
 			}

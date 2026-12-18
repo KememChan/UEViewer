@@ -1198,6 +1198,24 @@ void FByteBulkData::SerializeHeader(FArchive &Ar)
 
 		bIsUE4Data = true;
 
+		UnPackage* BulkPackage = Ar.CastTo<UnPackage>();
+		if (Ar.Game >= GAME_UE5_BASE && BulkPackage && BulkPackage->BulkDataLookupTable && BulkPackage->BulkDataLookupCount > 0)
+		{
+			int32 DataIndex = -1;
+			Ar << DataIndex;
+			if (DataIndex >= 0 && DataIndex < BulkPackage->BulkDataLookupCount)
+			{
+				const FZenBulkDataLookupEntry& E = BulkPackage->BulkDataLookupTable[DataIndex];
+				BulkDataFlags = E.Flags;
+				ElementCount = (int32)E.SerialSize;
+				BulkDataSizeOnDisk = (int32)E.SerialSize;
+				BulkDataOffsetInFile = (int64)E.SerialOffset;
+				return;
+			}
+			// Not a lookup table index (legacy inline bulk header) - rewind and parse it normally
+			Ar.Seek(Ar.Tell() - 4);
+		}
+
 		Ar << BulkDataFlags;
 		assert(!(BulkDataFlags & BULKDATA_Size64Bit));
 		Ar << ElementCount;
@@ -1364,6 +1382,12 @@ void FByteBulkData::Serialize(FArchive &Ar)
 #if UNREAL4
 	// Unreal Engine 4 code
 
+	if (Ar.Game >= GAME_UE5_BASE && (BulkDataFlags == 0 || BulkDataFlags == 0x40000 /*BULKDATA_LazyLoadable*/))
+	{
+		// UE5 IoStore inline bulk payload: data follows the header/index immediately
+		SerializeDataChunk(Ar);
+		return;
+	}
 	if (Ar.Game >= GAME_UE4_BASE)
 	{
 		if (BulkDataFlags & (BULKDATA_OptionalPayload|BULKDATA_PayloadInSeperateFile))
@@ -1468,6 +1492,11 @@ void FByteBulkData::Skip(FArchive &Ar)
 			return;
 		}
 		if (BulkDataFlags & BULKDATA_ForceInlinePayload)
+		{
+			Ar.Seek64(Ar.Tell64() + BulkDataSizeOnDisk);
+			return;
+		}
+		if (Ar.Game >= GAME_UE5_BASE && (BulkDataFlags == 0 || BulkDataFlags == 0x40000 /*BULKDATA_LazyLoadable*/))
 		{
 			Ar.Seek64(Ar.Tell64() + BulkDataSizeOnDisk);
 			return;

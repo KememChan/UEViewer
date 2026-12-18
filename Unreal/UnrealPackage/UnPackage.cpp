@@ -260,6 +260,8 @@ UnPackage::UnPackage(const char *filename, const CGameFileInfo* fileInfo, bool s
 :	Loader(NULL)
 #if UNREAL4
 ,	ExportIndices_IOS(NULL)
+,	BulkDataLookupTable(NULL)
+,	BulkDataLookupCount(0)
 #endif
 {
 	guard(UnPackage::UnPackage);

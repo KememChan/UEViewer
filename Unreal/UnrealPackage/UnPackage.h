@@ -234,6 +234,18 @@ struct FObjectImport
 };
 
 
+#if UNREAL4
+struct FZenBulkDataLookupEntry
+{
+	uint64 SerialOffset;
+	uint64 DuplicateSerialOffset;
+	uint64 SerialSize;
+	uint32 Flags;
+	uint8 CookedIndex;
+	uint8 Pad[3];
+};
+#endif
+
 // In Unreal Engine class with similar functionality has name "ULinkerLoad" (and renamed to "FLinkerLoad" in UE4)
 class UnPackage : public FArchive
 {
@@ -254,6 +266,8 @@ public:
 	struct FPackageObjectIndex* ExportIndices_IOS;
 	TArray<uint64> ExportPublicHashes;
 	TArray<uint64> ImportedPublicExportHashes;
+	struct FZenBulkDataLookupEntry* BulkDataLookupTable;
+	int32 BulkDataLookupCount;
 #endif
 
 protected:
