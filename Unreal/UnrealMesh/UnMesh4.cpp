@@ -364,15 +364,23 @@ static int GNumSkelInfluences = 4;
 // Bone influence mapping for skeletal mesh vertex
 struct FSkinWeightInfo
 {
-	byte				BoneIndex[NUM_INFLUENCES_UE4];
+	uint16				BoneIndex[NUM_INFLUENCES_UE4];
 	byte				BoneWeight[NUM_INFLUENCES_UE4];
+
+	static byte ReadByte(FArchive& Ar)
+	{
+		byte v = 0;
+		Ar << v;
+		return v;
+	}
 
 	friend FArchive& operator<<(FArchive& Ar, FSkinWeightInfo& W)
 	{
-		if (GNumSkelInfluences <= ARRAY_COUNT(W.BoneIndex))
+		memset(&W, 0, sizeof(W));
+		if (GNumSkelInfluences <= NUM_INFLUENCES_UE4)
 		{
 			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << W.BoneIndex[i];
+				W.BoneIndex[i] = ReadByte(Ar);
 			for (int i = 0; i < GNumSkelInfluences; i++)
 				Ar << W.BoneWeight[i];
 		}
@@ -380,35 +388,12 @@ struct FSkinWeightInfo
 		{
 			// possibly this vertex has more vertex influences
 			assert(GNumSkelInfluences <= MAX_TOTAL_INFLUENCES_UE4);
-			// serialize influences
 			byte BoneIndex2[MAX_TOTAL_INFLUENCES_UE4];
 			byte BoneWeight2[MAX_TOTAL_INFLUENCES_UE4];
 			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << BoneIndex2[i];
+				BoneIndex2[i] = ReadByte(Ar);
 			for (int i = 0; i < GNumSkelInfluences; i++)
 				Ar << BoneWeight2[i];
-#if 0
-			// check if sorting needed (possibly 2nd half of influences has zero weight)
-			uint32 PackedWeight2 = * (uint32*) &BoneWeight2[4];
-			if (PackedWeight2 != 0)
-			{
-//				printf("# %d %d %d %d %d %d %d %d\n", BoneWeight2[0],BoneWeight2[1],BoneWeight2[2],BoneWeight2[3],BoneWeight2[4],BoneWeight2[5],BoneWeight2[6],BoneWeight2[7]);
-				// Here we assume than weights are sorted by value - didn't see the sorting code in UE4, but printing of data shows that.
-				// Compute weight which should be distributed between other bones to keep sum of weights identity.
-				int ExtraWeight = 0;
-				for (int i = NUM_INFLUENCES_UE4; i < MAX_TOTAL_INFLUENCES_UE4; i++)
-					ExtraWeight += BoneWeight2[i];
-				int WeightPerBone = ExtraWeight / NUM_INFLUENCES_UE4; // note: could be division with remainder!
-				for (int i = 0; i < NUM_INFLUENCES_UE4; i++)
-				{
-					BoneWeight2[i] += WeightPerBone;
-					ExtraWeight -= WeightPerBone;
-				}
-				// add remaining weight to the first bone
-				BoneWeight2[0] += ExtraWeight;
-			}
-#endif
-			// copy influences to vertex
 			for (int i = 0; i < NUM_INFLUENCES_UE4; i++)
 			{
 				W.BoneIndex[i] = BoneIndex2[i];
@@ -418,6 +403,50 @@ struct FSkinWeightInfo
 		return Ar;
 	}
 };
+
+// Read UE5 skin weight data (supports 16-bit bone indices/weights and variable influences),
+// keeping first 4 influences in the viewer format.
+static void ReadSkinWeightInfo4(FArchive& Ar, FSkinWeightInfo& W, bool bExtraBoneInfluences, bool bUse16BitBoneIndex, bool bUse16BitBoneWeight, int Length = 0)
+{
+	memset(&W, 0, sizeof(W));
+	int NumInfluences = Length > 0 ? Length : (bExtraBoneInfluences ? 8 : 4);
+	if (NumInfluences > 16) NumInfluences = 16;
+	uint16 Idx[16], Wt[16];
+	if (bUse16BitBoneIndex)
+	{
+		for (int i = 0; i < NumInfluences; i++) Ar << Idx[i];
+	}
+	else
+	{
+		for (int i = 0; i < NumInfluences; i++)
+		{
+			byte v = 0;
+			Ar << v;
+			Idx[i] = v;
+		}
+	}
+	if (bUse16BitBoneWeight)
+	{
+		for (int i = 0; i < NumInfluences; i++) Ar << Wt[i];
+	}
+	else
+	{
+		for (int i = 0; i < NumInfluences; i++)
+		{
+			byte v = 0;
+			Ar << v;
+			Wt[i] = v;
+		}
+	}
+	for (int j = 0; j < NUM_INFLUENCES_UE4; j++)
+	{
+		if (j < NumInfluences && Wt[j] != 0)
+		{
+			W.BoneIndex[j] = Idx[j];
+			W.BoneWeight[j] = bUse16BitBoneWeight ? (byte)((Wt[j] + 128) >> 8) : (byte)Wt[j];
+		}
+	}
+}
 
 struct FSkelMeshVertexBase
 {
@@ -493,8 +522,13 @@ struct FRigidVertex4 : public FSoftVertex4
 
 		Ar << V.Color;
 		// Serialize a single bone influence and store it into V.Infs
-		Ar << V.Infs.BoneIndex[0];
-		V.Infs.BoneWeight[0] = 255;
+		{
+			byte BoneIdx = 0;
+			Ar << BoneIdx;
+			memset(&V.Infs, 0, sizeof(V.Infs));
+			V.Infs.BoneIndex[0] = BoneIdx;
+			V.Infs.BoneWeight[0] = 255;
+		}
 
 		return Ar;
 	}
@@ -855,11 +889,36 @@ struct FSkelMeshSection4
 #endif
 
 		Ar << S.bCastShadow;
+		if (Ar.Game >= GAME_UE5(4))
+		{
+			bool bVisibleInRayTracing = true;
+			Ar << bVisibleInRayTracing;
+		}
 		Ar << S.BaseVertexIndex;
 
-		TArray<FApexClothPhysToRenderVertData> ClothMappingData;
-		Ar << ClothMappingData;
-		S.HasClothData = (ClothMappingData.Num() > 0);
+		if (Ar.Game >= GAME_UE5(4))
+		{
+			// UE5.4: ClothMappingDataLODs = TArray<TArray<FMeshToMeshVertData>>
+			int32 NumLODs = 0;
+			Ar << NumLODs;
+			if (NumLODs < 0 || NumLODs > 64) appError("FSkelMeshSection: bad cloth LOD count %d", NumLODs);
+			bool HasCloth = false;
+			for (int l = 0; l < NumLODs; l++)
+			{
+				int32 NumMappings = 0;
+				Ar << NumMappings;
+				if (NumMappings < 0) appError("FSkelMeshSection: bad cloth mapping count %d", NumMappings);
+				if (NumMappings > 0) HasCloth = true;
+				Ar.Seek64(Ar.Tell64() + (int64)NumMappings * sizeof(FApexClothPhysToRenderVertData));
+			}
+			S.HasClothData = HasCloth;
+		}
+		else
+		{
+			TArray<FApexClothPhysToRenderVertData> ClothMappingData;
+			Ar << ClothMappingData;
+			S.HasClothData = (ClothMappingData.Num() > 0);
+		}
 
 		Ar << S.BoneMap;
 		Ar << S.NumVertices;
@@ -1067,8 +1126,18 @@ struct FSkeletalMeshVertexClothBuffer
 			SkipBulkArrayData(Ar);
 			if (FSkeletalMeshCustomVersion::Get(Ar) >= FSkeletalMeshCustomVersion::CompactClothVertexBuffer)
 			{
-				TArray<uint64> ClothIndexMapping;
-				Ar << ClothIndexMapping;
+				if (Ar.Game >= GAME_UE5(4))
+				{
+					int32 NumMappings = 0;
+					Ar << NumMappings;
+					if (NumMappings < 0) appError("FSkeletalMeshVertexClothBuffer: bad count %d", NumMappings);
+					Ar.Seek64(Ar.Tell64() + (int64)NumMappings * 12); // FClothBufferIndexMapping (UE5.4)
+				}
+				else
+				{
+					TArray<uint64> ClothIndexMapping;
+					Ar << ClothIndexMapping;
+				}
 			}
 		}
 		return Ar;
@@ -1099,6 +1168,8 @@ struct FSkinWeightVertexBuffer
 			NumBytes = 4 * sizeof(int32);
 			if (FAnimObjectVersion::Get(Ar) >= FAnimObjectVersion::IncreaseBoneIndexLimitPerChunk)
 				NumBytes += sizeof(int32);
+			if (Ar.Game >= GAME_UE5(4))
+				NumBytes += sizeof(int32); // bUse16BitBoneWeight (UE5.4)
 		}
 		// FSkinWeightLookupVertexBuffer::SerializeMetaData
 		if (bNewWeightFormat)
@@ -1121,6 +1192,7 @@ struct FSkinWeightVertexBuffer
 		int32 Stride = 0;
 		bool bVariableBonesPerVertex = false;
 		bool bUse16BitBoneIndex = false;
+		bool bUse16BitBoneWeight = false;
 
 		bool bNewWeightFormat = FAnimObjectVersion::Get(Ar) >= FAnimObjectVersion::UnlimitedBoneInfluences;
 
@@ -1145,6 +1217,8 @@ struct FSkinWeightVertexBuffer
 			assert(MaxBoneInfluences <= MAX_TOTAL_INFLUENCES_UE4);
 			if (FAnimObjectVersion::Get(Ar) >= FAnimObjectVersion::IncreaseBoneIndexLimitPerChunk)
 				Ar << bUse16BitBoneIndex;
+			if (Ar.Game >= GAME_UE5(4))
+				Ar << bUse16BitBoneWeight;
 		}
 
 		DBG_SKEL("Weights: extra=%d verts=%d stride=%d\n", bExtraBoneInfluences, NumVertices, Stride);
@@ -1172,36 +1246,34 @@ struct FSkinWeightVertexBuffer
 			assert(NewData.Num() || NumVertices == 0); // empty (stripped) mesh will have empty NewData array
 
 			// FSkinWeightLookupVertexBuffer serializer
-
 			FStripDataFlags LookupStripFlags(Ar);
-
-			// FSkinWeightLookupVertexBuffer::SerializeMetaData
-			int32 NumLookupVertices;
+			int32 NumLookupVertices = 0;
 			Ar << NumLookupVertices;
 			assert(NumLookupVertices == 0 || NumVertices == NumLookupVertices);
 
+			TArray<uint32> LookupVertexBuffer;
 			if (!LookupStripFlags.IsDataStrippedForServer())
 			{
-				TArray<uint32> LookupVertexBuffer;
 				LookupVertexBuffer.BulkSerialize(Ar);
 			}
-
-			assert(!bVariableBonesPerVertex);
-			assert(!bUse16BitBoneIndex);
-			// When bVariableBonesPerVertex is set, LookupVertexBuffer is used to fetch influence data. Otherwise, data format
-			// is just like before.
-
 			// Convert influence data
 			if (NewData.Num())
 			{
 				FMemReader Reader(NewData.GetData(), NewData.Num());
-				assert(B.Weights.Num() == 0);
+				B.Weights.Empty(NumVertices);
 				B.Weights.AddUninitialized(NumVertices);
 				for (int i = 0; i < NumVertices; i++)
 				{
-					FSkinWeightInfo Weight;
-					Reader << Weight;
-					B.Weights[i] = Weight;
+					int Length = 0;
+					if (bVariableBonesPerVertex)
+					{
+						if (i >= LookupVertexBuffer.Num())
+							appError("FSkinWeightVertexBuffer: missing lookup data for vertex %d", i);
+						uint32 Lookup = LookupVertexBuffer[i];
+						Reader.Seek((int)(Lookup >> 8));
+						Length = (int)(Lookup & 0xFF);
+					}
+					ReadSkinWeightInfo4(Reader, B.Weights[i], bExtraBoneInfluences, bUse16BitBoneIndex, bUse16BitBoneWeight, Length);
 				}
 			}
 
@@ -1267,6 +1339,32 @@ struct FSkinWeightProfilesData
 		unguard;
 	}
 };
+
+static void SkipMorphTargetVertexInfoBuffers(FArchive& Ar)
+{
+	int32 NumDwords = 0;
+	Ar << NumDwords;
+	if (NumDwords < 0) appError("MorphTargetVertexInfoBuffers: bad size %d", NumDwords);
+	Ar.Seek64(Ar.Tell64() + (int64)NumDwords * 4);
+	// MinimumValuePerMorph / MaximumValuePerMorph: TArray<FVector4>
+	for (int k = 0; k < 2; k++)
+	{
+		int32 Count = 0;
+		Ar << Count;
+		if (Count < 0) appError("MorphTargetVertexInfoBuffers: bad vector count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 16);
+	}
+	// BatchStartOffsetPerMorph / BatchesPerMorph: TArray<uint32>
+	for (int k = 0; k < 2; k++)
+	{
+		int32 Count = 0;
+		Ar << Count;
+		if (Count < 0) appError("MorphTargetVertexInfoBuffers: bad batch count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 4);
+	}
+	// NumTotalBatches(int32), PositionPrecision(float), TangentZPrecision(float)
+	Ar.Seek64(Ar.Tell64() + 12);
+}
 
 struct FStaticLODModel4
 {
@@ -1670,7 +1768,7 @@ struct FStaticLODModel4
 						SkinWeightProfilesData = TArray<FName>
 					*/
 					int SkipBytes = 5;
-					if (!StripFlags.IsClassDataStripped(CDSF_AdjacencyData))
+					if (Ar.Game < GAME_UE5(4) && !StripFlags.IsClassDataStripped(CDSF_AdjacencyData))
 						SkipBytes += 5;
 					SkipBytes += 4*4 + 2*4 + 2*4;
 					SkipBytes += FSkinWeightVertexBuffer::MetadataSize(Ar);
@@ -1681,6 +1779,8 @@ struct FStaticLODModel4
 						TArray<int64> ClothIndexMapping;
 						Ar << ClothIndexMapping;
 						Ar.Seek(Ar.Tell() + 2*4);
+						if (Ar.Game >= GAME_UE5(4))
+							Ar.Seek(Ar.Tell() + ClothIndexMapping.Num() * 4);
 					}
 					// SkinWeightProfilesData
 					TArray<FName> ProfileNames;
@@ -1720,7 +1820,7 @@ struct FStaticLODModel4
 			Exchange(ColorVertexBuffer.Data, NewColorVertexBuffer.Data);
 		}
 
-		if (!StripFlags.IsClassDataStripped(CDSF_AdjacencyData))
+		if (Ar.Game < GAME_UE5(4) && !StripFlags.IsClassDataStripped(CDSF_AdjacencyData))
 			Ar << AdjacencyIndexBuffer;
 
 		if (HasClothData())
@@ -1733,6 +1833,43 @@ struct FStaticLODModel4
 		{
 			TArray<uint8> RayTracingData;
 			Ar << RayTracingData;
+		}
+
+		if (Ar.Game >= GAME_UE5(4))
+		{
+			// UE5.4 streamed LOD data trailing fields (not used by the viewer)
+			bool bSerializeCompressedMorphTargets = false;
+			Ar << bSerializeCompressedMorphTargets;
+			if (bSerializeCompressedMorphTargets)
+				SkipMorphTargetVertexInfoBuffers(Ar);
+
+			// SkeletalVertexAttributes map
+			{
+				int32 NumAttrs = 0;
+				Ar << NumAttrs;
+				if (NumAttrs < 0) appError("SkeletalVertexAttributes: bad count %d", NumAttrs);
+				for (int i = 0; i < NumAttrs; i++)
+				{
+					FName AttrName;
+					Ar << AttrName;
+					Ar.Seek64(Ar.Tell64() + 16); // FSkeletalMeshAttributeVertexBuffer: 4 x int32
+				}
+			}
+
+			// SkeletalHalfEdgeData
+			{
+				FStripDataFlags MeshDeformerStripFlags(Ar);
+				if (!MeshDeformerStripFlags.IsClassDataStripped(1))
+				{
+					int32 Count = 0;
+					Ar << Count;
+					if (Count < 0) appError("SkeletalHalfEdgeData: bad count %d", Count);
+					Ar.Seek64(Ar.Tell64() + (int64)Count * 4);
+					Ar << Count;
+					if (Count < 0) appError("SkeletalHalfEdgeData: bad count %d", Count);
+					Ar.Seek64(Ar.Tell64() + (int64)Count * 4);
+				}
+			}
 		}
 
 		//todo: this is a copy-paste of SerializeRenderItem_Legacy code!
@@ -1774,6 +1911,9 @@ struct FStaticLODModel4
 	}
 };
 
+static void ReadUE5BoxSphereBounds(FArchive& Ar, FBoxSphereBounds& B);
+static void SkipNaniteResources5(FArchive& Ar);
+
 USkeletalMesh4::USkeletalMesh4()
 :	bHasVertexColors(false)
 ,	ConvertedMesh(NULL)
@@ -1792,7 +1932,10 @@ void USkeletalMesh4::Serialize(FArchive &Ar)
 
 	FStripDataFlags StripFlags(Ar);
 
-	Ar << Bounds;
+	if (Ar.Game >= GAME_UE5_BASE)
+		ReadUE5BoxSphereBounds(Ar, Bounds);
+	else
+		Ar << Bounds;
 	Ar << Materials;
 #if DEBUG_SKELMESH
 	for (int i1 = 0; i1 < Materials.Num(); i1++)
@@ -2228,6 +2371,7 @@ struct FStaticMeshSection4
 	bool			bCastShadow;
 	bool			bForceOpaque;
 	bool			bVisibleInRayTracing;
+	bool			bAffectDistanceFieldLighting;
 
 	friend FArchive& operator<<(FArchive& Ar, FStaticMeshSection4& S)
 	{
@@ -2242,6 +2386,10 @@ struct FStaticMeshSection4
 		if (Ar.Game >= GAME_UE4(26))
 		{
 			Ar << S.bVisibleInRayTracing; //todo: check: StaticMesh always had a custom version for that
+		}
+		if (Ar.Game >= GAME_UE5(1))
+		{
+			Ar << S.bAffectDistanceFieldLighting;
 		}
 #if DAUNTLESS
 		if (Ar.Game == GAME_Dauntless) Ar.Seek(Ar.Tell()+8); // 8 zero-filled bytes here
@@ -2425,6 +2573,10 @@ struct FStaticMeshLODModel4
 
 		if (!StripFlags.IsDataStrippedForServer() && !bIsLODCookedOut)
 		{
+			if (Ar.Game == GAME_SilverPalace || Ar.Game >= GAME_UE5(5))
+			{
+				Ar.Seek(Ar.Tell() + 4); // bHasRayTracingGeometry
+			}
 			if (bInlined)
 			{
 				SerializeBuffers(Ar, Lod);
@@ -2593,11 +2745,25 @@ struct FStaticMeshLODModel4
 			Ar << Lod.WireframeIndexBuffer;
 
 		if (!StripFlags.IsClassDataStripped(CDSF_AdjacencyData))
-			Ar << Lod.AdjacencyIndexBuffer;
+		{
+			bool bHasAdjacency = true;
+			if (Ar.Game >= GAME_UE5_BASE)
+			{
+				static const FGuid ReleaseGUID = { 0xD89B5E42, 0x24BD4D46, 0x8412ACA8, 0xDF641779 };
+				int ver = GetUE4CustomVersion(Ar, ReleaseGUID);
+				bHasAdjacency = (ver >= 0) ? (ver < 3 /* RemovingTessellation */) : false;
+			}
+			if (bHasAdjacency)
+				Ar << Lod.AdjacencyIndexBuffer;
+		}
 
 		// UE4.25+
 		if (Ar.Game >= GAME_UE4(25) && !StripFlags.IsClassDataStripped(CDSF_RayTracingResources))
 		{
+			if (Ar.Game == GAME_SilverPalace || Ar.Game >= GAME_UE5(6))
+			{
+				Ar.Seek(Ar.Tell() + 6 * 4); // FStaticMeshRayTracingData RawDataHeader
+			}
 			TArray<uint8> RawData;
 			RawData.BulkSerialize(Ar);
 		}
@@ -2644,6 +2810,133 @@ FArchive& operator<<(FArchive& Ar, FStaticMaterial& M)
 	return Ar;
 
 	unguard;
+}
+
+
+// UE5.x texture-free metadata helpers for static mesh render data (Silver Palace scope)
+static void ReadUE5BoxSphereBounds(FArchive& Ar, FBoxSphereBounds& B)
+{
+	double V[7];
+	Ar.Serialize(V, sizeof(V));
+	B.Origin.X = (float)V[0]; B.Origin.Y = (float)V[1]; B.Origin.Z = (float)V[2];
+	B.BoxExtent.X = (float)V[3]; B.BoxExtent.Y = (float)V[4]; B.BoxExtent.Z = (float)V[5];
+	B.SphereRadius = (float)V[6];
+}
+
+static void SkipNaniteResources5(FArchive& Ar)
+{
+	FStripDataFlags Strip(Ar);
+	if (!Strip.IsDataStrippedForServer())
+	{
+		uint32 ResourceFlags = 0;
+		Ar << ResourceFlags;
+		FByteBulkData StreamablePages;
+		StreamablePages.Skip(Ar);
+		int32 Count = 0;
+		Ar << Count; // RootData
+		if (Count < 0) appError("NaniteResources: bad RootData size %d", Count);
+		Ar.Seek64(Ar.Tell64() + Count);
+		Ar << Count; // PageStreamingStates
+		if (Count < 0) appError("NaniteResources: bad PageStreamingStates count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 20); // UE5.3+: 20 bytes each
+		Ar << Count; // HierarchyNodes
+		if (Count < 0) appError("NaniteResources: bad HierarchyNodes count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 4 * 52); // 4 slices x 52 bytes (UE5.4)
+		Ar << Count; // HierarchyRootOffsets
+		if (Count < 0) appError("NaniteResources: bad HierarchyRootOffsets count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 4);
+		Ar << Count; // PageDependencies
+		if (Count < 0) appError("NaniteResources: bad PageDependencies count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 4);
+		Ar << Count; // ImposterAtlas (uint16)
+		if (Count < 0) appError("NaniteResources: bad ImposterAtlas count %d", Count);
+		Ar.Seek64(Ar.Tell64() + (int64)Count * 2);
+		// NumRootPages, PositionPrecision, NormalPrecision, NumInputTriangles, NumInputVertices,
+		// NumInputMeshes (u16), NumInputTexCoords (u16), NumClusters
+		Ar.Seek64(Ar.Tell64() + 28);
+	}
+}
+
+static void SkipRayTracingProxyLOD5(FArchive& Ar)
+{
+	bool bOwnsBuffers = false;
+	Ar << bOwnsBuffers; // int32 bool
+	if (bOwnsBuffers)
+	{
+		TArray<FStaticMeshSection4> Sections;
+		Ar << Sections;
+	}
+	bool bOwnsRayTracingGeometry = false;
+	Ar << bOwnsRayTracingGeometry;
+	bool bBuffersInlined = false;
+	Ar << bBuffersInlined; // SilverPalace: always serialized before inlined buffers
+	if (bBuffersInlined)
+	{
+		if (bOwnsBuffers)
+		{
+			FPositionVertexBuffer4 Pos;
+			FStaticMeshVertexBuffer4 VB;
+			FColorVertexBuffer4 Col;
+			FRawStaticIndexBuffer4 Idx;
+			Ar << Pos << VB << Col << Idx;
+		}
+		if (bOwnsRayTracingGeometry)
+			SkipBulkArrayData(Ar);
+	}
+	else
+	{
+		FByteBulkData StreamableData;
+		StreamableData.Skip(Ar);
+	}
+	// SerializeMetaData (SilverPalace)
+	if (bOwnsBuffers)
+		Ar.Seek64(Ar.Tell64() + 44);
+	if (bOwnsRayTracingGeometry)
+		Ar.Seek64(Ar.Tell64() + 8 + 24);
+}
+
+static void SkipRayTracingProxy5(FArchive& Ar)
+{
+	FStripDataFlags Strip(Ar);
+	bool bUsingRenderingLODs = false;
+	Ar << bUsingRenderingLODs;
+	if (!Strip.IsDataStrippedForServer())
+	{
+		int32 Count = 0;
+		Ar << Count;
+		if (Count < 0) appError("StaticMeshRayTracingProxy: bad LOD count %d", Count);
+		for (int32 i = 0; i < Count; i++)
+			SkipRayTracingProxyLOD5(Ar);
+	}
+}
+
+static void SkipCardRepresentationData5(FArchive& Ar)
+{
+	// Bounds: FBox via double FVector min/max + IsValid byte
+	Ar.Seek64(Ar.Tell64() + 49);
+	bool bMostlyTwoSided = false;
+	Ar << bMostlyTwoSided; // int32 bool (UE5.2+)
+	int32 Count = 0;
+	Ar << Count; // CardBuildData
+	if (Count < 0) appError("CardRepresentationData: bad CardBuildData count %d", Count);
+	// FLumenCardBuildData: FLumenCardOBB (5 x FVector float = 60) + AxisAlignedDirectionIndex byte
+	Ar.Seek64(Ar.Tell64() + (int64)Count * 61);
+}
+
+static void SkipDistanceFieldVolumeData5(FArchive& Ar)
+{
+	// LocalSpaceMeshBounds: UE5.4 uses raw FBox struct (2 x FVector3f + byte = 25)
+	Ar.Seek64(Ar.Tell64() + 25);
+	bool bMostlyTwoSided = false;
+	Ar << bMostlyTwoSided; // int32 bool
+	// 3 x FSparseDistanceFieldMip for UE5.4 (56 bytes each)
+	Ar.Seek64(Ar.Tell64() + 3 * 56);
+	int32 Count = 0;
+	Ar << Count; // AlwaysLoadedMip
+	if (Count < 0) appError("DistanceFieldVolumeData5: bad AlwaysLoadedMip size %d", Count);
+	Ar.Seek64(Ar.Tell64() + Count);
+	FByteBulkData StreamableMips;
+	StreamableMips.Skip(Ar);
 }
 
 void UStaticMesh4::Serialize(FArchive &Ar)
@@ -2778,6 +3071,31 @@ no_nav_collision:
 			Ar << NumInlinedLODs;
 		}
 
+		if (Ar.Game >= GAME_UE5_BASE)
+		{
+			// FStaticMeshRenderData: UE5 sections
+			SkipNaniteResources5(Ar);
+			if (Ar.Game == GAME_SilverPalace || Ar.Game >= GAME_UE5(5))
+			{
+				bool bHasRayTracingProxy = false;
+				Ar << bHasRayTracingProxy;
+				if (bHasRayTracingProxy)
+					SkipRayTracingProxy5(Ar);
+			}
+			// SerializeInlineDataRepresentations
+			FStripDataFlags InlineStrip(Ar);
+			if (!InlineStrip.IsDataStrippedForServer() && !InlineStrip.IsClassDataStripped(2))
+			{
+				for (int i = 0; i < Lods.Num(); i++)
+				{
+					bool bValid = false;
+					Ar << bValid;
+					if (bValid)
+						SkipCardRepresentationData5(Ar);
+				}
+			}
+		}
+
 		guard(PostLODCode);
 
 		if (bCooked)
@@ -2808,15 +3126,25 @@ no_nav_collision:
 						Ar << HasDistanceDataField;
 						if (HasDistanceDataField)
 						{
-							FDistanceFieldVolumeData VolumeData;
-							Ar << VolumeData;
+							if (Ar.Game >= GAME_UE5_BASE)
+							{
+								SkipDistanceFieldVolumeData5(Ar);
+							}
+							else
+							{
+								FDistanceFieldVolumeData VolumeData;
+								Ar << VolumeData;
+							}
 						}
 					}
 				}
 			}
 		}
 
-		Ar << Bounds;
+		if (Ar.Game >= GAME_UE5_BASE)
+			ReadUE5BoxSphereBounds(Ar, Bounds);
+		else
+			Ar << Bounds;
 
 		// Note: bLODsShareStaticLighting field exists in all engine versions except UE4.15.
 		if (Ar.Game >= GAME_UE4(15) && Ar.Game < GAME_UE4(16)) goto no_LODShareStaticLighting;
@@ -2857,6 +3185,11 @@ no_nav_collision:
 			}
 		}
 
+		if (Ar.Game >= GAME_UE5(4))
+		{
+			FStripDataFlags PostRenderStrip(Ar);
+		}
+
 #if BORDERLANDS3
 		if (Ar.Game == GAME_Borderlands3)
 		{
@@ -2875,7 +3208,12 @@ no_nav_collision:
 		unguard;
 	} // end of FStaticMeshRenderData
 
-	if (bCooked && Ar.Game >= GAME_UE4(20))
+	if (Ar.Game == GAME_SilverPalace)
+	{
+		Ar.Seek(Ar.Tell() + 4);
+	}
+
+	if (bCooked && Ar.Game >= GAME_UE4(20) && Ar.Game < GAME_UE5_BASE)
 	{
 		guard(SerializeOccluderData);
 		// FStaticMeshOccluderData::SerializeCooked

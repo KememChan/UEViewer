@@ -186,6 +186,8 @@ public:
 		PROP_ARRAY(Sockets, PropType::UObject)
 		PROP_ARRAY(SlotGroups, "FAnimSlotGroup")
 		PROP_DROP(Notifies)			// not working with notifies in our program
+		PROP_DROP(VirtualBoneGuid)
+		PROP_DROP(AssetUserData)
 	END_PROP_TABLE
 
 	USkeleton()
@@ -346,6 +348,13 @@ public:
 		PROP_DROP(MinLod)
 		PROP_DROP(PhysicsAsset)
 		PROP_DROP(ShadowPhysicsAsset)
+		PROP_DROP(MaterialSlotRenderOrders)
+		PROP_DROP(ComponentPreSettings)
+		PROP_DROP(LODCenterPoints)
+		PROP_DROP(bEnableManualSort)
+		PROP_DROP(RenderingPhysicsAsset)
+		PROP_DROP(PostProcessAnimBlueprint)
+		PROP_DROP(AssetUserData)
 	END_PROP_TABLE
 
 	USkeletalMesh4();
@@ -719,6 +728,7 @@ public:
 		PROP_FLOAT(SequenceLength)
 		PROP_FLOAT(RateScale)
 		PROP_STRUC(RawCurveData, FRawCurveTracks)
+		PROP_DROP(bLoop)
 	END_PROP_TABLE
 
 	UAnimSequenceBase()
@@ -1001,6 +1011,10 @@ public:
 		PROP_ARRAY(AuthoredSyncMarkers, "FAnimSyncMarker")
 		PROP_ARRAY(BakedPerBoneCustomAttributeData, "FBakedCustomAttributePerBoneData")
 		PROP_STRUC(TargetFrameRate, FFrameRate)
+		PROP_DROP(BoneCompressionSettings)
+		PROP_DROP(CurveCompressionSettings)
+		PROP_DROP(VariableFrameStrippingSettings)
+		PROP_DROP(AssetUserData)
 	END_PROP_TABLE
 
 	UAnimSequence4()

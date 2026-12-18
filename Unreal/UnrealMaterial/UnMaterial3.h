@@ -912,6 +912,10 @@ public:
 		PROP_DROP(bUsedWithFluidSurfaces)	// GoW2
 		PROP_DROP(bUsedWithSplineMeshes)
 		PROP_DROP(bUsedWithInstancedStaticMeshes)
+		PROP_DROP(bUsedWithNiagaraSprites)
+		PROP_DROP(bUsedWithNiagaraRibbons)
+		PROP_DROP(bUsedWithNiagaraMeshParticles)
+		PROP_DROP(bIncludedInBaseGame)
 		// physics
 		PROP_DROP(PhysMaterialMask)
 		PROP_DROP(PhysMaterialMaskUVChannel)

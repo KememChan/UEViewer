@@ -166,6 +166,11 @@ struct FSkeletalMeshLODInfo
 		PROP_DROP(BuildSettings, "FSkeletalMeshBuildSettings")
 		PROP_DROP(ReductionSettings, "FSkeletalMeshOptimizationSettings")
 		PROP_DROP(SkinCacheUsage)
+		PROP_DROP(SectionsToPrioritize)
+		PROP_DROP(MorphTargetPositionErrorTolerance)
+		PROP_DROP(bBuildHalfEdgeBuffers)
+		PROP_DROP(bAllowMeshDeformer)
+		PROP_DROP(VertexAttributes)
 #endif
 	END_PROP_TABLE
 };
