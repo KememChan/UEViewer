@@ -3,11 +3,19 @@
 
 #include "TypeInfo.h"
 
+struct CGameProfile
+{
+	int				GameId;
+	FString			GamePath;
+	FString			AesKeyUrl;
+};
+
 struct CStartupSettings
 {
 	DECLARE_STRUCT(CStartupSettings);
 
 	FString			GamePath;
+	FString			AesKeyUrl;
 	int				GameOverride;
 
 	// enable/disable particular classes
@@ -26,8 +34,12 @@ struct CStartupSettings
 	int				PackageCompression;
 	int				Platform;
 
+	// Runtime-only per-game path/URL profiles, persisted in umodel_games.cfg
+	TArray<CGameProfile> GameProfiles;
+
 	BEGIN_PROP_TABLE
 		PROP_STRING(GamePath)
+		PROP_STRING(AesKeyUrl)
 		PROP_INT(GameOverride)
 		PROP_BOOL(UseSkeletalMesh)
 		PROP_BOOL(UseAnimation)
@@ -48,9 +60,53 @@ struct CStartupSettings
 		Reset();
 	}
 
+	CStartupSettings(const CStartupSettings& Other)
+	{
+		CopyFrom(Other);
+	}
+
+	CStartupSettings& operator=(const CStartupSettings& Other)
+	{
+		if (this != &Other)
+			CopyFrom(Other);
+		return *this;
+	}
+
 	void SetPath(const char* path);
 
 	void Reset();
+
+	void CopyFrom(const CStartupSettings& Other)
+	{
+		GamePath = Other.GamePath;
+		AesKeyUrl = Other.AesKeyUrl;
+		GameOverride = Other.GameOverride;
+		UseSkeletalMesh = Other.UseSkeletalMesh;
+		UseAnimation = Other.UseAnimation;
+		UseStaticMesh = Other.UseStaticMesh;
+		UseVertMesh = Other.UseVertMesh;
+		UseTexture = Other.UseTexture;
+		UseMorphTarget = Other.UseMorphTarget;
+		UseLightmapTexture = Other.UseLightmapTexture;
+		UseSound = Other.UseSound;
+		UseScaleForm = Other.UseScaleForm;
+		UseFaceFx = Other.UseFaceFx;
+		PackageCompression = Other.PackageCompression;
+		Platform = Other.Platform;
+		GameProfiles.Empty();
+		for (int i = 0; i < Other.GameProfiles.Num(); i++)
+		{
+			CGameProfile Profile;
+			Profile.GameId = Other.GameProfiles[i].GameId;
+			Profile.GamePath = Other.GameProfiles[i].GamePath;
+			Profile.AesKeyUrl = Other.GameProfiles[i].AesKeyUrl;
+			GameProfiles.Add(Profile);
+		}
+	}
+
+	CGameProfile* FindGameProfile(int GameId);
+	const CGameProfile* FindGameProfile(int GameId) const;
+	void SetGameProfile(int GameId, const char* GamePath, const char* AesKeyUrl);
 };
 
 enum class EExportMeshFormat : int
@@ -160,6 +216,8 @@ struct CUmodelSettings
 
 	void Save();
 	void Load();
+	void LoadGameProfiles();
+	void SaveGameProfiles();
 };
 
 extern CUmodelSettings GSettings;

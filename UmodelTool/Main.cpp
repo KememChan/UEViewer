@@ -23,6 +23,7 @@
 #include "UnThirdParty.h"
 
 #include "Exporters/Exporters.h"
+#include "GameKeys.h"
 
 #if DECLARE_VIEWER_PROPS
 #include "Mesh/SkeletalMesh.h"
@@ -727,7 +728,7 @@ static bool ParseGuidHexString(const char* s, FGuid& Out)
 	return true;
 }
 
-static bool LoadAesKeysFromJson(const char* filename, FString* OutPrimaryKey = NULL)
+bool LoadAesKeysFromJson(const char* filename, FString* OutPrimaryKey, int* OutKeyCount, int* OutDynamicCount)
 {
 	FILE* f = fopen(filename, "rb");
 	if (!f)
@@ -766,6 +767,13 @@ static bool LoadAesKeysFromJson(const char* filename, FString* OutPrimaryKey = N
 	fclose(f);
 	buffer[bytesRead] = '\0';
 
+	bool result = LoadAesKeysFromJsonText(buffer, filename, OutPrimaryKey, OutKeyCount, OutDynamicCount);
+	appFree(buffer);
+	return result;
+}
+
+bool LoadAesKeysFromJsonText(const char* buffer, const char* filename, FString* OutPrimaryKey, int* OutKeyCount, int* OutDynamicCount)
+{
 	TArray<FString> FileKeys;
 	TArray<FAesDynamicKey> FileDynamic;
 	int dynamicCount = 0;
@@ -893,7 +901,8 @@ static bool LoadAesKeysFromJson(const char* filename, FString* OutPrimaryKey = N
 	if (OutPrimaryKey && OutPrimaryKey->IsEmpty() && FileKeys.Num() > 0)
 		*OutPrimaryKey = FileKeys[0];
 	int keysLoaded = FileKeys.Num();
-	appFree(buffer);
+	if (OutKeyCount) *OutKeyCount = keysLoaded;
+	if (OutDynamicCount) *OutDynamicCount = dynamicCount;
 
 	if (keysLoaded > 0)
 	{
@@ -1436,15 +1445,26 @@ int main(int argc, const char **argv)
 
 	// apply some of GSettings
 	GForceGame = GSettings.Startup.GameOverride;	// force game fore scanning any game files
-	if (hasRootDir)
-		appSetRootDirectory(*GSettings.Startup.GamePath);
 	GForcePlatform = GSettings.Startup.Platform;
 	GForceCompMethod = GSettings.Startup.PackageCompression;
-	GSettings.Export.Apply();
-	GSettings.Save();
 #if UNREAL4
 	AutoLoadAesKeys();
+	if (!GExplicitAesKeys)
+	{
+		int KeyGame = GSettings.Startup.GameOverride;
+		const CGameProfile* Profile = (KeyGame != GAME_UNKNOWN) ? GSettings.Startup.FindGameProfile(KeyGame) : NULL;
+		if (Profile && !Profile->AesKeyUrl.IsEmpty())
+		{
+			FString Status;
+			bool bLoaded = FetchAndLoadGameAesKeys(KeyGame, *Profile->AesKeyUrl, Status);
+			appPrintf("%s%s\n", bLoaded ? "" : "WARNING: ", *Status);
+		}
+	}
 #endif
+	if (hasRootDir)
+		appSetRootDirectory(*GSettings.Startup.GamePath);
+	GSettings.Export.Apply();
+	GSettings.Save();
 
 	TArray<UnPackage*> Packages;
 	TArray<UObject*> Objects;

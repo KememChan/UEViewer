@@ -3,6 +3,9 @@
 
 #include "UmodelSettings.h"
 
+class UIFilePathEditor;
+class UITextEdit;
+
 class UIStartupDialog : public UIBaseDialog
 {
 public:
@@ -16,8 +19,15 @@ protected:
 	UICheckboxGroup*	OverrideGameGroup;
 	UICombobox*			OverrideEngineCombo;
 	UICombobox*			OverrideGameCombo;
+	UIFilePathEditor*	GamePathEditor;
+	UITextEdit*			KeyUrlEdit;
+	int					CurrentProfileGame;
 
 	void FillGameList();
+	void OnEngineChanged(UICombobox* sender, int value, const char* text);
+	void OnGameChanged(UICombobox* sender, int value, const char* text);
+	void SaveCurrentProfile();
+	void LoadProfileForGame(int GameId);
 
 	virtual void InitUI();
 };

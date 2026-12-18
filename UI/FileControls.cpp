@@ -53,13 +53,32 @@ static void InitializeOLE()
 
 UIFilePathEditor::UIFilePathEditor(FString* path)
 :	UIGroup(GROUP_HORIZONTAL_LAYOUT|GROUP_NO_BORDER)
+,	Editor(NULL)
 ,	Path(path)
+,	DlgWnd(NULL)
 ,	Title("Please select a directory:")
 {
 #if _WIN32
 	for (int i = 0; i < Path->Len(); i++)
 		if ((*Path)[i] == '/') (*Path)[i] = '\\';
 #endif
+}
+
+void UIFilePathEditor::SetPath(const char* path)
+{
+	*Path = path ? path : "";
+#if _WIN32
+	for (int i = 0; i < Path->Len(); i++)
+		if ((*Path)[i] == '/') (*Path)[i] = '\\';
+#endif
+	if (Editor)
+		Editor->SetText();
+}
+
+void UIFilePathEditor::UpdatePath()
+{
+	if (Editor)
+		Editor->GetText();
 }
 
 void UIFilePathEditor::Create(UICreateContext& ctx)

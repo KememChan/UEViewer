@@ -10,14 +10,35 @@
 
 UIStartupDialog::UIStartupDialog(CStartupSettings& settings)
 :	Opt(settings)
+,	OverrideGameGroup(NULL)
+,	OverrideEngineCombo(NULL)
+,	OverrideGameCombo(NULL)
+,	GamePathEditor(NULL)
+,	KeyUrlEdit(NULL)
+,	CurrentProfileGame(GAME_UNKNOWN)
 {}
 
 bool UIStartupDialog::Show()
 {
-	if (!ShowModal("UE Viewer Startup Options", 500, -1))
+	// Restore remembered path/URL for the initially selected game before creating controls.
+	if (Opt.GameOverride != GAME_UNKNOWN)
+	{
+		const CGameProfile* Profile = Opt.FindGameProfile(Opt.GameOverride);
+		if (Profile)
+		{
+			if (!Profile->GamePath.IsEmpty())
+				Opt.GamePath = Profile->GamePath;
+			Opt.AesKeyUrl = Profile->AesKeyUrl;
+		}
+	}
+	CurrentProfileGame = Opt.GameOverride;
+
+	if (!ShowModal("UE Viewer Startup Options", 540, -1))
 		return false;
 
 	// process some options
+	if (GamePathEditor) GamePathEditor->UpdatePath();
+	if (KeyUrlEdit) KeyUrlEdit->GetText();
 
 	// GameOverride
 	int selectedGame = OverrideGameCombo->GetSelectionIndex();
@@ -27,10 +48,57 @@ bool UIStartupDialog::Show()
 	}
 	else
 	{
-		Opt.GameOverride = OverrideGameCombo->GetSelectionValue();
+		int selectedValue = OverrideGameCombo->GetSelectionValue();
+		Opt.GameOverride = selectedValue;
+		Opt.SetGameProfile(selectedValue, *Opt.GamePath, *Opt.AesKeyUrl);
 	}
 
 	return true;
+}
+
+void UIStartupDialog::OnEngineChanged(UICombobox* sender, int value, const char* text)
+{
+	SaveCurrentProfile();
+	FillGameList();
+	LoadProfileForGame(OverrideGameCombo->GetSelectionValue());
+}
+
+void UIStartupDialog::OnGameChanged(UICombobox* sender, int value, const char* text)
+{
+	SaveCurrentProfile();
+	LoadProfileForGame(value);
+}
+
+void UIStartupDialog::SaveCurrentProfile()
+{
+	if (GamePathEditor) GamePathEditor->UpdatePath();
+	if (KeyUrlEdit) KeyUrlEdit->GetText();
+	if (CurrentProfileGame != GAME_UNKNOWN)
+		Opt.SetGameProfile(CurrentProfileGame, *Opt.GamePath, *Opt.AesKeyUrl);
+}
+
+void UIStartupDialog::LoadProfileForGame(int GameId)
+{
+	CurrentProfileGame = GameId;
+	if (GameId == GAME_UNKNOWN)
+		return;
+
+	const CGameProfile* Profile = Opt.FindGameProfile(GameId);
+	if (Profile)
+	{
+		Opt.GamePath = Profile->GamePath;
+		Opt.AesKeyUrl = Profile->AesKeyUrl;
+	}
+	else
+	{
+		// Keep the current path as a useful starting point, but do not carry
+		// another game's key URL into this profile.
+		Opt.AesKeyUrl.Empty();
+	}
+	if (GamePathEditor)
+		GamePathEditor->SetPath(*Opt.GamePath);
+	if (KeyUrlEdit)
+		KeyUrlEdit->SetText();
 }
 
 void UIStartupDialog::InitUI()
@@ -41,6 +109,7 @@ void UIStartupDialog::InitUI()
 	[
 		NewControl(UILabel, "Path to game files:")
 		+ NewControl(UIFilePathEditor, &Opt.GamePath)
+			.Expose(GamePathEditor)
 		//!! could check file extensions in target directory and at least
 		//!! set "engine" part of "game override", if it is not set yet
 	];
@@ -53,10 +122,20 @@ void UIStartupDialog::InitUI()
 		[
 			NewControl(UICombobox)
 			.Expose(OverrideEngineCombo)
-			.SetCallback(BIND_MEMBER(&UIStartupDialog::FillGameList, this))
+			.SetCallback(BIND_MEMBER(&UIStartupDialog::OnEngineChanged, this))
 			.SetWidth(EncodeWidth(0.4f))
 			+ NewControl(UICombobox, &Opt.GameOverride)
 			.Expose(OverrideGameCombo)
+			.SetCallback(BIND_MEMBER(&UIStartupDialog::OnGameChanged, this))
+		]
+		+ NewControl(UIGroup, GROUP_HORIZONTAL_LAYOUT|GROUP_NO_BORDER)
+		[
+			NewControl(UILabel, "AES key JSON URL:")
+				.SetAutoSize()
+				.SetY(4)
+			+ NewControl(UITextEdit, &Opt.AesKeyUrl)
+				.Expose(KeyUrlEdit)
+				.SetWidth(EncodeWidth(1.0f))
 		]
 		+ NewControl(UIGroup, GROUP_HORIZONTAL_LAYOUT|GROUP_NO_BORDER)
 		[

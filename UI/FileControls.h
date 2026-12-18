@@ -12,6 +12,9 @@ class UIFilePathEditor : public UIGroup
 public:
 	UIFilePathEditor(FString* path);
 
+	void SetPath(const char* path);
+	void UpdatePath();
+
 	FORCEINLINE UIFilePathEditor& SetTitle(const char* InTitle)
 	{
 		Title = InTitle;

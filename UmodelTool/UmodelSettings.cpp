@@ -9,6 +9,7 @@
 #endif
 
 #define CONFIG_FILE			"umodel.cfg"
+#define GAME_PROFILES_FILE	"umodel_games.cfg"
 #define EXPORT_DIRECTORY	"UmodelExport"
 #define SAVE_DIRECTORY		"UmodelSaved"
 
@@ -92,10 +93,51 @@ void CStartupSettings::SetPath(const char* path)
 	SetPathOption(GamePath, path, true);
 }
 
+CGameProfile* CStartupSettings::FindGameProfile(int GameId)
+{
+	if (GameId == GAME_UNKNOWN) return NULL;
+	for (int i = 0; i < GameProfiles.Num(); i++)
+	{
+		if (GameProfiles[i].GameId == GameId)
+			return &GameProfiles[i];
+	}
+	return NULL;
+}
+
+const CGameProfile* CStartupSettings::FindGameProfile(int GameId) const
+{
+	if (GameId == GAME_UNKNOWN) return NULL;
+	for (int i = 0; i < GameProfiles.Num(); i++)
+	{
+		if (GameProfiles[i].GameId == GameId)
+			return &GameProfiles[i];
+	}
+	return NULL;
+}
+
+void CStartupSettings::SetGameProfile(int GameId, const char* InGamePath, const char* InAesKeyUrl)
+{
+	if (GameId == GAME_UNKNOWN) return;
+	CGameProfile* Profile = FindGameProfile(GameId);
+	if (!Profile)
+	{
+		CGameProfile NewProfile;
+		NewProfile.GameId = GameId;
+		NewProfile.GamePath.Empty();
+		NewProfile.AesKeyUrl.Empty();
+		GameProfiles.Add(NewProfile);
+		Profile = &GameProfiles[GameProfiles.Num() - 1];
+	}
+	Profile->GamePath = InGamePath ? InGamePath : "";
+	Profile->AesKeyUrl = InAesKeyUrl ? InAesKeyUrl : "";
+}
+
 void CStartupSettings::Reset()
 {
 	GameOverride = GAME_UNKNOWN;
 	SetPath("");
+	AesKeyUrl.Empty();
+	GameProfiles.Empty();
 
 	UseSkeletalMesh = true;
 	UseAnimation = true;
@@ -181,7 +223,7 @@ static void RegisterClasses()
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* hModule, char* lpFilename, unsigned long nSize);
 #endif
 
-static FString GetConfigFilePath()
+static FString GetConfigFilePath(const char* filename = CONFIG_FILE)
 {
 #if _WIN32
 	char exePath[512];
@@ -193,14 +235,14 @@ static FString GetConfigFilePath()
 		{
 			*s = '\0';
 			char cfgPath[512];
-			appSprintf(ARRAY_ARG(cfgPath), "%s/%s", exePath, CONFIG_FILE);
+			appSprintf(ARRAY_ARG(cfgPath), "%s/%s", exePath, filename);
 			appNormalizeFilename(cfgPath);
 			return FString(cfgPath);
 		}
 	}
 #endif
 	FString ConfigFile;
-	SetPathOption(ConfigFile, CONFIG_FILE);
+	SetPathOption(ConfigFile, filename);
 	return ConfigFile;
 }
 
@@ -231,6 +273,8 @@ void CUmodelSettings::Save()
 
 	delete Ar;
 
+	SaveGameProfiles();
+
 	unguard;
 }
 
@@ -251,24 +295,117 @@ void CUmodelSettings::Load()
 		SetPathOption(FallbackConfigFile, CONFIG_FILE);
 		if (FallbackConfigFile != ConfigFile)
 		{
-			Ar = new FFileReader(*FallbackConfigFile, EFileArchiveOptions::NoOpenError);
+			FArchive* FallbackAr = new FFileReader(*FallbackConfigFile, EFileArchiveOptions::NoOpenError);
+			if (FallbackAr && FallbackAr->IsOpen())
+			{
+				Ar = FallbackAr;
+				ConfigFile = FallbackConfigFile;
+			}
+			else
+			{
+				if (FallbackAr) delete FallbackAr;
+			}
 		}
-		if (!Ar || !Ar->IsOpen())
-		{
-			if (Ar) delete Ar;
-			return;
-		}
-		ConfigFile = FallbackConfigFile;
 	}
 
-	const CTypeInfo* TypeInfo = CUmodelSettings::StaticGetTypeinfo();
-	if (!TypeInfo->LoadProps(this, *Ar))
+	if (Ar)
 	{
-		appPrintf("There's an error in %s, ignoring configuration file\n", *ConfigFile);
-		Reset();
+		const CTypeInfo* TypeInfo = CUmodelSettings::StaticGetTypeinfo();
+		if (!TypeInfo->LoadProps(this, *Ar))
+		{
+			appPrintf("There's an error in %s, ignoring configuration file\n", *ConfigFile);
+			Reset();
+		}
+
+		delete Ar;
 	}
 
-	delete Ar;
+	LoadGameProfiles();
+
+	unguard;
+}
+
+void CUmodelSettings::LoadGameProfiles()
+{
+	guard(CUmodelSettings::LoadGameProfiles);
+
+	Startup.GameProfiles.Empty();
+
+	FString ProfilesFile = GetConfigFilePath(GAME_PROFILES_FILE);
+	FILE* f = fopen(*ProfilesFile, "rb");
+	if (!f)
+	{
+		// Fallback to current directory, matching CUmodelSettings::Load behavior.
+		FString FallbackFile;
+		SetPathOption(FallbackFile, GAME_PROFILES_FILE);
+		if (FallbackFile != ProfilesFile)
+			f = fopen(*FallbackFile, "rb");
+	}
+	if (!f) return;
+
+	char line[4096];
+	int currentGame = GAME_UNKNOWN;
+	FString currentPath;
+	FString currentUrl;
+
+	auto Commit = [&]()
+	{
+		if (currentGame != GAME_UNKNOWN)
+			Startup.SetGameProfile(currentGame, *currentPath, *currentUrl);
+		currentGame = GAME_UNKNOWN;
+		currentPath.Empty();
+		currentUrl.Empty();
+	};
+
+	while (fgets(line, sizeof(line), f))
+	{
+		int len = (int)strlen(line);
+		while (len > 0 && (line[len-1] == '\r' || line[len-1] == '\n'))
+			line[--len] = 0;
+		if (!len || line[0] == '#') continue;
+		if (!strnicmp(line, "GameId=", 7))
+		{
+			Commit();
+			currentGame = atoi(line + 7);
+		}
+		else if (!strnicmp(line, "GamePath=", 9))
+		{
+			currentPath = line + 9;
+		}
+		else if (!strnicmp(line, "AesKeyUrl=", 10))
+		{
+			currentUrl = line + 10;
+		}
+	}
+	Commit();
+	fclose(f);
+
+	unguard;
+}
+
+void CUmodelSettings::SaveGameProfiles()
+{
+	guard(CUmodelSettings::SaveGameProfiles);
+
+	FString ProfilesFile = GetConfigFilePath(GAME_PROFILES_FILE);
+	FILE* f = fopen(*ProfilesFile, "wb");
+	if (!f)
+	{
+		FString FallbackFile;
+		SetPathOption(FallbackFile, GAME_PROFILES_FILE);
+		f = fopen(*FallbackFile, "wb");
+	}
+	if (!f) return;
+
+	fprintf(f, "# Per-game UE Viewer settings\n");
+	for (int i = 0; i < Startup.GameProfiles.Num(); i++)
+	{
+		const CGameProfile& Profile = Startup.GameProfiles[i];
+		if (Profile.GameId == GAME_UNKNOWN) continue;
+		fprintf(f, "GameId=%d\nGamePath=%s\nAesKeyUrl=%s\n",
+			Profile.GameId, *Profile.GamePath, *Profile.AesKeyUrl);
+	}
+	fclose(f);
 
 	unguard;
 }

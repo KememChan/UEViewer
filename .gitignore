@@ -24,6 +24,7 @@ UmodelSaved/
 Screenshots/
 notify.log
 umodel.cfg
+umodel_games.cfg
 
 # Visual Studio files
 **/.vs/*
@@ -60,6 +61,7 @@ dist_64/
 # Local game keys and libraries
 oo2core*.dll
 keys.json
+keys_cache/
 libs/acl/source/
 qingxiao_files.txt
 
