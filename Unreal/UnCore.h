@@ -1401,6 +1401,19 @@ struct FTransform
 
 	friend FArchive& operator<<(FArchive &Ar, FTransform &T)
 	{
+		if (Ar.Game >= GAME_UE5_BASE && Ar.ArVerUE5 >= 1004 /* LARGE_WORLD_COORDINATES */)
+		{
+			// UE5 LWC: FQuat and FVector components are serialized as doubles
+			double R[4], Tr[3], S[3];
+			Ar.Serialize(R, sizeof(R));
+			Ar.Serialize(Tr, sizeof(Tr));
+			Ar.Serialize(S, sizeof(S));
+			T.Rotation.X = (float)R[0]; T.Rotation.Y = (float)R[1];
+			T.Rotation.Z = (float)R[2]; T.Rotation.W = (float)R[3];
+			T.Translation.X = (float)Tr[0]; T.Translation.Y = (float)Tr[1]; T.Translation.Z = (float)Tr[2];
+			T.Scale3D.X = (float)S[0]; T.Scale3D.Y = (float)S[1]; T.Scale3D.Z = (float)S[2];
+			return Ar;
+		}
 		return Ar << T.Rotation << T.Translation << T.Scale3D;
 	}
 };
@@ -1487,7 +1500,6 @@ SIMPLE_TYPE(FCoords,  float)
 SIMPLE_TYPE(FIntPoint,  int)
 SIMPLE_TYPE(FIntVector, int)
 SIMPLE_TYPE(FVector2D,  float)
-SIMPLE_TYPE(FTransform, float)
 
 #endif // UNREAL4
 

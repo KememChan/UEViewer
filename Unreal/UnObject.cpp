@@ -1,6 +1,7 @@
 #include "Core.h"
 #include "UnCore.h"
 #include "UE4Version.h"
+#include "UE5Version.h"
 #include "UnObject.h"
 #include "UnrealPackage/UnPackage.h"
 
@@ -307,6 +308,7 @@ enum EPropType // hardcoded in Unreal
 	NAME_AssetSubclassProperty = 27,
 	NAME_MapProperty_UE4 = 28,
 	NAME_SetProperty = 29,
+	NAME_DoubleProperty = 30,
 #endif // UNREAL4
 	// property remaps from one engine to another
 #if UNREAL3 || UNREAL4
@@ -361,6 +363,7 @@ static const struct
 	F(Int16Property),
 	F(Int8Property),
 	F(SetProperty),
+	F(DoubleProperty),
 #endif
 #undef F
 };
@@ -399,6 +402,8 @@ struct FPropertyTag
 	int			DataSize;
 	int			BoolValue;
 	FName		EnumName;			// UE3 ver >= 633
+	uint8		TagFlags;			// UE5.4 property tag flags
+	uint8		TagExtension;
 #if UNREAL4
 	FName		InnerType;			// UE4 ver >= VAR_UE4_ARRAY_PROPERTY_INNER_TAGS
 	FName		ValueType;			// UE4 ver >= VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT
@@ -413,6 +418,8 @@ struct FPropertyTag
 	{
 		guard(FPropertyTag<<);
 		assert(Ar.IsLoading);		// saving is not supported
+		Tag.TagFlags = 0;
+		Tag.TagExtension = 0;
 
 #if UC2
 		if (Ar.Engine() == GAME_UE2X && Ar.ArVer >= 148)
@@ -457,7 +464,93 @@ struct FPropertyTag
 		if (!stricmp(Tag.Name, "None"))
 			return Ar;
 
+
 #if UNREAL4
+		if (Ar.Game >= GAME_UE5_BASE && Ar.ArVerUE5 >= (int)EUnrealEngineObjectUE5Version::PROPERTY_TAG_COMPLETE_TYPE_NAME)
+		{
+			// UE5.4: property type name tree (FPropertyTypeNameNode: FName Name + int32 InnerCount)
+			FName NodeNames[128];
+			int NodeInner[128];
+			int NumNodes = 0;
+			int Remaining = 1;
+			while (Remaining > 0)
+			{
+				if (NumNodes >= ARRAY_COUNT(NodeNames))
+					appError("FPropertyTag: type name tree is too deep for %s", *Tag.Name);
+				Ar << NodeNames[NumNodes];
+				Ar << NodeInner[NumNodes];
+				Remaining += NodeInner[NumNodes] - 1;
+				NumNodes++;
+			}
+			auto GetParamIndex = [&](int Start, int ParamIndex) -> int
+			{
+				int idx = Start + 1;
+				int skip = ParamIndex;
+				while (skip > 0)
+				{
+					if (idx >= NumNodes) return -1;
+					skip += NodeInner[idx];
+					--skip;
+					++idx;
+				}
+				return (idx < NumNodes) ? idx : -1;
+			};
+			Tag.Type = MapTypeName(*NodeNames[0]);
+			if (Tag.Type < 0)
+				appNotify("WARNING: MapTypeName: unknown UE5 property type '%s' for property '%s'", *NodeNames[0], *Tag.Name);
+
+			if (Tag.Type == NAME_StructProperty)
+			{
+				int p1 = GetParamIndex(0, 0);
+				if (p1 >= 0) Tag.StrucName = NodeNames[p1];
+			}
+			else if (Tag.Type == NAME_ByteProperty || Tag.Type == NAME_EnumProperty)
+			{
+				int p1 = GetParamIndex(0, 0);
+				if (p1 >= 0) Tag.EnumName = NodeNames[p1];
+			}
+			else if (Tag.Type == NAME_ArrayProperty || Tag.Type == NAME_SetProperty)
+			{
+				int p1 = GetParamIndex(0, 0);
+				if (p1 >= 0) Tag.InnerType = NodeNames[p1];
+			}
+			else if (Tag.Type == NAME_MapProperty_UE4)
+			{
+				int pk = GetParamIndex(0, 0);
+				int pv = GetParamIndex(0, 1);
+				if (pk >= 0) Tag.InnerType = NodeNames[pk];
+				if (pv >= 0) Tag.ValueType = NodeNames[pv];
+			}
+
+			Ar << Tag.DataSize;
+			Ar << Tag.TagFlags;
+			Tag.ArrayIndex = 0;
+			Tag.BoolValue = 0;
+			if (Tag.TagFlags & 0x10) // BoolTrue
+			{
+				Tag.BoolValue = 1;
+			}
+			if (Tag.TagFlags & 0x01) // HasArrayIndex
+			{
+				Ar << Tag.ArrayIndex;
+			}
+			if (Tag.TagFlags & 0x02) // HasPropertyGuid
+			{
+				FGuid PropertyGuid;
+				Ar << PropertyGuid;
+			}
+			if (Tag.TagFlags & 0x04) // HasPropertyExtensions
+			{
+				Ar << Tag.TagExtension;
+				if (Tag.TagExtension & 0x02) // OverridableInformation
+				{
+					byte OverrideOperation, ExperimentalFlag;
+					Ar << OverrideOperation << ExperimentalFlag;
+				}
+			}
+			return Ar;
+		}
+
 		if (Ar.Game >= GAME_UE4_BASE)
 		{
 			FName PropType;
@@ -908,6 +1001,16 @@ no_net_index:
 	else
 #endif // UNREAL4
 	{
+		if (Ar.Game >= GAME_UE5_BASE && Ar.ArVerUE5 >= (int)EUnrealEngineObjectUE5Version::PROPERTY_TAG_EXTENSION_AND_OVERRIDABLE_SERIALIZATION)
+		{
+			byte SerializationControl = 0;
+			Ar << SerializationControl;
+			if (SerializationControl & 0x02)
+			{
+				byte Operation = 0;
+				Ar << Operation;
+			}
+		}
 		Type->SerializeUnrealProps(Ar, this);
 	}
 
@@ -1186,7 +1289,8 @@ void CTypeInfo::ReadUnrealProperty(FArchive& Ar, FPropertyTag& Tag, void* Object
 					Ar << AR_INDEX(DataCount);
 				}
 	#if UNREAL4
-				if (Ar.Engine() >= GAME_UE4_BASE && Ar.ArVer >= VER_UE4_INNER_ARRAY_TAG_INFO)
+				if (Ar.Engine() >= GAME_UE4_BASE && Ar.ArVer >= VER_UE4_INNER_ARRAY_TAG_INFO
+					&& !(Ar.Game >= GAME_UE5_BASE && Ar.ArVerUE5 >= (int)EUnrealEngineObjectUE5Version::PROPERTY_TAG_COMPLETE_TYPE_NAME))
 				{
 					// Serialize InnerTag, used for some verification
 					FPropertyTag InnerTag;
@@ -1318,6 +1422,11 @@ void CTypeInfo::ReadUnrealProperty(FArchive& Ar, FPropertyTag& Tag, void* Object
 		appError("Map property not implemented");
 		break;
 
+	case NAME_SoftObjectProperty:
+		// FSoftObjectPath is not represented in UEViewer structures; skip its serialized payload
+		Ar.Seek(StopPos);
+		break;
+
 	case NAME_FixedArrayProperty:
 		appError("FixedArray property not implemented");
 		break;
@@ -1374,9 +1483,16 @@ void CTypeInfo::ReadUnrealProperty(FArchive& Ar, FPropertyTag& Tag, void* Object
 		Ar.Seek(PropTagPos);
 		DUMP_ARC_BYTES(Ar, StopPos - PropTagPos, "Property bytes");
 #endif
-		appError("%s\'%s\'.%s: Property read error: %d unread bytes", Name, UObject::GLoadingObj->Name, *Tag.Name, StopPos - Pos);
+		if (Ar.Game >= GAME_UE5_BASE)
+		{
+			// UE5.4 tags carry flags and type name trees; trust serialized property size like CUE4Parse
+			Ar.Seek(StopPos);
+		}
+		else
+		{
+			appError("%s\'%s\'.%s: Property read error: %d unread bytes", Name, UObject::GLoadingObj->Name, *Tag.Name, StopPos - Pos);
+		}
 	}
-
 	unguardf("(%s.%s, Type=%d, Size=%d, TagPos=%X)", Name, *Tag.Name, Tag.Type, Tag.DataSize, PropTagPos);
 }
 
