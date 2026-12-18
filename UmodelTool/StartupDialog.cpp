@@ -37,8 +37,6 @@ bool UIStartupDialog::Show()
 		return false;
 
 	// process some options
-	if (GamePathEditor) GamePathEditor->UpdatePath();
-	if (KeyUrlEdit) KeyUrlEdit->GetText();
 
 	// GameOverride
 	int selectedGame = OverrideGameCombo->GetSelectionIndex();
@@ -58,26 +56,47 @@ bool UIStartupDialog::Show()
 
 void UIStartupDialog::OnEngineChanged(UICombobox* sender, int value, const char* text)
 {
+	SyncCurrentControls();
+	bool bKeepCurrentUrl = true;
+	if (CurrentProfileGame != GAME_UNKNOWN)
+	{
+		const CGameProfile* OldProfile = Opt.FindGameProfile(CurrentProfileGame);
+		if (OldProfile && !OldProfile->AesKeyUrl.IsEmpty() && OldProfile->AesKeyUrl == Opt.AesKeyUrl)
+			bKeepCurrentUrl = false;
+	}
 	SaveCurrentProfile();
 	FillGameList();
-	LoadProfileForGame(OverrideGameCombo->GetSelectionValue());
+	LoadProfileForGame(OverrideGameCombo->GetSelectionValue(), bKeepCurrentUrl);
 }
 
 void UIStartupDialog::OnGameChanged(UICombobox* sender, int value, const char* text)
 {
+	SyncCurrentControls();
+	bool bKeepCurrentUrl = true;
+	if (CurrentProfileGame != GAME_UNKNOWN)
+	{
+		const CGameProfile* OldProfile = Opt.FindGameProfile(CurrentProfileGame);
+		if (OldProfile && !OldProfile->AesKeyUrl.IsEmpty() && OldProfile->AesKeyUrl == Opt.AesKeyUrl)
+			bKeepCurrentUrl = false;
+	}
 	SaveCurrentProfile();
-	LoadProfileForGame(value);
+	LoadProfileForGame(value, bKeepCurrentUrl);
+}
+
+void UIStartupDialog::SyncCurrentControls()
+{
+	if (GamePathEditor) GamePathEditor->UpdatePath();
+	if (KeyUrlEdit) KeyUrlEdit->GetText();
 }
 
 void UIStartupDialog::SaveCurrentProfile()
 {
-	if (GamePathEditor) GamePathEditor->UpdatePath();
-	if (KeyUrlEdit) KeyUrlEdit->GetText();
+	SyncCurrentControls();
 	if (CurrentProfileGame != GAME_UNKNOWN)
 		Opt.SetGameProfile(CurrentProfileGame, *Opt.GamePath, *Opt.AesKeyUrl);
 }
 
-void UIStartupDialog::LoadProfileForGame(int GameId)
+void UIStartupDialog::LoadProfileForGame(int GameId, bool bKeepCurrentUrl)
 {
 	CurrentProfileGame = GameId;
 	if (GameId == GAME_UNKNOWN)
@@ -89,16 +108,22 @@ void UIStartupDialog::LoadProfileForGame(int GameId)
 		Opt.GamePath = Profile->GamePath;
 		Opt.AesKeyUrl = Profile->AesKeyUrl;
 	}
-	else
+	else if (!bKeepCurrentUrl)
 	{
-		// Keep the current path as a useful starting point, but do not carry
-		// another game's key URL into this profile.
+		// Do not carry another game's saved key URL into this profile.
 		Opt.AesKeyUrl.Empty();
 	}
 	if (GamePathEditor)
 		GamePathEditor->SetPath(*Opt.GamePath);
 	if (KeyUrlEdit)
 		KeyUrlEdit->SetText();
+}
+
+bool UIStartupDialog::CanCloseDialog(bool cancel)
+{
+	if (!cancel)
+		SyncCurrentControls();
+	return true;
 }
 
 void UIStartupDialog::InitUI()

@@ -26,9 +26,11 @@ protected:
 	void FillGameList();
 	void OnEngineChanged(UICombobox* sender, int value, const char* text);
 	void OnGameChanged(UICombobox* sender, int value, const char* text);
+	void SyncCurrentControls();
 	void SaveCurrentProfile();
-	void LoadProfileForGame(int GameId);
+	void LoadProfileForGame(int GameId, bool bKeepCurrentUrl);
 
+	virtual bool CanCloseDialog(bool cancel) override;
 	virtual void InitUI();
 };
 
