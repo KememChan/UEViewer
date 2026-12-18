@@ -985,7 +985,7 @@ void UnPackage::LoadNameTableZen(const byte* Data, int DataSize, int& OutConsume
 		FStaticString<MAX_FNAME_LEN> NameStr;
 		if (bUtf16)
 		{
-			if ((Data - Start) & 1) Data++;
+			// Zen name batches pack UTF-16 strings without alignment padding.
 			if (Data + Len * 2 > End) appError("Package %s: truncated UTF-16 name", *GetFilename());
 			char temp[MAX_FNAME_LEN + 1];
 			int n = 0;

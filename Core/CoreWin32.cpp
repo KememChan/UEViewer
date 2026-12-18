@@ -489,8 +489,8 @@ void appInitPlatform()
 	// To catch such exceptions, hook abort() function.
 	signal(SIGABRT, AbortHandler);
 #endif // VSTUDIO_INTEGRATION
-	// Increase standard 512 open file limit. Note: it seems it can't be increased more than 2048 (stackoverflow says).
-	//_setmaxstdio(1024);
+	// Increase standard 512 open file limit for games with many IoStore containers.
+	_setmaxstdio(2048);
 }
 
 void appCopyTextToClipboard(const char* text)

@@ -2610,12 +2610,16 @@ struct FStaticMeshLODModel4
 					WireframeIndexBuffer
 					AdjacencyIndexBuffer
 				*/
-				Ar.Seek(Ar.Tell() + 4*4 + 2*4 + 2*4 + 6*(2*4));
+				Ar.Seek(Ar.Tell() + 4*4 + 2*4 + 2*4 + 5*(2*4));
+				if (Ar.Game < GAME_UE5(4))
+					Ar.Seek(Ar.Tell() + 2*4); // AdjacencyIndexBuffer metadata
+				if (Ar.Game == GAME_SilverPalace || Ar.Game >= GAME_UE5(6))
+					Ar.Seek(Ar.Tell() + 6*4); // FStaticMeshRayTracingData RawDataHeader
 			}
+			// FStaticMeshBuffersSize
+			uint32 SerializedBuffersSize, DepthOnlyIBSize, ReversedIBsSize;
+			Ar << SerializedBuffersSize << DepthOnlyIBSize << ReversedIBsSize;
 		}
-		// FStaticMeshBuffersSize
-		uint32 SerializedBuffersSize, DepthOnlyIBSize, ReversedIBsSize;
-		Ar << SerializedBuffersSize << DepthOnlyIBSize << ReversedIBsSize;
 
 		unguard;
 	}

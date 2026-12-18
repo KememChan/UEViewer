@@ -252,6 +252,23 @@ static void CallExportSkeletalMesh(const CSkeletalMesh* Mesh)
 		ExportPsk(Mesh);
 		break;
 	case EExportMeshFormat::gltf:
+#if UNREAL4 && (RENDERING || HAS_UI)
+		// In command-line export, use the skeleton's anim set when compatible
+		// animation packages were loaded alongside the mesh (e.g. with -anim=).
+		if (!Mesh->Anim && !GApplication.GuiShown && Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("SkeletalMesh4"))
+		{
+			const USkeletalMesh4* OriginalMesh = static_cast<const USkeletalMesh4*>(Mesh->OriginalMesh);
+			const CAnimSet* SkeletonAnim = OriginalMesh->Skeleton ? OriginalMesh->Skeleton->ConvertedAnim : NULL;
+			if (SkeletonAnim && SkeletonAnim->Sequences.Num())
+			{
+				CSkeletalMesh* MutableMesh = const_cast<CSkeletalMesh*>(Mesh);
+				MutableMesh->Anim = SkeletonAnim;
+				ExportSkeletalMeshGLTF(Mesh);
+				MutableMesh->Anim = NULL;
+				break;
+			}
+		}
+#endif
 		ExportSkeletalMeshGLTF(Mesh);
 		break;
 	case EExportMeshFormat::md5:
@@ -285,7 +302,8 @@ static void CallExportAnimation(const CAnimSet* Anim)
 		ExportPsa(Anim);
 		break;
 	case EExportMeshFormat::gltf:
-		appPrintf("ERROR: glTF animation could be exported from mesh viewer only.\n");
+		if (Anim && Anim->Sequences.Num())
+			appPrintf("ERROR: glTF animation could be exported from mesh viewer only.\n");
 		break;
 	case EExportMeshFormat::md5:
 		ExportMd5Anim(Anim);
@@ -1225,7 +1243,7 @@ int main(int argc, const char **argv)
 #endif
 			OPT_BOOL ("uncook",  GSettings.Export.SaveUncooked)
 			OPT_BOOL ("groups",  GSettings.Export.SaveGroups)
-			OPT_BOOL ("lods",    GExportLods)
+			OPT_BOOL ("lods",    GSettings.Export.ExportMeshLods)
 			OPT_BOOL ("uc",      GExportScripts)
 			// disable classes
 			OPT_NBOOL("nomesh",  GSettings.Startup.UseSkeletalMesh)
@@ -1258,6 +1276,7 @@ int main(int argc, const char **argv)
 		if (!stricmp(opt, "psk"))
 		{
 			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::psk;
+			continue;
 		}
 		if (!stricmp(opt, "png"))
 		{
@@ -1659,6 +1678,31 @@ int main(int argc, const char **argv)
 
 #if PROFILE
 	appPrintProfiler();
+#endif
+
+#if UNREAL4
+	// UE4 animations are attached to the skeleton/mesh for glTF export. Avoid
+	// reporting them as unsupported standalone objects when a mesh is selected.
+	if (mainCmd == CMD_Export && GSettings.Export.SkeletalMeshFormat == EExportMeshFormat::gltf)
+	{
+		bool hasSkeletalMesh = false;
+		for (UObject* Obj : Objects)
+		{
+			if (Obj->IsA("SkeletalMesh4"))
+			{
+				hasSkeletalMesh = true;
+				break;
+			}
+		}
+		if (hasSkeletalMesh)
+		{
+			for (int i = Objects.Num() - 1; i >= 0; i--)
+			{
+				if (Objects[i]->IsA("AnimSequence4"))
+					Objects.RemoveAt(i);
+			}
+		}
+	}
 #endif
 
 	if (mainCmd == CMD_Export)
