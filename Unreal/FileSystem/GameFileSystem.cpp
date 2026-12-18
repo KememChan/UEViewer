@@ -350,6 +350,92 @@ int RegisterGameFolder(const char* FolderName)
 
 //!! add define USE_VFS = SUPPORT_ANDROID || UNREAL4, perhaps || SUPPORT_IOS
 
+static bool SpPathExists(const char* Path);
+
+static bool EnsureGlobalContainerLoaded(const char* UtocPath)
+{
+	static bool bGlobalLoaded = false;
+	if (bGlobalLoaded) return true;
+	char dir[MAX_PACKAGE_PATH];
+	appStrncpyz(dir, UtocPath, ARRAY_COUNT(dir));
+	for (char* p = dir; *p; p++)
+		if (*p == '\\') *p = '/';
+	char* slash = strrchr(dir, '/');
+	if (slash) *slash = 0;
+	else dir[0] = 0;
+	for (int level = 0; level < 8 && dir[0]; level++)
+	{
+		char tryPath[MAX_PACKAGE_PATH];
+		appSprintf(ARRAY_ARG(tryPath), "%s/global.utoc", dir);
+		if (SpPathExists(tryPath))
+		{
+			if (FIOStoreFileSystem::LoadGlobalContainer(tryPath))
+			{
+				bGlobalLoaded = true;
+				return true;
+			}
+		}
+		appSprintf(ARRAY_ARG(tryPath), "%s/Content/Paks/global.utoc", dir);
+		if (SpPathExists(tryPath))
+		{
+			if (FIOStoreFileSystem::LoadGlobalContainer(tryPath))
+			{
+				bGlobalLoaded = true;
+				return true;
+			}
+		}
+		slash = strrchr(dir, '/');
+		if (!slash) break;
+		if (slash == dir + 2 && dir[1] == ':') break;
+		*slash = 0;
+	}
+	return false;
+}
+
+static void MountIoStoreContainer(const char* UtocPath, const FString& PakEncryptionKey)
+{
+	if (!SpPathExists(UtocPath)) return;
+	guard(TokArchive);
+	if (!EnsureGlobalContainerLoaded(UtocPath))
+	{
+		static bool bWarned = false;
+		if (!bWarned)
+		{
+			bWarned = true;
+			appPrintf("WARNING: unable to locate global.utoc for IoStore containers\n");
+		}
+	}
+	FIOStoreFileSystem* iosVfs = new FIOStoreFileSystem(UtocPath);
+	iosVfs->PakEncryptionKey = PakEncryptionKey;
+	FArchive* tocReader = new FFileReader(UtocPath);
+	if (!tocReader->IsOpen())
+	{
+		delete iosVfs;
+		delete tocReader;
+		return;
+	}
+	tocReader->Game = GAME_UE4_BASE;
+	FString error;
+	if (!iosVfs->AttachReader(tocReader, error))
+	{
+		if (error.Len())
+			appPrintf("%s\n", *error);
+		delete iosVfs;
+		delete tocReader;
+	}
+	unguard;
+}
+
+static void TryMountCompanionUtoc(const char* FullName, const char* ext, const FString& PakEncryptionKey)
+{
+	char Path[MAX_PACKAGE_PATH];
+	appStrncpyz(Path, FullName, ARRAY_COUNT(Path));
+	char* PathExt = Path + (ext - FullName);
+	strcpy(PathExt, "utoc");
+	if (SpPathExists(Path))
+		MountIoStoreContainer(Path, PakEncryptionKey);
+}
+
 static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 {
 	guard(RegisterGameFile);
@@ -386,9 +472,9 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 		vfs = PakVfs;
 		GIsUE4Pak = true; // ignore non-UE4 extensions for speedup file registration
 	}
-	else if (!stricmp(ext, "utok") || !stricmp(ext, "ucas"))
+	else if (!stricmp(ext, "utoc") || !stricmp(ext, "ucas"))
 	{
-		// Processed with .pak file, so ignore these files
+		// Processed explicitly or together with .pak file
 	}
 #endif // UNREAL4
 
@@ -416,6 +502,11 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 			}
 			delete vfs;
 			delete reader;
+			if (!stricmp(ext, "pak"))
+			{
+				// Still try companion .utoc even if .pak is corrupt/unreadable
+				TryMountCompanionUtoc(FullName, ext, FString());
+			}
 			return;
 		}
 #if UNREAL4
@@ -424,53 +515,8 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 			// Get the pak's encryption key, which is only assigned after vfs->AttachReader()
 			assert(PakVfs);
 			FString PakEncryptionKey = PakVfs->GetPakEncryptionKey();
-
 			// Check for presence of IOStore file system for this pak
-			guard(TokArchive);
-			char Path[MAX_PACKAGE_PATH];
-			appStrncpyz(Path, FullName, ARRAY_COUNT(Path));
-			char* PathExt = Path + (ext - FullName);
-			strcpy(PathExt, "utoc");
-			FILE* tocFile = fopen(Path, "rb");
-			if (tocFile)
-			{
-				fclose(tocFile);
-
-				static bool bGlobalChecked = false;
-				if (!bGlobalChecked)
-				{
-					bGlobalChecked = true;
-					char GlobalPath[MAX_PACKAGE_PATH];
-					strcpy(GlobalPath, Path);
-					char* s = strrchr(GlobalPath, '/');
-					if (s)
-						s++;
-					else
-						s = GlobalPath;
-					// The name of global.utoc file is hardcoded in UE4 code in FPakPlatformFile::Initialize, see
-					// IoStoreGlobalEnvironment.InitializeFileEnvironment() function call.
-					strcpy(s, "global.utoc");
-					FIOStoreFileSystem::LoadGlobalContainer(GlobalPath);
-				}
-
-				FIOStoreFileSystem* iosVfs = new FIOStoreFileSystem(Path);
-				iosVfs->PakEncryptionKey = PakEncryptionKey;
-				FArchive* tocReader = new FFileReader(Path);
-				tocReader->Game = GAME_UE4_BASE;
-
-				// Scan contents of IOStore container
-				FString error;
-				if (!iosVfs->AttachReader(tocReader, error))
-				{
-					if (error.Len())
-					{
-						appPrintf("%s\n", *error);
-					}
-					delete iosVfs;
-					delete tocReader;
-				}
-			}
-			unguard;
+			TryMountCompanionUtoc(FullName, ext, PakEncryptionKey);
 
 			// Reset GIsUE4Pak
 			GIsUE4Pak = false;
@@ -727,15 +773,10 @@ static bool IsSilverPalaceLayout(const char* dir)
 	char root[MAX_PACKAGE_PATH];
 	SpNormalizeRoot(dir, root, ARRAY_COUNT(root));
 	char path[MAX_PACKAGE_PATH];
-	appSprintf(ARRAY_ARG(path), "%s/Saved/PersistentDownloadDir/Paks", root);
-	if (SpPathExists(path)) return true;
 	appSprintf(ARRAY_ARG(path), "%s/Content/Paks/global.utoc", root);
-	if (SpPathExists(path))
-	{
-		appSprintf(ARRAY_ARG(path), "%s/Content/Paks/pakchunk0-Project-WindowsClient.utoc", root);
-		if (SpPathExists(path)) return true;
-	}
-	return false;
+	if (!SpPathExists(path)) return false;
+	appSprintf(ARRAY_ARG(path), "%s/Content/Paks/pakchunk0-Project-WindowsClient.utoc", root);
+	return SpPathExists(path);
 }
 
 struct FSpContainerEntry
@@ -746,6 +787,7 @@ struct FSpContainerEntry
 	int Version[4];
 	bool bIsPatch;
 	int PatchNum;
+	bool bUtocOnly;
 };
 
 static bool SpParseVersionFromFolder(const char* relPath, int ver[4])
@@ -804,6 +846,52 @@ static void SpParsePatchFromName(const char* relPath, bool& bIsPatch, int& patch
 	}
 }
 
+static void SpAddContainerEntry(const char* dir, const char* root, int group, const char* name, bool bUtocOnly, TArray<FSpContainerEntry>& Out)
+{
+	char full[MAX_PACKAGE_PATH];
+	appSprintf(ARRAY_ARG(full), "%s/%s", dir, name);
+	FSpContainerEntry e;
+	e.FullPath = full;
+	const char* rel = full;
+	size_t rootLen = strlen(root);
+	if (strnicmp(full, root, rootLen) == 0)
+	{
+		rel = full + rootLen;
+		if (*rel == '/') rel++;
+	}
+	e.RelPath = rel;
+	e.Group = group;
+	e.bUtocOnly = bUtocOnly;
+	SpParseVersionFromFolder(*e.RelPath, e.Version);
+	SpParsePatchFromName(*e.RelPath, e.bIsPatch, e.PatchNum);
+	Out.Add(e);
+}
+
+static bool SpShouldCollectFile(const char* dir, const char* name, bool& bUtocOnly)
+{
+	const char* ext = strrchr(name, '.');
+	if (!ext) return false;
+	if (stricmp(ext, ".pak") == 0)
+	{
+		bUtocOnly = false;
+		return true;
+	}
+	if (stricmp(ext, ".utoc") == 0)
+	{
+		if (stricmp(name, "global.utoc") == 0) return false;
+		char pakName[MAX_PACKAGE_PATH];
+		appStrncpyz(pakName, name, ARRAY_COUNT(pakName));
+		char* e = strrchr(pakName, '.');
+		if (e) strcpy(e, ".pak");
+		char pakPath[MAX_PACKAGE_PATH];
+		appSprintf(ARRAY_ARG(pakPath), "%s/%s", dir, pakName);
+		if (SpPathExists(pakPath)) return false; // pair handled through .pak
+		bUtocOnly = true;
+		return true;
+	}
+	return false;
+}
+
 static void SpCollectPakFiles(const char* dir, const char* root, int group, TArray<FSpContainerEntry>& Out)
 {
 	char pattern[MAX_PACKAGE_PATH];
@@ -823,24 +911,9 @@ static void SpCollectPakFiles(const char* dir, const char* root, int group, TArr
 		}
 		else
 		{
-			const char* ext = strrchr(found.name, '.');
-			if (!ext || stricmp(ext, ".pak") != 0) continue;
-			char full[MAX_PACKAGE_PATH];
-			appSprintf(ARRAY_ARG(full), "%s/%s", dir, found.name);
-			FSpContainerEntry e;
-			e.FullPath = full;
-			const char* rel = full;
-			size_t rootLen = strlen(root);
-			if (strnicmp(full, root, rootLen) == 0)
-			{
-				rel = full + rootLen;
-				if (*rel == '/') rel++;
-			}
-			e.RelPath = rel;
-			e.Group = group;
-			SpParseVersionFromFolder(*e.RelPath, e.Version);
-			SpParsePatchFromName(*e.RelPath, e.bIsPatch, e.PatchNum);
-			Out.Add(e);
+			bool bUtocOnly = false;
+			if (!SpShouldCollectFile(dir, found.name, bUtocOnly)) continue;
+			SpAddContainerEntry(dir, root, group, found.name, bUtocOnly, Out);
 		}
 	} while (_findnexti64(hFind, &found) != -1);
 	_findclose(hFind);
@@ -861,22 +934,9 @@ static void SpCollectPakFiles(const char* dir, const char* root, int group, TArr
 		}
 		else
 		{
-			const char* ext = strrchr(ent->d_name, '.');
-			if (!ext || stricmp(ext, ".pak") != 0) continue;
-			FSpContainerEntry e;
-			e.FullPath = full;
-			const char* rel = full;
-			size_t rootLen = strlen(root);
-			if (strnicmp(full, root, rootLen) == 0)
-			{
-				rel = full + rootLen;
-				if (*rel == '/') rel++;
-			}
-			e.RelPath = rel;
-			e.Group = group;
-			SpParseVersionFromFolder(*e.RelPath, e.Version);
-			SpParsePatchFromName(*e.RelPath, e.bIsPatch, e.PatchNum);
-			Out.Add(e);
+			bool bUtocOnly = false;
+			if (!SpShouldCollectFile(dir, ent->d_name, bUtocOnly)) continue;
+			SpAddContainerEntry(dir, root, group, ent->d_name, bUtocOnly, Out);
 		}
 	}
 	closedir(find);
@@ -928,7 +988,10 @@ static void ScanSilverPalaceContainers(const char* rootDir)
 	appPrintf("Mounting %d Silver Palace container(s)\n", Entries.Num());
 	for (int i = 0; i < Entries.Num(); i++)
 	{
-		RegisterGameFile(*Entries[i].FullPath);
+		if (Entries[i].bUtocOnly)
+			MountIoStoreContainer(*Entries[i].FullPath, FString());
+		else
+			RegisterGameFile(*Entries[i].FullPath);
 	}
 }
 

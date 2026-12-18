@@ -682,7 +682,8 @@ static int ParseHexKeyToken(const char* p, FString& OutKey, int* OutHexChars = N
 	OutKey = buf;
 	CheckHexAesKey(OutKey);
 	if (OutHexChars) *OutHexChars = 64;
-	while (quoted && *p) { p++; if (*(p-1) == '"') break; }
+	p += 64;
+	if (quoted) p++;
 	return int(p - start);
 }
 
@@ -708,7 +709,7 @@ static bool ParseGuidHexString(const char* s, FGuid& Out)
 	return true;
 }
 
-static bool LoadAesKeysFromJson(const char* filename)
+static bool LoadAesKeysFromJson(const char* filename, FString* OutPrimaryKey = NULL)
 {
 	FILE* f = fopen(filename, "rb");
 	if (!f)
@@ -764,6 +765,7 @@ static bool LoadAesKeysFromJson(const char* filename)
 		{
 			bFModel = true;
 			GAesMainKey = Key;
+			if (OutPrimaryKey) *OutPrimaryKey = Key;
 			AddGlobalAesKey(Key, FileKeys);
 		}
 	}
@@ -870,6 +872,8 @@ static bool LoadAesKeysFromJson(const char* filename)
 		}
 	}
 
+	if (OutPrimaryKey && OutPrimaryKey->IsEmpty() && FileKeys.Num() > 0)
+		*OutPrimaryKey = FileKeys[0];
 	int keysLoaded = FileKeys.Num();
 	appFree(buffer);
 
@@ -881,8 +885,11 @@ static bool LoadAesKeysFromJson(const char* filename)
 	return false;
 }
 
+static bool GExplicitAesKeys = false;
+
 static bool AutoLoadAesKeys()
 {
+	if (GExplicitAesKeys) return (GAesKeys.Num() > 0);
 	bool loaded = false;
 
 	// 1. Current working directory
@@ -922,6 +929,17 @@ static bool AutoLoadAesKeys()
 	return (GAesKeys.Num() > 0);
 }
 
+static bool NormalizeLegacyAesKey(const char* Text, FString& OutKey)
+{
+	const char* s = Text;
+	if ((unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) s += 3;
+	FString Token;
+	if (ParseHexKeyToken(s, Token) == 0) return false;
+	if (Token.Len() != 32) return false;
+	OutKey = Token;
+	return true;
+}
+
 static void HandleAesKeyOption(const char* value)
 {
 	FStaticString<256> Key = value;
@@ -934,8 +952,16 @@ static void HandleAesKeyOption(const char* value)
 	int len = strlen(filename);
 	if (len > 5 && !stricmp(filename + len - 5, ".json"))
 	{
-		if (LoadAesKeysFromJson(filename))
+		FString Primary;
+		if (LoadAesKeysFromJson(filename, &Primary))
+		{
+			if (!GExplicitAesKeys && !Primary.IsEmpty())
+				GAesMainKey = Primary;
+			GExplicitAesKeys = true;
 			return;
+		}
+		appPrintf("Warning: unable to load AES keys from %s\n", filename);
+		return;
 	}
 
 	if (Key[0] == '@')
@@ -951,14 +977,18 @@ static void HandleAesKeyOption(const char* value)
 			{
 				if (fgets(buffer, ARRAY_COUNT(buffer), f))
 				{
-					FStaticString<256> Line = buffer;
-					Line.TrimStartAndEndInline();
-					if (!Line.IsEmpty())
+					FString ParsedKey;
+					if (!NormalizeLegacyAesKey(buffer, ParsedKey)) continue;
+					if (!GExplicitAesKeys)
 					{
-						CheckHexAesKey(Line);
-						GAesKeys.Add(Line);
-						added++;
+						GAesMainKey = ParsedKey;
+						GExplicitAesKeys = true;
 					}
+					bool exists = false;
+					for (int i = 0; i < GAesKeys.Num(); i++)
+						if (GAesKeys[i] == ParsedKey) { exists = true; break; }
+					if (!exists) GAesKeys.Add(ParsedKey);
+					added++;
 				}
 			}
 			fclose(f);
@@ -972,8 +1002,21 @@ static void HandleAesKeyOption(const char* value)
 	}
 	else
 	{
-		CheckHexAesKey(Key);
-		GAesKeys.Add(Key);
+		FString ParsedKey;
+		if (!NormalizeLegacyAesKey(*Key, ParsedKey))
+		{
+			appPrintf("Warning: invalid AES key specified\n");
+			return;
+		}
+		if (!GExplicitAesKeys)
+		{
+			GAesMainKey = ParsedKey;
+			GExplicitAesKeys = true;
+		}
+		bool exists = false;
+		for (int i = 0; i < GAesKeys.Num(); i++)
+			if (GAesKeys[i] == ParsedKey) { exists = true; break; }
+		if (!exists) GAesKeys.Add(ParsedKey);
 	}
 }
 

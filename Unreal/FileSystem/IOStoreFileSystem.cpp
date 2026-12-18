@@ -87,6 +87,50 @@ protected:
 
 #define TOC_MAGIC "-==--==--==--==-"
 
+// Validate decrypted FIoDirectoryIndexResource prefix (MountPoint FString)
+static bool ValidateIoStoreDirectoryIndex(const byte* Data, int DataSize)
+{
+	if (DataSize < 8) return false;
+	int32 Len = *(const int32*)Data;
+	if (Len <= 0 || Len > 512 || 4 + Len > DataSize) return false;
+	if (Data[4 + Len - 1] != 0) return false;
+	for (int i = 0; i < Len - 1; i++)
+	{
+		byte c = Data[4 + i];
+		if (c < 32 || c > 126) return false;
+	}
+	return true;
+}
+
+// Try preferred key then all loaded keys to decrypt directory index.
+static bool TryDecryptIoStoreDirectoryIndex(byte* Data, int DataSize, const FString& PreferredKey, FString& OutMatchedKey)
+{
+	if (DataSize <= 0) return false;
+	int TestLen = min(DataSize, 256) & ~15;
+	if (TestLen < 16) return false;
+	byte TestBuffer[256];
+
+	auto TryKey = [&](const FString& Key) -> bool
+	{
+		if (Key.Len() <= 0) return false;
+		memcpy(TestBuffer, Data, TestLen);
+		appDecryptAES(TestBuffer, TestLen, &Key[0], Key.Len());
+		if (!ValidateIoStoreDirectoryIndex(TestBuffer, TestLen)) return false;
+		appDecryptAES(Data, DataSize, &Key[0], Key.Len());
+		OutMatchedKey = Key;
+		return true;
+	};
+
+	if (!PreferredKey.IsEmpty() && TryKey(PreferredKey)) return true;
+	if (!GAesMainKey.IsEmpty() && GAesMainKey != PreferredKey && TryKey(GAesMainKey)) return true;
+	for (int i = 0; i < GAesKeys.Num(); i++)
+	{
+		if (GAesKeys[i] == PreferredKey) continue;
+		if (TryKey(GAesKeys[i])) return true;
+	}
+	return false;
+}
+
 struct FIoStoreTocCompressedBlockEntry
 {
 	// Packed data:
@@ -315,12 +359,14 @@ struct FIoStoreTocResource
 			assert(DataPtr + Header.DirectoryIndexSize <= Buffer + BufferSize);
 			if ((Header.ContainerFlags & (int)EIoContainerFlags::Encrypted) != 0)
 			{
-				if (PakEncryptionKey.IsEmpty())
+				FString MatchedKey;
+				if (!TryDecryptIoStoreDirectoryIndex(const_cast<byte*>(DataPtr), Header.DirectoryIndexSize, PakEncryptionKey, MatchedKey))
 				{
-					appPrintf("Missing AES key for encrypted utoc\n");
+					appPrintf("WARNING: Missing or wrong AES key for encrypted utoc directory index\n");
+					delete[] Buffer;
 					return false;
 				}
-				appDecryptAES(const_cast<byte*>(DataPtr), Header.DirectoryIndexSize, &PakEncryptionKey[0], PakEncryptionKey.Len());
+				PakEncryptionKey = MatchedKey;
 			}
 			FMemReader IndexReader(DataPtr, Header.DirectoryIndexSize);
 			IndexReader.SetupFrom(Ar);
@@ -962,6 +1008,7 @@ FArchive* FIOStoreFileSystem::CreateReaderForChunk(EIoChunkType ChunkType)
 		appPrintf("Error in %s: %s\n", Filename, *Error);
 		delete tocReader;
 		delete globalContainer;
+		return false;
 	}
 
 	bool bUE5 = (GForceGame & GAME_ENGINE) == GAME_UE5_BASE;
