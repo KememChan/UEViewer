@@ -1,0 +1,83 @@
+# Per-game path and automatic AES key fetching Implementation Plan
+
+> **Status:** implemented in this session.
+
+**Goal:** Remember a game folder and optional AES key JSON URL/file per selected game, and automatically fetch/load the keys when opening that game.
+
+**Architecture:** Extend the existing `CStartupSettings` with a per-game profile list stored in `umodel_games.cfg`. Add a small Windows WinHTTP/key-source module that uses the existing FModel `keys.json` parser and caches downloaded JSON. Wire the startup dialog to remember/restore path+URL per game and call the automatic fetch before game mounting.
+
+**Tech Stack:** C++14, classic Win32 `UIStartupDialog`, WinHTTP, existing `LoadAesKeysFromJson` parser.
+
+**Spec:** `Docs/superpowers/specs/2026-12-18-per-game-aes-key-profiles-design.md`
+
+## Global Constraints
+
+- No Fetch button, status panel, or extra auto-fetch UI; only the optional AES key URL/file field is added.
+- Keys/game payloads/key caches must never be committed.
+- Explicit `-aes=` CLI option suppresses automatic fetching.
+- Keep `umodel.cfg` backward-compatible; profiles live in `umodel_games.cfg`.
+
+---
+
+### Task 1: Per-game profile persistence
+
+**Files:** `UmodelTool/UmodelSettings.h`, `UmodelTool/UmodelSettings.cpp`
+
+- [x] Add `CGameProfile { int GameId; FString GamePath; FString AesKeyUrl; }`.
+- [x] Add `FString AesKeyUrl` and `TArray<CGameProfile> GameProfiles` to `CStartupSettings`; serialize `AesKeyUrl` in `umodel.cfg`.
+- [x] Add `FindGameProfile(int GameId)`, `SetGameProfile(int GameId, const char* GamePath, const char* AesKeyUrl)`.
+- [x] Load/save profiles in `CUmodelSettings::Load()` / `Save()` using `umodel_games.cfg` next to `umodel.cfg`.
+- [x] Ensure `Reset()` clears profiles and the active URL.
+
+### Task 2: AES JSON text parser and automatic fetch module
+
+**Files:** `UmodelTool/GameKeys.h`, `UmodelTool/GameKeys.cpp`, `UmodelTool/Main.cpp`
+
+- [x] Split `LoadAesKeysFromJson` into a file wrapper and exported `LoadAesKeysFromJsonText(const char* buffer, const char* sourceName, FString* OutPrimaryKey, int* OutKeyCount, int* OutDynamicCount)`; expose both via `GameKeys.h`.
+- [x] Implement WinHTTP GET download for `http://`/`https://` URLs with timeout/status/size checks.
+- [x] Implement `FetchAndLoadGameAesKeys(int GameId, const char* Source, FString& OutStatus)`:
+  - local non-URL path -> existing file loader;
+  - URL -> download, parse via `LoadAesKeysFromJsonText`, cache to `keys_cache/<game-tag>.json` next to the executable;
+  - network failure -> load cached JSON if present; otherwise report error.
+- [x] Implement `GetGameKeyCachePath(int GameId, char* OutBuf, int BufSize)`.
+
+### Task 3: Startup dialog remembers path/URL per selected game
+
+**Files:** `UI/FileControls.h`, `UI/FileControls.cpp`, `UmodelTool/StartupDialog.h`, `UmodelTool/StartupDialog.cpp`
+
+- [x] Add `UIFilePathEditor::SetPath(const char*)` to refresh the edit control after programmatic changes.
+- [x] Add an optional "AES key JSON URL or file" text field under the override-game group; no button/status widget.
+- [x] Track `CurrentProfileGame`; when the game combo changes, save current path/URL to the old game profile and load the new game's remembered path/URL (clearing URL if new game has no profile, keeping path as a starting point).
+- [x] On dialog confirmation, save the current path/URL under the selected override game (when override is checked).
+- [x] Load the saved profile for `Opt.GameOverride` before creating controls so reopening the app pre-populates that game's path/URL.
+
+### Task 4: Automatic fetch on game open, ignore cache, verification
+
+**Files:** `UmodelTool/Main.cpp`, `.gitignore`
+
+- [x] After command-line parsing/settings apply and before mounting game files, if `!GExplicitAesKeys` and the selected/saved game profile has an AES key URL, call `FetchAndLoadGameAesKeys` and log the result.
+- [x] Add `keys_cache/` to `.gitignore`.
+- [x] Build with `bash build.sh --64`.
+- [x] Verify:
+  - profile file load/save and remembered path/URL via temp config;
+  - local JSON source loads and caches through the fetch path;
+  - real Silver Palace URL fetch works (or local HTTP server as deterministic test), and cache fallback works offline;
+  - explicit `-aes=` still suppresses fetch;
+  - no extra Fetch button/status UI exists.
+- [x] Update this plan/verification notes and commit.
+
+## Verification log (2026-12-18)
+
+- **Build:** `bash build.sh --64` exited successfully (`Linking umodel_64.exe`, `Distribution ready in dist/`).
+- **Auto-fetch + real mount (temp copy of the built exe, profile `GameId=33554499` with local HTTP URL):**
+  - log: `Loaded 649 AES key(s) from http://127.0.0.1:8766/keys.json (648 GUID-keyed)`
+  - log: `Fetched 649 AES key(s) from http://127.0.0.1:8766/keys.json (cached)`
+  - `Mounting 782 Silver Palace container(s)` succeeded and `-list '*M_NewHair.uasset*'` found the package.
+  - cache written as `keys_cache/sp.json` (94069 bytes).
+- **Offline cache fallback:** after stopping the local server, the same profile loaded `keys_cache/sp.json` and logged `Using 649 cached AES key(s) for sp (fetch failed: WinHTTP request failed (12029))`.
+- **Offline without cache:** logged `WARNING: Unable to fetch AES keys from http://127.0.0.1:8766/keys.json: WinHTTP request failed (12029)` and continued to the normal package failure path.
+- **Local file source:** profile `AesKeyUrl=C:/Users/Kem/AppData/Local/Temp/opencode/silverpalace-keys.json` logged `Loaded 649 AES key(s) from ...` and `Loaded 649 AES key(s) for game sp`.
+- **Explicit `-aes=` override:** passing `-aes=<local keys.json>` loaded the explicit file and did not fetch the profile URL or create a cache.
+- **Real URL:** profile `AesKeyUrl=https://formagGinoo.github.io/silverpalace-keys/global/keys.json` fetched and cached successfully (`Fetched 649 AES key(s) ... (cached)`).
+- **Persistence:** `umodel_games.cfg` retained `GameId`, `GamePath`, and `AesKeyUrl` after app runs; `umodel.cfg` contains `AesKeyUrl = ""`; `umodel_games.cfg` and `keys_cache/` are gitignored.
+- **UI smoke:** startup dialog opened with saved profile pre-populated: path edit `C:\Remembered\Game\Path`, URL edit `https://example.com/remembered-keys.json`, engine/game combos `Unreal engine 5` / `Silver Palace`. Only the `AES key JSON URL:` edit row was added; no Fetch button or status widget exists.
