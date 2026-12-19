@@ -45,6 +45,7 @@ function parsePng(png) {
 }
 
 const session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+let tempDir = null;
 try {
   await session.start();
   const launch = JSON.parse(toolText(await session.callTool('app_launch', {})));
@@ -72,6 +73,7 @@ try {
   const img2 = png2.content.find((item) => item.type === 'image');
   const png2Buf = Buffer.from(img2.data, 'base64');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umodel-shot-'));
+  tempDir = dir;
   const savePath = path.join(dir, 'shot.png');
   const saved = await session.callTool('screenshot', { save_path: savePath });
   assertOk(saved, 'screenshot with save_path');
@@ -86,6 +88,7 @@ try {
   try { await session.callTool('app_quit', {}); } catch {}
 } finally {
   await session.close();
+  if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
 }
 function assertOk(result, label) {
   if (result.isError) throw new Error(label + ' failed: ' + result.content.map((c) => c.text).join('\n'));

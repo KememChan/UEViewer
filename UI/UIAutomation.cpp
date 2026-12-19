@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -549,6 +550,7 @@ static bool gSynthButtons[3] = { false, false, false };
 static bool gButtonsSent[3] = { false, false, false };
 static bool gSynthMods[4] = { false, false, false, false };
 static bool gModsSent[4] = { false, false, false, false };
+static int gSynthKeyDown = 0; // ImGuiKey currently held down by a synthetic script
 static int gImguiClickCount = 0;
 static int gImguiLastClickFrame = -1;
 
@@ -1126,8 +1128,13 @@ static bool ParsePlatformValue(const std::string& s, int& out)
 	if (v == "ios") { out = PLATFORM_IOS; return true; }
 	if (v == "android") { out = PLATFORM_ANDROID; return true; }
 	char* endPtr = NULL;
+	errno = 0;
 	long n = strtol(v.c_str(), &endPtr, 10);
-	if (endPtr != v.c_str() && *endPtr == 0) { out = (int)n; return true; }
+	if (endPtr != v.c_str() && *endPtr == 0 && errno != ERANGE && n >= 0 && n < PLATFORM_COUNT)
+	{
+		out = (int)n;
+		return true;
+	}
 	return false;
 }
 
@@ -1140,9 +1147,29 @@ static bool ParseCompressionValue(const std::string& s, int& out)
 	if (v == "zlib") { out = COMPRESS_ZLIB; return true; }
 	if (v == "lzx") { out = COMPRESS_LZX; return true; }
 	char* endPtr = NULL;
+	errno = 0;
 	long n = strtol(v.c_str(), &endPtr, 10);
-	if (endPtr != v.c_str() && *endPtr == 0) { out = (int)n; return true; }
+	if (endPtr != v.c_str() && *endPtr == 0 && errno != ERANGE)
+	{
+		if (n == 0 || n == COMPRESS_ZLIB || n == COMPRESS_LZO || n == COMPRESS_LZX)
+		{
+			out = (int)n;
+			return true;
+		}
+	}
 	return false;
+}
+
+static bool ParseGameOverrideValue(const std::string& s, int& out)
+{
+	if (s.empty()) return false;
+	char* endPtr = NULL;
+	errno = 0;
+	long long g = strtoll(s.c_str(), &endPtr, 10);
+	if (endPtr == s.c_str() || *endPtr != 0 || errno == ERANGE) return false;
+	if (g < 0 || g > 2147483647LL) return false;
+	out = (int)g;
+	return true;
 }
 
 static std::string BuildStartupJson(UIStartupDialog* dlg)
@@ -1298,69 +1325,102 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 			return;
 		}
 	}
-	CStartupSettings& o = dlg->GetOptions();
+
+	// Validate and parse every supplied field before mutating the dialog.
+	std::string newPath, newAesUrl;
+	bool hasPath = false, hasAesUrl = false;
+	bool hasGame = false;
+	int gameEnum = 0;
+	bool hasOverride = false;
+	bool overrideValue = false;
+	std::map<std::string, bool> flagVals;
+	int platformVal = 0;
+	bool hasPlatform = false;
+	int compressionVal = 0;
+	bool hasCompression = false;
 	for (auto it = params.begin(); it != params.end(); ++it)
 	{
 		const std::string& key = it->first;
 		const std::string& val = it->second;
 		if (key == "op" || key == "action") continue;
-		if (key == "path") { o.SetPath(val.c_str()); continue; }
-		if (key == "aes_url") { o.AesKeyUrl = val.c_str(); continue; }
+		if (key == "path") { newPath = val; hasPath = true; continue; }
+		if (key == "aes_url") { newAesUrl = val; hasAesUrl = true; continue; }
 		if (key == "game_tag")
 		{
-			int gameEnum = 0;
+			int gameEnumValue = 0;
 			std::string err;
-			if (!ResolveGameTagChecked(val, gameEnum, err)) { CompleteError(req, err); return; }
-			dlg->GetSelectedGameRef() = gameEnum;
-			dlg->GetOverrideRef() = true;
+			if (!ResolveGameTagChecked(val, gameEnumValue, err)) { CompleteError(req, err); return; }
+			gameEnum = gameEnumValue;
+			hasGame = true;
 			continue;
 		}
 		if (key == "game_override")
 		{
-			char* endPtr = NULL;
-			long g = strtol(val.c_str(), &endPtr, 10);
-			if (endPtr == val.c_str() || *endPtr != 0) { CompleteError(req, "startup: invalid game_override"); return; }
-			dlg->GetSelectedGameRef() = (int)g;
-			dlg->GetOverrideRef() = true;
+			int gameEnumValue = 0;
+			if (!ParseGameOverrideValue(val, gameEnumValue)) { CompleteError(req, "startup: invalid game_override"); return; }
+			gameEnum = gameEnumValue;
+			hasGame = true;
 			continue;
 		}
-		bool bval = false;
 		if (key == "override")
 		{
+			bool bval = false;
 			if (!ParseBoolValue(val, bval)) { CompleteError(req, "startup: invalid override"); return; }
-			dlg->GetOverrideRef() = bval;
+			hasOverride = true;
+			overrideValue = bval;
 			continue;
 		}
 		if (key == "skeletal" || key == "animation" || key == "static" || key == "vert" || key == "texture" || key == "morph" || key == "lightmap" || key == "sound" || key == "scaleform" || key == "facefx")
 		{
+			bool bval = false;
 			if (!ParseBoolValue(val, bval)) { CompleteError(req, "startup: invalid boolean for " + key); return; }
-			if (key == "skeletal") o.UseSkeletalMesh = bval;
-			else if (key == "animation") o.UseAnimation = bval;
-			else if (key == "static") o.UseStaticMesh = bval;
-			else if (key == "vert") o.UseVertMesh = bval;
-			else if (key == "texture") o.UseTexture = bval;
-			else if (key == "morph") o.UseMorphTarget = bval;
-			else if (key == "lightmap") o.UseLightmapTexture = bval;
-			else if (key == "sound") o.UseSound = bval;
-			else if (key == "scaleform") o.UseScaleForm = bval;
-			else if (key == "facefx") o.UseFaceFx = bval;
+			flagVals[key] = bval;
 			continue;
 		}
 		if (key == "platform")
 		{
 			int p = 0;
 			if (!ParsePlatformValue(val, p)) { CompleteError(req, "startup: invalid platform"); return; }
-			o.Platform = p;
+			platformVal = p;
+			hasPlatform = true;
 			continue;
 		}
 		if (key == "compression")
 		{
-			int c = 0;
-			if (!ParseCompressionValue(val, c)) { CompleteError(req, "startup: invalid compression"); return; }
-			o.PackageCompression = c;
+			int comp = 0;
+			if (!ParseCompressionValue(val, comp)) { CompleteError(req, "startup: invalid compression"); return; }
+			compressionVal = comp;
+			hasCompression = true;
 			continue;
 		}
 	}
+
+	CStartupSettings& o = dlg->GetOptions();
+	if (hasPath) o.SetPath(newPath.c_str());
+	if (hasAesUrl) o.AesKeyUrl = newAesUrl.c_str();
+	if (hasGame)
+	{
+		dlg->GetSelectedGameRef() = gameEnum;
+		dlg->GetOverrideRef() = true;
+	}
+	if (hasOverride) dlg->GetOverrideRef() = overrideValue;
+	for (auto it = flagVals.begin(); it != flagVals.end(); ++it)
+	{
+		const std::string& key = it->first;
+		bool bval = it->second;
+		if (key == "skeletal") o.UseSkeletalMesh = bval;
+		else if (key == "animation") o.UseAnimation = bval;
+		else if (key == "static") o.UseStaticMesh = bval;
+		else if (key == "vert") o.UseVertMesh = bval;
+		else if (key == "texture") o.UseTexture = bval;
+		else if (key == "morph") o.UseMorphTarget = bval;
+		else if (key == "lightmap") o.UseLightmapTexture = bval;
+		else if (key == "sound") o.UseSound = bval;
+		else if (key == "scaleform") o.UseScaleForm = bval;
+		else if (key == "facefx") o.UseFaceFx = bval;
+	}
+	if (hasPlatform) o.Platform = platformVal;
+	if (hasCompression) o.PackageCompression = compressionVal;
 	CompleteOk(req, BuildStartupJson(dlg));
 }
 
@@ -2308,30 +2368,54 @@ static void HandleSettingsOp(const std::shared_ptr<AutomationRequest>& req)
 		for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) if (it->first == known[i]) { ok = true; break; }
 		if (!ok) { CompleteError(req, "settings: unknown field " + it->first); return; }
 	}
-	CUmodelSettings& o = dlg->GetOptions();
+
+	// Validate and parse every supplied field before mutating the dialog.
+	std::string newExportPath, newSavePath;
+	bool hasExportPath = false, hasSavePath = false;
+	EExportMeshFormat skelFmt = EExportMeshFormat::psk;
+	EExportMeshFormat staticFmt = EExportMeshFormat::psk;
+	bool hasSkelFmt = false, hasStaticFmt = false;
+	ETextureExportFormat texFmt = ETextureExportFormat::tga;
+	bool hasTexFmt = false;
+	std::map<std::string, bool> boolVals;
 	for (auto it = params.begin(); it != params.end(); ++it)
 	{
 		const std::string& key = it->first;
 		const std::string& val = it->second;
 		if (key == "op" || key == "action") continue;
-		if (key == "export_path") { o.Export.SetPath(val.c_str()); continue; }
-		if (key == "save_path") { o.SavePackages.SetPath(val.c_str()); continue; }
+		if (key == "export_path") { newExportPath = val; hasExportPath = true; continue; }
+		if (key == "save_path") { newSavePath = val; hasSavePath = true; continue; }
 		if (key == "skel_format" || key == "static_format")
 		{
 			EExportMeshFormat fmt;
 			if (!ParseMeshFormatValue(val, fmt)) { CompleteError(req, "settings: invalid " + key); return; }
-			if (key == "skel_format") o.Export.SkeletalMeshFormat = fmt; else o.Export.StaticMeshFormat = fmt;
+			if (key == "skel_format") { skelFmt = fmt; hasSkelFmt = true; }
+			else { staticFmt = fmt; hasStaticFmt = true; }
 			continue;
 		}
 		if (key == "texture_format")
 		{
 			ETextureExportFormat fmt;
 			if (!ParseTextureFormatValue(val, fmt)) { CompleteError(req, "settings: invalid texture_format"); return; }
-			o.Export.TextureFormat = fmt;
+			texFmt = fmt;
+			hasTexFmt = true;
 			continue;
 		}
 		bool bval = false;
 		if (!ParseBoolValue(val, bval)) { CompleteError(req, "settings: invalid boolean for " + key); return; }
+		boolVals[key] = bval;
+	}
+
+	CUmodelSettings& o = dlg->GetOptions();
+	if (hasExportPath) o.Export.SetPath(newExportPath.c_str());
+	if (hasSavePath) o.SavePackages.SetPath(newSavePath.c_str());
+	if (hasSkelFmt) o.Export.SkeletalMeshFormat = skelFmt;
+	if (hasStaticFmt) o.Export.StaticMeshFormat = staticFmt;
+	if (hasTexFmt) o.Export.TextureFormat = texFmt;
+	for (auto it = boolVals.begin(); it != boolVals.end(); ++it)
+	{
+		const std::string& key = it->first;
+		bool bval = it->second;
 		if (key == "dds") o.Export.ExportDdsTexture = bval;
 		else if (key == "mesh_lods") o.Export.ExportMeshLods = bval;
 		else if (key == "uncooked") o.Export.SaveUncooked = bval;
@@ -2813,6 +2897,7 @@ void Shutdown()
 	gPendingScreenshot.reset();
 	gInputScripts.clear();
 	gPointerActive = false;
+	gSynthKeyDown = 0;
 	for (int i = 0; i < 3; i++) { gSynthButtons[i] = false; gButtonsSent[i] = false; }
 	for (int i = 0; i < 4; i++) { gSynthMods[i] = false; gModsSent[i] = false; }
 
@@ -2865,6 +2950,11 @@ void BeforeImGuiFrame()
 	while (!gInputScripts.empty() && gInputScripts.front().req && gInputScripts.front().req->abandoned.load())
 	{
 		gInputScripts.pop_front();
+		if (gSynthKeyDown)
+		{
+			io.AddKeyEvent((ImGuiKey)gSynthKeyDown, false);
+			gSynthKeyDown = 0;
+		}
 		for (int i = 0; i < 3; i++) gSynthButtons[i] = false;
 		for (int i = 0; i < 4; i++) gSynthMods[i] = false;
 	}
@@ -2917,6 +3007,7 @@ void BeforeImGuiFrame()
 			break;
 		case InputStep::KEY:
 			io.AddKeyEvent((ImGuiKey)step->key, step->down);
+			gSynthKeyDown = step->down ? step->key : 0;
 			break;
 		default:
 			break;

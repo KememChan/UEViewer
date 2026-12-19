@@ -159,5 +159,6 @@ test('MCP server core tools, discovery launch reuse, errors and stdout hygiene',
   } finally {
     await session.close();
     try { fake.server.close(); } catch {}
+    fs.rmSync(fake.dir, { recursive: true, force: true });
   }
 });

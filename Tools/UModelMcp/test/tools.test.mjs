@@ -91,6 +91,11 @@ test('MCP tools list exposes input and semantic tool families', async () => {
       op: 'startup', action: 'set', path: 'C:/Game', game_tag: 'sp', override: '1', skeletal: '1', animation: '0',
     });
 
+    r = await session.callTool('startup', { action: 'set', game_override: 12345, platform: 2, compression: 4 });
+    assert.deepEqual(JSON.parse(toolText(r)).params, {
+      op: 'startup', action: 'set', game_override: '12345', platform: '2', compression: '4',
+    });
+
     r = await session.callTool('startup', { action: 'confirm' });
     assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'startup', action: 'confirm' });
 
@@ -151,6 +156,8 @@ test('MCP tools list exposes input and semantic tool families', async () => {
       ['package_browser', { action: 'open', extra: 1 }],
       ['startup', { action: 'confirm', path: 'x' }],
       ['startup', { action: 'set', bogus: true }],
+      ['startup', { action: 'set', game_override: -1 }],
+      ['startup', { action: 'set', game_override: '123' }],
       ['settings', { action: 'set', bogus: 1 }],
       ['settings', { action: 'confirm', bogus: 1 }],
       ['app_launch', { args: '-foo' }],
@@ -171,5 +178,6 @@ test('MCP tools list exposes input and semantic tool families', async () => {
   } finally {
     await session.close();
     try { fake.server.close(); } catch {}
+    fs.rmSync(fake.dir, { recursive: true, force: true });
   }
 });

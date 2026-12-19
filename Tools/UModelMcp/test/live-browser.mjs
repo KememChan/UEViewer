@@ -55,6 +55,18 @@ async function phaseStartup() {
     toolText(await session.callTool('startup', { action: 'set', animation: true }));
     const s2 = await getState(session);
     if (s2.startup.use_animation !== true) throw new Error('animation true not applied');
+    toolText(await session.callTool('startup', { action: 'set', game_override: 16777648 }));
+    const s3 = await getState(session);
+    if (s3.startup.selected_game !== 16777648) throw new Error('game_override not applied: ' + JSON.stringify(s3.startup));
+    if (s3.startup.override_checked !== true) throw new Error('game_override did not enable override');
+    const badStartup = await session.callTool('startup', { action: 'set', path: 'C:/should-not-apply', platform: 99 });
+    if (!badStartup.isError) throw new Error('expected invalid platform error');
+    const s4 = await getState(session);
+    if (s4.startup.path !== s3.startup.path) throw new Error('startup mutated despite validation error: ' + s4.startup.path);
+    const badCompression = await session.callTool('startup', { action: 'set', path: 'C:/should-not-apply', compression: 3 });
+    if (!badCompression.isError) throw new Error('expected invalid compression error');
+    const s5 = await getState(session);
+    if (s5.startup.path !== s3.startup.path) throw new Error('startup mutated despite compression error: ' + s5.startup.path);
     await screenshotOk(session, 'startup');
     await session.callTool('app_quit', {});
     console.log('PASS phase 1');

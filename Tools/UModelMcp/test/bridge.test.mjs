@@ -25,8 +25,9 @@ test('encodeForm encodes flat params and omits nullish', () => {
   assert.deepEqual(decodeForm(encodeForm({ text: 'hello world' })), { text: 'hello world' });
 });
 
-test('discoveryPath/readDiscovery validate file next to exe', () => {
+test('discoveryPath/readDiscovery validate file next to exe', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umodel-bridge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const exe = path.join(dir, 'umodel_64.exe');
   fs.writeFileSync(exe, '');
   assert.equal(discoveryPath(exe), path.join(dir, 'umodel-automation.json'));
@@ -43,8 +44,9 @@ test('discoveryPath/readDiscovery validate file next to exe', () => {
   assert.deepEqual(readDiscovery(exe), valid);
 });
 
-test('resolveExePath prefers explicit, env, root, dist', () => {
+test('resolveExePath prefers explicit, env, root, dist', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umodel-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'dist'));
   const rootExe = path.join(root, 'umodel_64.exe');
   const distExe = path.join(root, 'dist', 'umodel_64.exe');

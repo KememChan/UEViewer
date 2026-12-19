@@ -67,8 +67,12 @@ try {
   if (st.export.skeletal_mesh_format !== 2) throw new Error('skel_format gltf not applied: ' + st.export.skeletal_mesh_format);
   if (st.export.texture_format !== 2) throw new Error('texture_format png not applied: ' + st.export.texture_format);
   if (st.export.mesh_only !== true) throw new Error('mesh_only not applied');
-  const bad = await session.callTool('settings', { action: 'set', skel_format: 'bogus' });
+  const bad = await session.callTool('settings', { action: 'set', export_path: 'C:/should-not-be-applied', skel_format: 'bogus' });
   toolError(bad);
+  s = await getState(session);
+  if (!s.settings.export.path.toLowerCase().replace(/\\/g, '/').includes('umodel-settings-' + process.pid)) {
+    throw new Error('settings mutated despite validation error: ' + s.settings.export.path);
+  }
   const shot = await session.callTool('screenshot', {});
   if (shot.isError) throw new Error('settings screenshot failed: ' + toolText(shot));
   if (!shot.content.find((c) => c.type === 'image' && c.mimeType === 'image/png')) throw new Error('settings screenshot missing image');
