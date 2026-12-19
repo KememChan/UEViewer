@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { McpSession } from './mcp-client.mjs';
+import { guardLocalConfig } from './local-config.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+guardLocalConfig(repoRoot);
 function findExe() {
   if (process.env.UMODEL_EXE) return process.env.UMODEL_EXE;
   const root = path.join(repoRoot, 'umodel_64.exe');

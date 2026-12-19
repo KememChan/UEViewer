@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { McpSession } from './mcp-client.mjs';
+import { guardLocalConfig } from './local-config.mjs';
 import { isPidAlive } from '../bridge.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+guardLocalConfig(repoRoot);
 function findExe() {
   if (process.env.UMODEL_EXE) return process.env.UMODEL_EXE;
   const root = path.join(repoRoot, 'umodel_64.exe');

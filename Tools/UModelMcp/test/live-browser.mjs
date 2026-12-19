@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { McpSession } from './mcp-client.mjs';
+import { guardLocalConfig } from './local-config.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+guardLocalConfig(repoRoot);
 const fixtureDir = path.join(repoRoot, 'Tests', 'fixtures');
 function findExe() {
   if (process.env.UMODEL_EXE) return process.env.UMODEL_EXE;
