@@ -1,5 +1,6 @@
 #include "UIPackageBrowser.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "UIProgress.h"
 #include "UISettings.h"
 #include "UIModals.h"
@@ -630,6 +631,8 @@ UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return CANCEL;
 
+	UIAutomation::ScreenScope automationScreen("package_browser");
+
 	InitPackagesAndFolders();
 
 	ModalResult = CANCEL;
@@ -652,6 +655,7 @@ UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{

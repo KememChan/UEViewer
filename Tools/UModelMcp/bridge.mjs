@@ -179,7 +179,7 @@ export class BridgeClient {
     try {
       payload = JSON.parse(text);
     } catch {
-      throw new Error(`RPC ${op} failed HTTP ${response.status}: invalid JSON`);
+      throw new Error(`RPC ${op} failed HTTP ${response.status}: invalid JSON: ${JSON.stringify(text.slice(0, 200))}`);
     }
     if (!response.ok) {
       throw new Error(`RPC ${op} failed HTTP ${response.status}: ${payload && payload.error ? payload.error : text}`);

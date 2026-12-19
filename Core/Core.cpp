@@ -25,6 +25,7 @@ static CMutex GLogMutex;
 #endif // THREADING
 
 static FILE *GLogFile = NULL;
+void (*GAppLogSink)(const char *text, int len) = NULL;
 
 void appOpenLogFile(const char *filename)
 {
@@ -59,6 +60,8 @@ void appPrintf(const char *fmt, ...)
 		fwrite(buf, len, 1, GLogFile);
 		fflush(GLogFile);
 	}
+	if (GAppLogSink)
+		GAppLogSink(buf, len);
 
 #if VSTUDIO_INTEGRATION
 	if (IsDebuggerPresent())
@@ -166,6 +169,12 @@ void appNotify(const char *fmt, ...)
 		fprintf(stderr, "******** %s ********\n", NotifyHeader);
 	fprintf(stderr, "*** %s\n", buf);
 	fflush(stderr);
+	if (GAppLogSink)
+	{
+		char sinkBuf[4200];
+		int n = snprintf(ARRAY_ARG(sinkBuf), "*** %s\n", buf);
+		if (n > 0) GAppLogSink(sinkBuf, n);
+	}
 	// clean notify header
 	NotifyHeader[0] = 0;
 }

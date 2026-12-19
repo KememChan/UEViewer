@@ -1,5 +1,6 @@
 #include "UIProgress.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "GlWindow.h"
 #include <SDL2/SDL.h>
 #include "backends/imgui_impl_sdl2.h"
@@ -100,6 +101,8 @@ void UIProgressDialog::DrawFrame()
 	// If called while an ImGui frame is already active, we must not invoke NewFrame/Render
 	ImGuiContext* g = ImGui::GetCurrentContext();
 	if (!g || g->WithinFrameScope) return;
+
+	UIAutomation::Pump();
 
 	// Process window events so the window doesn't freeze
 	SDL_Event evt;

@@ -7,6 +7,9 @@
 
 #include "GlWindow.h"
 #include "CoreGL.h"
+#if HAS_UI
+#include "UIAutomation.h"
+#endif
 #include "imgui.h"
 #include "imgui_internal.h"
 
@@ -1397,6 +1400,10 @@ void CApplication::VisualizerLoop(const char *caption)
 {
 	guard(VisualizerLoop);
 
+#if HAS_UI
+	UIAutomation::ScreenScope automationScreen("viewer");
+#endif
+
 	GCurrentApp = this;
 
 	if (!sdlWindow)
@@ -1436,6 +1443,9 @@ void CApplication::VisualizerLoop(const char *caption)
 	bool disableUpdate = false;
 	while (!RequestingQuit)
 	{
+#if HAS_UI
+		UIAutomation::Pump();
+#endif
 		while (SDL_PollEvent(&evt))
 		{
 			if (FilterEvent(&evt))

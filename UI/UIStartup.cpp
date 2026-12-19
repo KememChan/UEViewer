@@ -1,5 +1,6 @@
 #include "UIStartup.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "UIFileDialog.h"
 #include "UISettings.h"
 #include "UIModals.h"
@@ -24,6 +25,8 @@ bool UIStartupDialog::Show()
 {
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return false;
+
+	UIAutomation::ScreenScope automationScreen("startup");
 
 	SDL_SetWindowTitle(window, "UE Viewer - Startup Options");
 
@@ -89,6 +92,7 @@ bool UIStartupDialog::Show()
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{

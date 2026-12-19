@@ -1,5 +1,6 @@
 #include "UIManager.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "UIMenuBar.h"
 #include "UIModals.h"
 #include "UIProgress.h"
@@ -23,12 +24,14 @@ void Init(SDL_Window* window)
 	UITheme::SetupTheme();
 
 	bInitialized = true;
+	UIAutomation::Init();
 }
 
 void Shutdown()
 {
 	if (!bInitialized) return;
 
+	UIAutomation::Shutdown();
 	ViewerUI::Shutdown();
 	if (ImGui::GetCurrentContext())
 	{

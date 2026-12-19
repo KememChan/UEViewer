@@ -291,6 +291,11 @@ inline void QSort(const char** array, int count, int (*cmpFunc)(const char**, co
 void appOpenLogFile(const char *filename);
 void appPrintf(const char *fmt, ...);
 
+// Optional log consumer used by the UI automation bridge to keep an in-memory
+// log ring for attached/manual instances. Must be null or thread-safe and must
+// not call appPrintf/appNotify.
+extern void (*GAppLogSink)(const char *text, int len);
+
 NORETURN void appError(const char *fmt, ...);
 #define appErrorNoLog(...) { GError.SuppressLog = true; appError(__VA_ARGS__); }
 

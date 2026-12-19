@@ -1,5 +1,6 @@
 #include "UISettings.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "UIFileDialog.h"
 #include "GlWindow.h"
 #include <SDL2/SDL.h>
@@ -18,6 +19,8 @@ bool UISettingsDialog::Show()
 {
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return false;
+
+	UIAutomation::ScreenScope automationScreen("settings");
 
 	const char* windowTitle = "UE Viewer Options###SettingsModal";
 	if (Kind == OPT_Export)
@@ -45,6 +48,7 @@ bool UISettingsDialog::Show()
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{

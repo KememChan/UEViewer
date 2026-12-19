@@ -1,5 +1,6 @@
 #include "UIModals.h"
 #include "UITheme.h"
+#include "UIAutomation.h"
 #include "UIProgress.h"
 #include "MiscStrings.h"
 #include "UnrealPackage/PackageUtils.h"
@@ -194,9 +195,11 @@ void ShowErrorModal()
 
 	bShowErrorModal = true;
 	bool bDone = false;
+	UIAutomation::ScreenScope automationScreen("error_modal");
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{
@@ -331,9 +334,11 @@ int ShowUE4Version(int verMin, int verMax)
 	int selectedVersion = verMax;
 	int result = -1;
 	bool bDone = false;
+	UIAutomation::ScreenScope automationScreen("ue4_version_modal");
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{
@@ -450,9 +455,11 @@ bool ShowUE4AesKey(TArray<FString>& Values)
 	char keyInputBuf[2048] = "";
 	bool bAccepted = false;
 	bool bDone = false;
+	UIAutomation::ScreenScope automationScreen("ue4_aes_modal");
 
 	while (!bDone)
 	{
+		UIAutomation::Pump();
 		SDL_Event evt;
 		if (SDL_WaitEventTimeout(&evt, 16))
 		{
