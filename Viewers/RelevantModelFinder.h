@@ -100,7 +100,7 @@ public:
 	static bool ComputeAttachmentCoords(const CSkelMeshInstance* ParentInst, const FMeshAttachment& Att, CCoords& OutCoords);
 
 	// Select best default socket/bone on character mesh for weapon/prop
-	static const char* FindBestAttachmentPoint(const CSkeletalMesh* CharMesh, const char* WeaponName);
+	static const char* FindBestAttachmentPoint(const CSkeletalMesh* CharMesh, const char* WeaponName, const char* PackagePath = NULL);
 
 	// Animation Synchronization
 	static const char* FindMatchingAnim(const char* CharAnimName, const CSkelMeshInstance* WeaponInst);

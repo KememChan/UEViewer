@@ -390,9 +390,19 @@ const CAnimSequence *CSkelMeshInstance::FindAnim(const char *AnimName) const
 	{
 		const CAnimSequence &Seq = *Animation->Sequences[i];
 		if (!stricmp(Seq.Name, AnimName))
+		{
+			EnsureCAnimSequenceConverted(&Seq);
 			return &Seq;
+		}
 	}
 	return NULL;
+}
+
+const CAnimSequence *CSkelMeshInstance::GetAnim(int Channel) const
+{
+	const CAnimSequence* Seq = GetStage(Channel).Anim1;
+	EnsureCAnimSequenceConverted(Seq);
+	return Seq;
 }
 
 

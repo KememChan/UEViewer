@@ -261,6 +261,18 @@ void SetViewOffset(const CVec3 &offset)
 	ResetView();
 }
 
+// Update framing (center and distance scale) while preserving current camera
+// orientation/FOV. Used when companions are appended/removed in the viewer.
+void SetViewBounds(const CVec3 &offset, float scale)
+{
+	viewOffset = offset;
+	distScale = scale;
+	viewDist = DEFAULT_DIST * distScale;
+	rotOrigin.Zero();
+	CVec3 objOrigin = (GCurrentApp && GCameraMode == CAMERA_MODE_ORBIT_OBJECT) ? GCurrentApp->GetTrackedObjectOrigin() : nullVec3;
+	RecomputeViewOrigin(objOrigin);
+}
+
 float GetCameraFOV()
 {
 	return yFov;

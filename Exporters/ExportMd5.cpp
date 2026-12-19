@@ -300,6 +300,8 @@ if (i == 32 || i == 34)
 void ExportMd5Anim(const CAnimSet *Anim)
 {
 	guard(ExportMd5Anim);
+	for (int AnimIndex = 0; AnimIndex < Anim->Sequences.Num(); AnimIndex++)
+		EnsureCAnimSequenceConverted(Anim->Sequences[AnimIndex]);
 
 	int numBones = Anim->TrackBoneNames.Num();
 	const UObject *OriginalAnim = Anim->OriginalAnim;
@@ -390,6 +392,7 @@ void ExportSingleMd5Anim(const CAnimSet* Anim, int SeqIndex)
 {
 	guard(ExportSingleMd5Anim);
 	if (!Anim || SeqIndex < 0 || SeqIndex >= Anim->Sequences.Num()) return;
+	EnsureCAnimSequenceConverted(Anim->Sequences[SeqIndex]);
 
 	int numBones = Anim->TrackBoneNames.Num();
 	const UObject *OriginalAnim = Anim->OriginalAnim;

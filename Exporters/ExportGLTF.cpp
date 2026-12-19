@@ -878,6 +878,10 @@ static void ExportAnimations(GLTFExportContext& Context, const CAnimSet* Anim, F
 	guard(ExportAnimations);
 
 	if (!Anim || Anim->Sequences.Num() == 0) return;
+
+	for (int i = 0; i < Anim->Sequences.Num(); i++)
+		EnsureCAnimSequenceConverted(Anim->Sequences[i]);
+
 	int NumBones = Context.SkelMesh->RefSkeleton.Num();
 
 	// Build mesh to anim bone map

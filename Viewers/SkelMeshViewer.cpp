@@ -1089,6 +1089,23 @@ static void RegisterSkeletonAnimFile(const char* skeletonName, const CGameFileIn
 	}
 }
 
+// Case-insensitive test for an exact path segment (bounded by separators).
+static bool PathHasSegment(const char* path, const char* segment)
+{
+	if (!path || !segment || !segment[0]) return false;
+	int segLen = strlen(segment);
+	const char* p = path;
+	while (*p)
+	{
+		while (*p == '/' || *p == '\\') p++;
+		if (!*p) break;
+		const char* start = p;
+		while (*p && *p != '/' && *p != '\\') p++;
+		if (p - start == segLen && !strnicmp(start, segment, segLen)) return true;
+	}
+	return false;
+}
+
 // Extract character root folder and search tokens from skeleton path and skeleton name
 static void ExtractCharacterScope(const char* skelFolderPath, const char* lookupSkeletonName,
 	char* outCharRootDir, int maxRootDirLen,
@@ -1099,112 +1116,106 @@ static void ExtractCharacterScope(const char* skelFolderPath, const char* lookup
 	outCharName[0] = 0;
 	outSkelToken[0] = 0;
 
-	// 1. Split skelFolderPath into segments
+	char pathCopy[1024];
+	const char* segments[64];
+	int numSegments = 0;
+
 	if (skelFolderPath && skelFolderPath[0])
 	{
-		char pathCopy[1024];
 		appStrncpyz(pathCopy, skelFolderPath, ARRAY_COUNT(pathCopy));
 		int pathLen = strlen(pathCopy);
-		// Strip trailing slashes
 		while (pathLen > 0 && (pathCopy[pathLen - 1] == '/' || pathCopy[pathLen - 1] == '\\'))
-		{
 			pathCopy[--pathLen] = 0;
-		}
 
-		// Collect segments
-		const char* segments[32];
-		int numSegments = 0;
 		char* cur = pathCopy;
-		while (*cur && numSegments < 32)
+		while (*cur && numSegments < ARRAY_COUNT(segments))
 		{
 			while (*cur == '/' || *cur == '\\') cur++;
 			if (!*cur) break;
-			segments[numSegments] = cur;
+			segments[numSegments++] = cur;
 			while (*cur && *cur != '/' && *cur != '\\') cur++;
 			if (*cur)
 			{
 				*cur = 0;
 				cur++;
 			}
-			numSegments++;
-		}
-
-		static const char* const s_GenericLeafFolders[] = {
-			"model", "models", "mesh", "meshes", "skeletalmesh", "skeleton", "skeletons",
-			"anim", "anims", "animation", "animations", "commonanim", "texture", "textures",
-			"material", "materials", "physics", "physic"
-		};
-
-		static const char* const s_StructuralFolders[] = {
-			"content", "aki", "character", "characters", "role", "roles",
-			"monster", "monsters", "boss", "weapon", "weapons", "prop", "props",
-			"npc", "npcs", "common",
-			"femalexl", "femalez", "femalem", "females",
-			"malexl", "malez", "malem", "males"
-		};
-
-		auto IsGenericLeaf = [](const char* name) -> bool {
-			for (int k = 0; k < ARRAY_COUNT(s_GenericLeafFolders); k++)
-				if (!stricmp(name, s_GenericLeafFolders[k])) return true;
-			return false;
-		};
-
-		auto IsStructural = [](const char* name) -> bool {
-			for (int k = 0; k < ARRAY_COUNT(s_StructuralFolders); k++)
-				if (!stricmp(name, s_StructuralFolders[k])) return true;
-			return false;
-		};
-
-		// Walk backwards to find character folder
-		int charSegIdx = -1;
-		for (int i = numSegments - 1; i >= 0; i--)
-		{
-			if (IsGenericLeaf(segments[i]))
-				continue;
-			if (IsStructural(segments[i]))
-				break;
-
-			// If this segment is a model code (e.g. starts with R2T1, R1T1, MB1, EF) or contains "Md10",
-			// and its parent is not structural, prefer the parent as the character folder
-			bool isModelCode = (!strnicmp(segments[i], "R1T", 3) ||
-			                    !strnicmp(segments[i], "R2T", 3) ||
-			                    !strnicmp(segments[i], "MB", 2) ||
-			                    !strnicmp(segments[i], "ME", 2) ||
-			                    !strnicmp(segments[i], "EF", 2) ||
-			                    !strnicmp(segments[i], "Seq_", 4) ||
-			                    appStristr(segments[i], "Md10") != NULL ||
-			                    appStristr(segments[i], "Md00") != NULL);
-
-			if (isModelCode && i > 0 && !IsStructural(segments[i - 1]) && !IsGenericLeaf(segments[i - 1]))
-			{
-				charSegIdx = i - 1;
-				break;
-			}
-
-			charSegIdx = i;
-			break;
-		}
-
-		if (charSegIdx >= 0)
-		{
-			appStrncpyz(outCharName, segments[charSegIdx], maxCharNameLen);
-
-			// Reconstruct outCharRootDir
-			outCharRootDir[0] = 0;
-			for (int i = 0; i <= charSegIdx; i++)
-			{
-				int curLen = strlen(outCharRootDir);
-				appSprintf(outCharRootDir + curLen, maxRootDirLen - curLen, "/%s", segments[i]);
-			}
-		}
-		else if (numSegments > 0)
-		{
-			appStrncpyz(outCharName, segments[numSegments - 1], maxCharNameLen);
-			appStrncpyz(outCharRootDir, skelFolderPath, maxRootDirLen);
 		}
 	}
 
-	// 2. Extract clean token from skeleton name
+	static const char* const s_GenericFolders[] = {
+		"model", "models", "mesh", "meshes", "skeletalmesh", "skeleton", "skeletons",
+		"anim", "anims", "animation", "animations", "commonanim", "customanim",
+		"texture", "textures", "material", "materials", "physics", "physic",
+		"role", "roles", "default", "combat", "battle", "nbattle", "show", "skin",
+		"world", "data", "curve", "curves", "blueprint", "blueprints", "weapon", "weapons",
+		"prop", "props", "actor", "actors", "npc", "npcs", "mob", "mobs", "monster", "monsters",
+		"assistant", "common", "shared", "share",
+		"femalez", "femalexl", "femalem", "females", "malez", "malexl", "malem", "males"
+	};
+
+	auto IsGenericFolder = [](const char* name) -> bool {
+		for (int k = 0; k < ARRAY_COUNT(s_GenericFolders); k++)
+			if (!stricmp(name, s_GenericFolders[k])) return true;
+		return false;
+	};
+
+	int charSegIdx = -1;
+
+	// Silver Palace / modern UE5 layout:
+	// /Game/ArtRes/CharRes/{Hero|Boss|NPC|Mob}/[Class_X/]<CharacterName>/...
+	for (int i = 0; i < numSegments; i++)
+	{
+		if (stricmp(segments[i], "CharRes")) continue;
+		int p = i + 1;
+		if (p >= numSegments) break;
+		const char* cat = segments[p];
+		bool isCategory = (!stricmp(cat, "Hero") || !stricmp(cat, "Boss") || !stricmp(cat, "NPC") ||
+			!stricmp(cat, "Mob") || !stricmp(cat, "Monster") || !stricmp(cat, "Character") ||
+			!stricmp(cat, "Player") || !stricmp(cat, "Common"));
+		if (isCategory) p++;
+		// Skip classification/body-type folders such as Class_S, Class_A, FemaleZ.
+		if (p < numSegments && !strnicmp(segments[p], "Class", 5)) p++;
+		if (p < numSegments && !IsGenericFolder(segments[p]))
+			charSegIdx = p;
+		break;
+	}
+
+	// Generic fallback: walk backwards over generic leaf folders (Role, Meshes,
+	// Combat, Default, Show, Materials, Textures, ...) and take the character folder.
+	if (charSegIdx < 0)
+	{
+		for (int i = numSegments - 1; i >= 0; i--)
+		{
+			const char* seg = segments[i];
+			if (IsGenericFolder(seg)) continue;
+			// Skip pure numeric / model-code tokens.
+			bool allDigits = true;
+			for (const char* c = seg; *c; c++) if (*c < '0' || *c > '9') { allDigits = false; break; }
+			if (allDigits) continue;
+			if (strlen(seg) < 2) continue;
+			charSegIdx = i;
+			break;
+		}
+	}
+
+	if (charSegIdx >= 0)
+	{
+		appStrncpyz(outCharName, segments[charSegIdx], maxCharNameLen);
+		outCharRootDir[0] = 0;
+		for (int i = 0; i <= charSegIdx; i++)
+		{
+			int curLen = strlen(outCharRootDir);
+			if (curLen + 2 >= maxRootDirLen) break;
+			appSprintf(outCharRootDir + curLen, maxRootDirLen - curLen, "/%s", segments[i]);
+		}
+	}
+	else if (numSegments > 0)
+	{
+		appStrncpyz(outCharName, segments[numSegments - 1], maxCharNameLen);
+		appStrncpyz(outCharRootDir, skelFolderPath ? skelFolderPath : "", maxRootDirLen);
+	}
+
+	// Extract clean token from skeleton name
 	if (lookupSkeletonName && lookupSkeletonName[0])
 	{
 		char tokenBuf[128];
@@ -1307,6 +1318,47 @@ void CSkelMeshViewer::FindUE4Animations()
 	int charRootDirLen = strlen(charRootDir);
 	int charNameLen = strlen(charName);
 	int skelTokenLen = strlen(skelToken);
+
+	// Variant folder directly under the character root (e.g. Mob/WaxMaskMan/WaxMaskMale).
+	char charAlias[128] = "";
+	if (charRootDirLen > 0 && !strnicmp(skelFolderPath, charRootDir, charRootDirLen))
+	{
+		const char* p = skelFolderPath + charRootDirLen;
+		if (*p == '/' || *p == '\\') p++;
+		const char* end = p;
+		while (*end && *end != '/' && *end != '\\') end++;
+		int len = (int)(end - p);
+		if (len > 1 && len < ARRAY_COUNT(charAlias))
+		{
+			char sub[128];
+			memcpy(sub, p, len);
+			sub[len] = 0;
+			static const char* const s_GenericSub[] = {
+				"Default", "Show", "Role", "Meshes", "Mesh", "Weapon", "Weapons",
+				"Materials", "Textures", "Combat", "Skin", "World", "Assistant"
+			};
+			bool generic = false;
+			for (int k = 0; k < ARRAY_COUNT(s_GenericSub); k++)
+				if (!stricmp(sub, s_GenericSub[k])) { generic = true; break; }
+			if (!generic) appStrncpyz(charAlias, sub, ARRAY_COUNT(charAlias));
+		}
+	}
+
+	// Short core token: "AshleyDefault_C_Body01" -> "Ashley", "WaxMaskMan01" -> "WaxMaskMan".
+	char charCore[128] = "";
+	if (skelTokenLen >= 2)
+	{
+		appStrncpyz(charCore, skelToken, ARRAY_COUNT(charCore));
+		char* us = strchr(charCore, '_');
+		if (us) *us = 0;
+		int clen = strlen(charCore);
+		if (clen > 7 && !stricmp(charCore + clen - 7, "Default")) charCore[clen - 7] = 0;
+		else if (clen > 4 && !stricmp(charCore + clen - 4, "Boss")) charCore[clen - 4] = 0;
+		clen = strlen(charCore);
+		while (clen > 0 && charCore[clen - 1] >= '0' && charCore[clen - 1] <= '9') charCore[--clen] = 0;
+		if (strlen(charCore) < 2) charCore[0] = 0;
+	}
+
 	bool useCharNameMatch = (charNameLen >= 3);
 	bool useTokenMatch = (skelTokenLen >= 3 && stricmp(skelToken, charName) != 0);
 
@@ -1400,6 +1452,18 @@ void CSkelMeshViewer::FindUE4Animations()
 			}
 
 			const FString& folderPath = CGameFileInfo::GetPathByIndex(f);
+			// Never exclude folders which belong to the selected character's scope
+			// (e.g. /Game/ArtRes/AnimRes/Hero/Ashley/Skin/World contains valid animations
+			// even though "/world/" is normally an environment keyword).
+			if (charRootDirLen > 0 && !strnicmp(*folderPath, charRootDir, charRootDirLen) ||
+				(charName[0] && PathHasSegment(*folderPath, charName)) ||
+				(charAlias[0] && PathHasSegment(*folderPath, charAlias)) ||
+				(charCore[0] && PathHasSegment(*folderPath, charCore)))
+			{
+				folderExcluded[f] = false;
+				continue;
+			}
+
 			char wrappedPath[1024];
 			appSprintf(ARRAY_ARG(wrappedPath), "/%s/", *folderPath);
 
@@ -1423,11 +1487,14 @@ void CSkelMeshViewer::FindUE4Animations()
 			const char* charRootDir;
 			int charRootDirLen;
 			const char* charName;
+			const char* charAlias;
+			const char* charCore;
 			bool useCharNameMatch;
 			const char* skelToken;
 			bool useTokenMatch;
 			const char* lookupSkeletonName;
 			TArray<const CGameFileInfo*> priorityCandidates;
+			TArray<const CGameFileInfo*> looseCharCandidates;
 			TArray<const CGameFileInfo*> otherCandidates;
 		};
 
@@ -1439,11 +1506,14 @@ void CSkelMeshViewer::FindUE4Animations()
 		ctx.charRootDir = charRootDir;
 		ctx.charRootDirLen = charRootDirLen;
 		ctx.charName = charName;
+		ctx.charAlias = charAlias;
+		ctx.charCore = charCore;
 		ctx.useCharNameMatch = useCharNameMatch;
 		ctx.skelToken = skelToken;
 		ctx.useTokenMatch = useTokenMatch;
 		ctx.lookupSkeletonName = lookupSkeletonName;
 		ctx.priorityCandidates.Empty(1024);
+		ctx.looseCharCandidates.Empty(1024);
 		ctx.otherCandidates.Empty(4096);
 
 		appEnumGameFiles<CandidateContext>(
@@ -1484,58 +1554,50 @@ void CSkelMeshViewer::FindUE4Animations()
 						return true;
 				}
 
+				const FString& folderPathStr = CGameFileInfo::GetPathByIndex(file->FolderIndex);
+				const char* folderPath = *folderPathStr;
+
 				bool isPriority = false;
-				if (file->FolderIndex == param.skelFolderIndex)
+				if (file->FolderIndex == param.skelFolderIndex || (param.skelFolderLen > 0 && !strnicmp(folderPath, param.skelFolderPath, param.skelFolderLen)))
 				{
 					isPriority = true;
 				}
-				else
+				// 1. Subfolder of the detected character root directory
+				if (!isPriority && param.charRootDirLen > 0 && !strnicmp(folderPath, param.charRootDir, param.charRootDirLen))
 				{
-					const FString& folderPathStr = CGameFileInfo::GetPathByIndex(file->FolderIndex);
-					const char* folderPath = *folderPathStr;
-
-					// 1. Subfolder of the character root directory (e.g. /Game/Aki/Character/Role/FemaleZ/Fuludelisi/CommonAnim)
-					if (param.charRootDirLen > 0 && !strnicmp(folderPath, param.charRootDir, param.charRootDirLen))
-					{
-						char nextChar = folderPath[param.charRootDirLen];
-						if (nextChar == '/' || nextChar == '\\' || nextChar == 0)
-							isPriority = true;
-					}
-
-					// 2. Subfolder of the skeleton folder (if different)
-					if (!isPriority && param.skelFolderLen > 0 && !strnicmp(folderPath, param.skelFolderPath, param.skelFolderLen))
-					{
-						char nextChar = folderPath[param.skelFolderLen];
-						if (nextChar == '/' || nextChar == '\\' || nextChar == 0)
-							isPriority = true;
-					}
-
-					// 3. Folder or filename contains character name (e.g. "Fuludelisi" in /Game/Aki/Sequence/.../Fuludelisi/...)
-					if (!isPriority && param.useCharNameMatch)
-					{
-						if (appStristr(folderPath, param.charName) || appStristr(cleanName, param.charName))
-							isPriority = true;
-					}
-
-					// 4. Folder or filename contains skeleton token
-					if (!isPriority && param.useTokenMatch)
-					{
-						if (appStristr(folderPath, param.skelToken) || appStristr(cleanName, param.skelToken))
-							isPriority = true;
-					}
-
-					// 5. Filename contains skeleton name
-					if (!isPriority && appStristr(cleanName, param.lookupSkeletonName))
-					{
+					char nextChar = folderPath[param.charRootDirLen];
+					if (nextChar == '/' || nextChar == '\\' || nextChar == 0)
 						isPriority = true;
-					}
 				}
+				// 2. Exact character path segment (e.g. /AnimRes/Hero/Ashley/...).
+				// Do not substring match: AshleyNPC / BossAshley / AshleyWorld are different characters.
+				if (!isPriority && param.charName[0] && PathHasSegment(folderPath, param.charName))
+					isPriority = true;
+				if (!isPriority && param.charAlias[0] && PathHasSegment(folderPath, param.charAlias))
+					isPriority = true;
+				if (!isPriority && param.charCore[0] && PathHasSegment(folderPath, param.charCore))
+					isPriority = true;
+				if (!isPriority && param.skelToken[0] && PathHasSegment(folderPath, param.skelToken))
+					isPriority = true;
+				if (!isPriority && param.useCharNameMatch && appStristr(cleanName, param.lookupSkeletonName))
+					isPriority = true;
 
-				if (isPriority)
+				// Animation assets live in animation folders or use AN_/Anim_* names.
+				bool isAnimHint = (appStristr(folderPath, "/Anim") != NULL ||
+					appStristr(folderPath, "Sequence") != NULL ||
+					!strnicmp(cleanName, "AN_", 3) ||
+					!strnicmp(cleanName, "Anim_", 5) ||
+					!strnicmp(cleanName, "Animation", 9));
+
+				if (isAnimHint && isPriority)
 				{
 					param.priorityCandidates.Add(file);
 				}
-				else
+				else if (isPriority)
+				{
+					param.looseCharCandidates.Add(file);
+				}
+				else if (isAnimHint)
 				{
 					param.otherCandidates.Add(file);
 				}
@@ -1565,19 +1627,6 @@ void CSkelMeshViewer::FindUE4Animations()
 				{
 					package = UnPackage::LoadPackage(file, /*silent=*/true);
 					if (!package) continue;
-				}
-
-				// Fast NameTable short-circuit:
-				// Must contain AnimSequence or Animation in NameTable
-				if (!package->ContainsName("AnimSequence", true) && !package->ContainsName("Animation", true))
-				{
-					const_cast<CGameFileInfo*>(file)->IsPackageScanned = true;
-					const_cast<CGameFileInfo*>(file)->NumAnimations = 0;
-					if (!wasLoaded)
-					{
-						UnPackage::UnloadPackage(package);
-					}
-					continue;
 				}
 
 				// Find which skeleton this animation package imports
@@ -1631,7 +1680,7 @@ void CSkelMeshViewer::FindUE4Animations()
 				for (int expIdx = 0; expIdx < package->Summary.ExportCount; expIdx++)
 				{
 					const char* ObjectClass = package->GetClassNameFor(package->GetExport(expIdx));
-					if (!stricmp(ObjectClass, "AnimSequence") || !stricmp(ObjectClass, "Animation"))
+					if (!stricmp(ObjectClass, "AnimSequence") || !stricmp(ObjectClass, "AnimSequence4") || !stricmp(ObjectClass, "Animation"))
 					{
 						hasAnimExport = true;
 						break;
@@ -1659,39 +1708,41 @@ void CSkelMeshViewer::FindUE4Animations()
 			return true;
 		};
 
-		// Stage 1: Scan targeted character folder and subfolders first (typically ~200-500 files, takes < 0.2s)
+		int scanStartMs = appMilliseconds();
+		int priorityCount = ctx.priorityCandidates.Num();
+		int otherCount = ctx.otherCandidates.Num();
+		appPrintf("Animation scan scope: skel='%s' char='%s' root='%s' token='%s' alias='%s' core='%s' priority=%d loose=%d other=%d\n",
+			lookupSkeletonName, charName, charRootDir, skelToken, charAlias, charCore,
+			priorityCount, ctx.looseCharCandidates.Num(), otherCount);
+
+		// Stage 1: strict character animation folders/files (e.g. /AnimRes/Hero/Ashley).
 		if (ctx.priorityCandidates.Num() > 0)
 		{
 			if (!ScanCandidateList(ctx.priorityCandidates, "Scanning character animations"))
 				return;
 		}
 
-		// Stage 2: Only if no animations were found in character folders and all-game scan hasn't run once yet
+		// Stage 1b: character folder files without an animation-like path/name.
+		// This keeps non-standard package naming working without slowing the fast path.
+		if (packagesToLoad.Num() == 0 && ctx.looseCharCandidates.Num() > 0)
+		{
+			if (!ScanCandidateList(ctx.looseCharCandidates, "Scanning character assets"))
+				return;
+		}
+
+		// Stage 2: fallback to other animation packages in the game only if the character
+		// scope produced nothing, and only once per process.
 		if (packagesToLoad.Num() == 0 && !GAllGameAnimsIndexed && ctx.otherCandidates.Num() > 0)
 		{
-			// Filter otherCandidates to candidate animation folders only
-			TArray<const CGameFileInfo*> animCandidates;
-			animCandidates.Empty(2048);
-			for (int i = 0; i < ctx.otherCandidates.Num(); i++)
-			{
-				const CGameFileInfo* f = ctx.otherCandidates[i];
-				const FString& path = CGameFileInfo::GetPathByIndex(f->FolderIndex);
-				const char* pathStr = *path;
-				if (appStristr(pathStr, "anim") || appStristr(pathStr, "sequence") ||
-				    appStristr(pathStr, "character") || appStristr(pathStr, "player") ||
-				    appStristr(pathStr, "monster") || appStristr(pathStr, "npc") ||
-				    appStristr(pathStr, "weapon") || appStristr(pathStr, "prop"))
-				{
-					animCandidates.Add(f);
-				}
-			}
-
-			if (animCandidates.Num() > 0)
-			{
-				if (!ScanCandidateList(animCandidates, "Scanning animations"))
-					return;
-			}
+			if (!ScanCandidateList(ctx.otherCandidates, "Scanning animations"))
+				return;
 			GAllGameAnimsIndexed = true;
+		}
+
+		if (packagesToLoad.Num() > 0)
+		{
+			appPrintf("Animation scan for %s: %d priority, %d other candidates; matched %d package(s) in %d ms\n",
+				lookupSkeletonName, priorityCount, otherCount, packagesToLoad.Num(), appMilliseconds() - scanStartMs);
 		}
 
 		// Ensure entry exists in GSkeletonAnimCache for lookupSkeletonName (even if 0 found) so we never rescan
@@ -1715,8 +1766,12 @@ void CSkelMeshViewer::FindUE4Animations()
 			return stricmp(a->Name, b->Name);
 		});
 
-	// Load queued packages
+	// Load queued packages. PostLoad registers lightweight placeholders; actual
+	// track decoding is deferred until an animation is selected/played/exported.
 	progress.SetDescription("Loading animations");
+	int loadStartMs = appMilliseconds();
+	extern bool GDeferAnimConversion;
+	GDeferAnimConversion = true;
 	for (int i = 0; i < packagesToLoad.Num(); i++)
 	{
 		guard(Load);
@@ -1728,6 +1783,10 @@ void CSkelMeshViewer::FindUE4Animations()
 		package->CloseReader();
 		unguardf("%d/%d", i, packagesToLoad.Num());
 	}
+	GDeferAnimConversion = false;
+	appPrintf("Loaded %d animation package(s) in %d ms, %d sequence(s) (lazy conversion)\n",
+		packagesToLoad.Num(), appMilliseconds() - loadStartMs,
+		Skeleton->ConvertedAnim ? Skeleton->ConvertedAnim->Sequences.Num() : 0);
 
 	unguard;
 #endif // UNREAL4
@@ -1903,6 +1962,7 @@ void CSkelMeshViewer::ExportAnimation(int index)
 	guard(CSkelMeshViewer::ExportAnimation);
 	if (!Anim || index < 0 || index >= Anim->Sequences.Num()) return;
 
+	EnsureCAnimSequenceConverted(Anim->Sequences[index]);
 	ExportSingleAnimation(Anim, index);
 	unguard;
 }

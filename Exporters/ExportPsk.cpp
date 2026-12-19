@@ -556,6 +556,9 @@ static void DoExportPsa(const CAnimSet* Anim, const UObject* OriginalAnim, const
 {
 	guard(DoExportPsa);
 
+	for (int s = 0; s < Anim->Sequences.Num(); s++)
+		EnsureCAnimSequenceConverted(Anim->Sequences[s]);
+
 	const char* outName = (FilenameOverride && FilenameOverride[0]) ? FilenameOverride : OriginalAnim->Name;
 	FArchive* Ar0 = CreateExportArchive(OriginalAnim, EFileArchiveOptions::Default, "%s.psa", outName);
 	if (!Ar0) return;

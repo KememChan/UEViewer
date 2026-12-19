@@ -210,8 +210,7 @@ void CMeshViewer::RecalculateBounds()
 		VectorSubtract(Maxs, Center, tmp);
 		float radius = tmp.GetLength();
 
-		SetViewOffset(Center);
-		SetDistScale((radius + 10) / 230);
+		SetViewBounds(Center, (radius + 10) / 230);
 	}
 	unguard;
 }

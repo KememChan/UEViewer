@@ -1130,6 +1130,12 @@ static void DrawInspectorPanel(CObjectViewer* viewer)
 						ImGui::SetNextItemWidth(-1.0f);
 						if (ImGui::BeginCombo("##SocketCombo", att->SocketOrBoneName))
 						{
+							{
+								bool bSelected = (!stricmp(att->SocketOrBoneName, "(Skeleton)"));
+								if (ImGui::Selectable("[Skeleton Space] (natural model space)", bSelected))
+									FRelevantModelDetector::AttachMesh(att->MeshInst, att->bIsSkeletal, "(Skeleton)", charMesh);
+								if (bSelected) ImGui::SetItemDefaultFocus();
+							}
 							for (int s = 0; s < charMesh->Sockets.Num(); s++)
 							{
 								const char* sName = *charMesh->Sockets[s].Name;
@@ -1145,9 +1151,9 @@ static void DrawInspectorPanel(CObjectViewer* viewer)
 
 							CSkelMeshInstance* skelInst = skelViewer->GetSkelInst();
 							static const char* s_CommonBones[] = {
-								"Weapon_R", "weapon_r_hand", "RightHand", "hand_r", "Bip001 R Hand",
-								"Weapon_L", "weapon_l_hand", "LeftHand", "hand_l", "Bip001 L Hand",
-								"spine_03", "spine_02", "Head", "Root"
+								"Weapon_R", "weapon_r_hand", "RightHand", "hand_r", "Bip001 R Hand", "Wp_Hand_R",
+								"Weapon_L", "weapon_l_hand", "LeftHand", "hand_l", "Bip001 L Hand", "Wp_Hand_L",
+								"spine_03", "spine_02", "Head", "head", "root", "Root"
 							};
 							for (int b = 0; b < ARRAY_COUNT(s_CommonBones); b++)
 							{

@@ -190,10 +190,7 @@ public:
 
 	// animation state
 
-	const CAnimSequence *GetAnim(int Channel) const
-	{
-		return GetStage(Channel).Anim1;
-	}
+	const CAnimSequence *GetAnim(int Channel) const;
 
 	float GetAnimFrame(int Channel) const
 	{

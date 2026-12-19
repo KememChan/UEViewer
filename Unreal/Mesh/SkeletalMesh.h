@@ -299,6 +299,7 @@ public:
 	bool					bAdditive;				// whether sequence is additive
 	int						AdditiveType;			// 0 = AAT_None, 1 = AAT_LocalSpaceBase, 2 = AAT_RotationOffsetMeshSpace
 	const UObject*			OriginalSequence;
+	bool					bDeferred;				// metadata only; tracks are converted on demand
 	TArray<CSkeletonBonePosition> RetargetBasePose;
 #if ANIM_DEBUG_INFO
 	FString					DebugInfo;
@@ -308,6 +309,7 @@ public:
 	: bAdditive(false)
 	, AdditiveType(0)
 	, OriginalSequence(Original)
+	, bDeferred(false)
 	{}
 
 	~CAnimSequence()
@@ -319,6 +321,11 @@ public:
 	}
 };
 
+
+#if UNREAL4
+// Convert a deferred CAnimSequence placeholder in-place (lazy animation loading).
+void EnsureCAnimSequenceConverted(const CAnimSequence* Seq);
+#endif
 
 enum class EAnimRetargetingMode
 {

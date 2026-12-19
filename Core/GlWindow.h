@@ -99,6 +99,7 @@ void MoveCamera(float YawDelta, float PitchDelta, float DistDelta = 0, float Pan
 void FocusCameraOnPoint(const CVec3 &center);
 void SetDistScale(float scale);
 void SetViewOffset(const CVec3 &offset);
+void SetViewBounds(const CVec3 &offset, float scale);
 void ResetView();
 void SetCameraAngles(float yaw, float pitch, float roll = 0.0f);
 float GetCameraFOV();

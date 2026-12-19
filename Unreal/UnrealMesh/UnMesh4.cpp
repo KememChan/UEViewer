@@ -3697,20 +3697,45 @@ void UStaticMesh4::ConvertSourceModels()
 {
 	guard(FMorphTargetLODModel::Serialize4);
 
-	Lod.Vertices.Serialize2<FMorphTargetDelta::Serialize4>(Ar);
-	Ar << Lod.NumBaseMeshVerts;
-	DBG_SKEL("MorphLod: %d verts, MeshVerts = %d\n", Lod.Vertices.Num(), Lod.NumBaseMeshVerts);
-
-	if (FEditorObjectVersion::Get(Ar) >= FEditorObjectVersion::AddedMorphTargetSectionIndices)
+	if (Ar.Game >= GAME_UE5(4))
 	{
+		// UE5.4+ cooked morph targets: vertex data may be stripped for cooked builds
+		// (the source vertex stream is replaced by a NumVertices counter).
+		bool bVerticesAreStrippedForCookedBuilds = false;
+		Ar << bVerticesAreStrippedForCookedBuilds;
+		if (bVerticesAreStrippedForCookedBuilds)
+		{
+			int32 NumVertices = 0;
+			Ar << NumVertices;
+			Lod.Vertices.Empty();
+		}
+		else
+		{
+			Lod.Vertices.Serialize2<FMorphTargetDelta::Serialize4>(Ar);
+		}
+		Ar << Lod.NumBaseMeshVerts;
+		DBG_SKEL("MorphLod: %d verts, MeshVerts = %d\n", Lod.Vertices.Num(), Lod.NumBaseMeshVerts);
 		Ar << Lod.SectionIndices;
-	}
-
-	if (Ar.Game >= GAME_UE4(20))
-	{
-		// Actually using FFortniteMainBranchObjectVersion::SaveGeneratedMorphTargetByEngine
-		bool bGeneratedByEngine;
+		bool bGeneratedByEngine = false;
 		Ar << bGeneratedByEngine;
+	}
+	else
+	{
+		Lod.Vertices.Serialize2<FMorphTargetDelta::Serialize4>(Ar);
+		Ar << Lod.NumBaseMeshVerts;
+		DBG_SKEL("MorphLod: %d verts, MeshVerts = %d\n", Lod.Vertices.Num(), Lod.NumBaseMeshVerts);
+
+		if (FEditorObjectVersion::Get(Ar) >= FEditorObjectVersion::AddedMorphTargetSectionIndices)
+		{
+			Ar << Lod.SectionIndices;
+		}
+
+		if (Ar.Game >= GAME_UE4(20))
+		{
+			// Actually using FFortniteMainBranchObjectVersion::SaveGeneratedMorphTargetByEngine
+			bool bGeneratedByEngine;
+			Ar << bGeneratedByEngine;
+		}
 	}
 
 	unguard;

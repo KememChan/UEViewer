@@ -167,6 +167,10 @@ struct FAnimSlotGroup
 	END_PROP_TABLE
 };
 
+// When enabled, animation PostLoad only registers metadata placeholders; decoding
+// is deferred until a sequence is selected/played/exported.
+extern bool GDeferAnimConversion;
+
 class USkeleton : public UObject
 {
 	DECLARE_CLASS(USkeleton, UObject);
@@ -205,6 +209,8 @@ public:
 
 	// Convert a single UAnimSequence to internal animation format
 	void ConvertAnims(UAnimSequence4* Seq);
+	// Register a metadata-only placeholder which will be decoded on demand
+	void AddDeferredAnim(UAnimSequence4* Seq);
 };
 
 

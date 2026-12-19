@@ -686,12 +686,14 @@ static int ExceptionFilter(EXCEPTION_POINTERS* ep)
 }
 #endif
 
-static bool SafeReadACLData(void* allocptr, void* Pos, void* Rot, void* Scale)
+static bool SafeReadACLData(void* allocptr, void* Pos, void* Rot, void* Scale,
+	const float* RefPositions, const float* RefRotations, const float* RefScales,
+	const int* TrackToBone, int NumBones, int NumTracks)
 {
 #if _WIN32
 	__try
 	{
-		nReadACLData(allocptr, Pos, Rot, Scale);
+		nReadACLDataEx(allocptr, Pos, Rot, Scale, RefPositions, RefRotations, RefScales, TrackToBone, NumBones, NumTracks);
 		return true;
 	}
 	__except (ExceptionFilter(GetExceptionInformation()))
@@ -699,9 +701,20 @@ static bool SafeReadACLData(void* allocptr, void* Pos, void* Rot, void* Scale)
 		return false;
 	}
 #else
-	nReadACLData(allocptr, Pos, Rot, Scale);
+	nReadACLDataEx(allocptr, Pos, Rot, Scale, RefPositions, RefRotations, RefScales, TrackToBone, NumBones, NumTracks);
 	return true;
 #endif
+}
+
+bool GDeferAnimConversion = false;
+
+static void InitCAnimSequenceMetadata(CAnimSequence* Dst, UAnimSequence4* Seq)
+{
+	Dst->Name      = Seq->Name;
+	Dst->NumFrames = Seq->NumFrames;
+	Dst->Rate      = Seq->SequenceLength != 0.0f ? (Seq->NumFrames / Seq->SequenceLength * Seq->RateScale) : 0.0f;
+	Dst->bAdditive = Seq->AdditiveAnimType != AAT_None;
+	Dst->AdditiveType = (int)Seq->AdditiveAnimType;
 }
 
 void USkeleton::ConvertAnims(UAnimSequence4* Seq)
@@ -793,6 +806,8 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 //	DBG("----------- Skeleton %s: %d seq, %d bones -----------\n", Name, Anims.Num(), ReferenceSkeleton.RefBoneInfo.Num());
 
 	int NumTracks = Seq->GetNumTracks();
+	int NumBones = ReferenceSkeleton.RefBoneInfo.Num();
+
 
 #if DEBUG_DECOMPRESS
 	appPrintf("Sequence %s: %d bones, %d offsets (%g per bone), %d frames, %d compressed data\n"
@@ -852,17 +867,28 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 		return;
 	}*/
 
-	// Store UAnimSequence in 'OriginalAnims' array, we just need it from time to time
-	OriginalAnims.Add(Seq);
+	// Reuse the placeholder created by deferred/lazy loading (Find Animations),
+	// otherwise create a regular CAnimSequence entry.
+	CAnimSequence* Dst = NULL;
+	for (int i = 0; i < AnimSet->Sequences.Num(); i++)
+	{
+		CAnimSequence* Existing = AnimSet->Sequences[i];
+		if (Existing->bDeferred && Existing->OriginalSequence == Seq)
+		{
+			Dst = Existing;
+			break;
+		}
+	}
+	if (!Dst)
+	{
+		// Store UAnimSequence in 'OriginalAnims' array, we just need it from time to time
+		OriginalAnims.Add(Seq);
 
-	// Create CAnimSequence
-	CAnimSequence *Dst = new CAnimSequence(Seq);
-	AnimSet->Sequences.Add(Dst);
-	Dst->Name      = Seq->Name;
-	Dst->NumFrames = Seq->NumFrames;
-	Dst->Rate      = Seq->NumFrames / Seq->SequenceLength * Seq->RateScale;
-	Dst->bAdditive = Seq->AdditiveAnimType != AAT_None;
-	Dst->AdditiveType = (int)Seq->AdditiveAnimType;
+		// Create CAnimSequence
+		Dst = new CAnimSequence(Seq);
+		AnimSet->Sequences.Add(Dst);
+		InitCAnimSequenceMetadata(Dst, Seq);
+	}
 
 	// Store information for animation retargeting.
 	// Reference: UAnimSequence::GetRetargetTransforms()
@@ -962,7 +988,31 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 		TArray<FVector> ScaleKeys;
 		ScaleKeys.AddUninitialized(NumKeys);
 
-		bool bOk = SafeReadACLData(allocptr, PosKeys.GetData(), RotKeys.GetData(), ScaleKeys.GetData());
+		// ACL may omit constant/unused sub-tracks (most commonly bind-pose translations
+		// or rotations). Supply the skeleton reference pose so the decoder writes the
+		// correct per-bone defaults instead of collapsed identity transforms.
+		TArray<float> RefPositions, RefRotations, RefScales;
+		RefPositions.AddUninitialized(NumBones * 3);
+		RefRotations.AddUninitialized(NumBones * 4);
+		RefScales.AddUninitialized(NumBones * 3);
+		for (int b = 0; b < NumBones; b++)
+		{
+			const FTransform& T = ReferenceSkeleton.RefBonePose[b];
+			CVec3 P = CVT(T.Translation);
+			CQuat Q = CVT(T.Rotation);
+			CVec3 S = CVT(T.Scale3D);
+			RefPositions[b * 3 + 0] = P.X; RefPositions[b * 3 + 1] = P.Y; RefPositions[b * 3 + 2] = P.Z;
+			RefRotations[b * 4 + 0] = Q.X; RefRotations[b * 4 + 1] = Q.Y; RefRotations[b * 4 + 2] = Q.Z; RefRotations[b * 4 + 3] = Q.W;
+			RefScales[b * 3 + 0] = S.X; RefScales[b * 3 + 1] = S.Y; RefScales[b * 3 + 2] = S.Z;
+		}
+		TArray<int> TrackToBone;
+		TrackToBone.AddUninitialized(header.NumTracks);
+		for (uint32_t t = 0; t < header.NumTracks; t++)
+			TrackToBone[t] = ((int)t < Seq->GetNumTracks()) ? Seq->GetTrackBoneIndex((int)t) : -1;
+
+		bool bOk = SafeReadACLData(allocptr, PosKeys.GetData(), RotKeys.GetData(), ScaleKeys.GetData(),
+			RefPositions.GetData(), RefRotations.GetData(), RefScales.GetData(),
+			TrackToBone.GetData(), NumBones, (int)header.NumTracks);
 		if (!bOk)
 		{
 			appPrintf("WARNING: SafeReadACLData failed for %s, falling back to identity transforms\n", Seq->Name);
@@ -978,11 +1028,10 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 		ScaleKeys.Empty();
 #endif
 
-		for (int BoneIndex = 0; BoneIndex < ReferenceSkeleton.RefBoneInfo.Num(); BoneIndex++)
+		for (int BoneIndex = 0; BoneIndex < NumBones; BoneIndex++)
 		{
 			CAnimTrack* A = new CAnimTrack;
 			Dst->Tracks.Add(A);
-
 			int TrackIndex = Seq->FindTrackForBoneIndex(BoneIndex);
 
 			if (TrackIndex < 0)
@@ -1011,11 +1060,10 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 
 		bool HasTimeTracks = (Seq->KeyEncodingFormat == AKF_VariableKeyLerp);
 
-		for (int BoneIndex = 0; BoneIndex < ReferenceSkeleton.RefBoneInfo.Num(); BoneIndex++)
+		for (int BoneIndex = 0; BoneIndex < NumBones; BoneIndex++)
 		{
-			CAnimTrack *A = new CAnimTrack;
+			CAnimTrack* A = new CAnimTrack;
 			Dst->Tracks.Add(A);
-
 			int TrackIndex = Seq->FindTrackForBoneIndex(BoneIndex);
 
 			if (TrackIndex < 0)
@@ -1232,7 +1280,39 @@ void USkeleton::ConvertAnims(UAnimSequence4* Seq)
 	Seq->CompressedTrackOffsets.Empty();
 	Seq->SerializedByteStream.Empty();
 
+	Dst->bDeferred = false;
 	unguardf("Skel=%s Anim=%s", Name, Seq->Name);
+}
+
+void USkeleton::AddDeferredAnim(UAnimSequence4* Seq)
+{
+	guard(USkeleton::AddDeferredAnim);
+	if (!Seq) return;
+
+	if (!ConvertedAnim)
+		ConvertAnims(NULL);
+
+	CAnimSequence* Dst = new CAnimSequence(Seq);
+	Dst->bDeferred = true;
+	InitCAnimSequenceMetadata(Dst, Seq);
+
+	OriginalAnims.Add(Seq);
+	ConvertedAnim->Sequences.Add(Dst);
+	unguard;
+}
+
+void EnsureCAnimSequenceConverted(const CAnimSequence* Seq)
+{
+	guard(EnsureCAnimSequenceConverted);
+	if (!Seq || !Seq->bDeferred)
+		return;
+
+	UAnimSequence4* Seq4 = const_cast<UAnimSequence4*>(static_cast<const UAnimSequence4*>(Seq->OriginalSequence));
+	if (Seq4 && Seq4->Skeleton)
+	{
+		Seq4->Skeleton->ConvertAnims(Seq4);
+	}
+	unguard;
 }
 
 
@@ -1779,13 +1859,21 @@ void UAnimSequence4::PostLoad()
 	}
 #endif // BAKE_BONE_SCALES
 
-	Skeleton->ConvertAnims(this);
+	if (GDeferAnimConversion)
+	{
+		// Keep raw streams alive; they will be decoded on first access.
+		Skeleton->AddDeferredAnim(this);
+	}
+	else
+	{
+		Skeleton->ConvertAnims(this);
 
-	// Release original animation data to save memory
-	RawAnimationData.Empty();
-	CompressedByteStream.Empty();
-	CompressedTrackOffsets.Empty();
-	SerializedByteStream.Empty();
+		// Release original animation data to save memory
+		RawAnimationData.Empty();
+		CompressedByteStream.Empty();
+		CompressedTrackOffsets.Empty();
+		SerializedByteStream.Empty();
+	}
 
 	unguard;
 }
