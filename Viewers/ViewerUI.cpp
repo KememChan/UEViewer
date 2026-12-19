@@ -19,6 +19,7 @@
 #include "UI/UITheme.h"
 #include "UI/UIManager.h"
 #include "imgui.h"
+#include "UIManager.h"
 #include "backends/imgui_impl_sdl2.h"
 #include "backends/imgui_impl_opengl2.h"
 
@@ -220,9 +221,7 @@ void NewFrame()
 {
 	if (!bInitialized) return;
 
-	ImGui_ImplOpenGL2_NewFrame();
-	ImGui_ImplSDL2_NewFrame();
-	ImGui::NewFrame();
+	UIManager::BeginFrame();
 }
 
 void ToggleVisible()

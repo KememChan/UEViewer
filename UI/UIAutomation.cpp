@@ -433,6 +433,568 @@ static std::string HandleLogs(const std::map<std::string, std::string>& params)
 	return out;
 }
 
+static void CompleteOk(const std::shared_ptr<AutomationRequest>& req, const std::string& resultJson);
+static void CompleteError(const std::shared_ptr<AutomationRequest>& req, const std::string& message);
+
+// ---------------------------------------------------------------------------
+// Synthetic ImGui input scripts (frame-stepped, never touches OS mouse/keys)
+// ---------------------------------------------------------------------------
+
+struct InputStep
+{
+	enum EType
+	{
+		MOUSE_POS,
+		MOUSE_BUTTON,
+		MOUSE_WHEEL,
+		MODS,
+		TEXT,
+		KEY,
+	};
+	EType type = MOUSE_POS;
+	float x = 0, y = 0, dx = 0, dy = 0;
+	int button = 0;
+	bool down = false;
+	bool mods[4] = { false, false, false, false }; // ctrl, shift, alt, super
+	std::string text;
+	int key = 0; // ImGuiKey
+};
+
+struct InputScript
+{
+	std::vector<InputStep> steps;
+	size_t nextStep = 0;
+	bool finished = false;
+	std::shared_ptr<AutomationRequest> req;
+};
+
+static std::deque<InputScript> gInputScripts;
+static bool gPointerActive = false;
+static float gSynthMouseX = 0, gSynthMouseY = 0;
+static bool gSynthButtons[3] = { false, false, false };
+static bool gButtonsSent[3] = { false, false, false };
+static bool gSynthMods[4] = { false, false, false, false };
+static bool gModsSent[4] = { false, false, false, false };
+static int gImguiClickCount = 0;
+static int gImguiLastClickFrame = -1;
+
+static bool GetParamFloat(const std::map<std::string, std::string>& params, const char* key, float& out)
+{
+	auto it = params.find(key);
+	if (it == params.end() || it->second.empty()) return false;
+	char* endPtr = NULL;
+	double v = strtod(it->second.c_str(), &endPtr);
+	if (endPtr == it->second.c_str() || (endPtr && *endPtr != 0)) return false;
+	out = (float)v;
+	return true;
+}
+
+static bool GetParamIntChecked(const std::map<std::string, std::string>& params, const char* key, int& out)
+{
+	auto it = params.find(key);
+	if (it == params.end() || it->second.empty()) return false;
+	char* endPtr = NULL;
+	long v = strtol(it->second.c_str(), &endPtr, 10);
+	if (endPtr == it->second.c_str() || (endPtr && *endPtr != 0)) return false;
+	out = (int)v;
+	return true;
+}
+
+static bool ParseModsString(const std::string& s, bool mods[4])
+{
+	for (int i = 0; i < 4; i++) mods[i] = false;
+	if (s.empty()) return true;
+	size_t pos = 0;
+	while (pos <= s.size())
+	{
+		size_t comma = s.find(',', pos);
+		std::string token = LowerTrim((comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos));
+		if (token == "ctrl" || token == "control") mods[0] = true;
+		else if (token == "shift") mods[1] = true;
+		else if (token == "alt") mods[2] = true;
+		else if (token == "super" || token == "win" || token == "cmd") mods[3] = true;
+		else if (!token.empty()) return false;
+		if (comma == std::string::npos) break;
+		pos = comma + 1;
+	}
+	return true;
+}
+
+static int ParseImGuiKeyToken(const std::string& token)
+{
+	if (token.size() == 1)
+	{
+		char c = token[0];
+		if (c >= 'a' && c <= 'z') return (int)ImGuiKey_A + (c - 'a');
+		if (c >= '0' && c <= '9') return (int)ImGuiKey_0 + (c - '0');
+	}
+	if (token == "enter" || token == "return") return (int)ImGuiKey_Enter;
+	if (token == "escape" || token == "esc") return (int)ImGuiKey_Escape;
+	if (token == "tab") return (int)ImGuiKey_Tab;
+	if (token == "backspace") return (int)ImGuiKey_Backspace;
+	if (token == "delete" || token == "del") return (int)ImGuiKey_Delete;
+	if (token == "space") return (int)ImGuiKey_Space;
+	if (token == "left") return (int)ImGuiKey_LeftArrow;
+	if (token == "right") return (int)ImGuiKey_RightArrow;
+	if (token == "up") return (int)ImGuiKey_UpArrow;
+	if (token == "down") return (int)ImGuiKey_DownArrow;
+	if (token == "home") return (int)ImGuiKey_Home;
+	if (token == "end") return (int)ImGuiKey_End;
+	if (token == "pageup" || token == "page_up") return (int)ImGuiKey_PageUp;
+	if (token == "pagedown" || token == "page_down") return (int)ImGuiKey_PageDown;
+	if (token == "insert" || token == "ins") return (int)ImGuiKey_Insert;
+	if (token.size() >= 2 && token[0] == 'f')
+	{
+		int n = atoi(token.c_str() + 1);
+		if (n >= 1 && n <= 12) return (int)ImGuiKey_F1 + (n - 1);
+	}
+	return 0;
+}
+
+static bool ParseImGuiKeyCombo(const std::string& combo, int& outKey, bool mods[4])
+{
+	for (int i = 0; i < 4; i++) mods[i] = false;
+	std::vector<std::string> tokens;
+	size_t pos = 0;
+	while (pos <= combo.size())
+	{
+		size_t plus = combo.find('+', pos);
+		std::string token = LowerTrim((plus == std::string::npos) ? combo.substr(pos) : combo.substr(pos, plus - pos));
+		if (!token.empty()) tokens.push_back(token);
+		if (plus == std::string::npos) break;
+		pos = plus + 1;
+	}
+	if (tokens.empty()) return false;
+	for (size_t i = 0; i + 1 < tokens.size(); i++)
+	{
+		const std::string& t = tokens[i];
+		if (t == "ctrl" || t == "control") mods[0] = true;
+		else if (t == "shift") mods[1] = true;
+		else if (t == "alt") mods[2] = true;
+		else if (t == "super" || t == "win" || t == "cmd") mods[3] = true;
+		else return false;
+	}
+	outKey = ParseImGuiKeyToken(tokens.back());
+	return outKey != 0;
+}
+
+static std::vector<std::string> SplitUtf8Chunks(const std::string& text, size_t maxChars)
+{
+	std::vector<std::string> chunks;
+	std::string current;
+	size_t chars = 0;
+	for (size_t i = 0; i < text.size(); i++)
+	{
+		unsigned char c = (unsigned char)text[i];
+		bool startsChar = (c & 0xC0) != 0x80;
+		if (startsChar && chars >= maxChars)
+		{
+			chunks.push_back(current);
+			current.clear();
+			chars = 0;
+		}
+		current += (char)c;
+		if (startsChar) chars++;
+	}
+	if (!current.empty() || chunks.empty()) chunks.push_back(current);
+	return chunks;
+}
+
+static bool IsAnyMod(const bool mods[4])
+{
+	return mods[0] || mods[1] || mods[2] || mods[3];
+}
+
+static void MakeModsStep(std::vector<InputStep>& steps, const bool mods[4])
+{
+	InputStep s;
+	s.type = InputStep::MODS;
+	for (int i = 0; i < 4; i++) s.mods[i] = mods[i];
+	steps.push_back(s);
+}
+
+static InputStep MakeMousePosStep(float x, float y)
+{
+	InputStep s;
+	s.type = InputStep::MOUSE_POS;
+	s.x = x; s.y = y;
+	return s;
+}
+
+static InputStep MakeMouseButtonStep(int button, bool down)
+{
+	InputStep s;
+	s.type = InputStep::MOUSE_BUTTON;
+	s.button = button;
+	s.down = down;
+	return s;
+}
+
+static void PushInputScript(const std::shared_ptr<AutomationRequest>& req, std::vector<InputStep>& steps)
+{
+	if (!ImGui::GetCurrentContext())
+	{
+		CompleteError(req, "ImGui context is not initialized");
+		return;
+	}
+	if (steps.empty())
+	{
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	InputScript script;
+	script.steps.swap(steps);
+	script.req = req;
+	gInputScripts.push_back(script);
+}
+
+static bool ParseMouseButton(const std::string& name, int& out)
+{
+	if (name.empty() || name == "left") { out = 0; return true; }
+	if (name == "right") { out = 1; return true; }
+	if (name == "middle") { out = 2; return true; }
+	return false;
+}
+
+static void HandleEnterMaybeError(const std::shared_ptr<AutomationRequest>& req, const char* msg)
+{
+	CompleteError(req, msg);
+}
+
+static void ApplyModifierEvents(ImGuiIO& io)
+{
+	static const ImGuiKey keys[4] = { ImGuiMod_Ctrl, ImGuiMod_Shift, ImGuiMod_Alt, ImGuiMod_Super };
+	for (int i = 0; i < 4; i++)
+	{
+		if (gSynthMods[i] != gModsSent[i])
+		{
+			io.AddKeyEvent(keys[i], gSynthMods[i]);
+			gModsSent[i] = gSynthMods[i];
+		}
+	}
+}
+
+static void ApplyButtonEvents(ImGuiIO& io)
+{
+	for (int i = 0; i < 3; i++)
+	{
+		if (gSynthButtons[i] != gButtonsSent[i])
+		{
+			io.AddMouseButtonEvent(i, gSynthButtons[i]);
+			gButtonsSent[i] = gSynthButtons[i];
+		}
+	}
+}
+
+static bool ParseAppKeyBase(const std::string& token, unsigned& outKey)
+{
+	if (token.size() == 1)
+	{
+		char c = token[0];
+		if (c >= 'a' && c <= 'z') { outKey = (unsigned)c; return true; }
+		if (c >= '0' && c <= '9') { outKey = (unsigned)c; return true; }
+	}
+	if (token == "space") { outKey = SDLK_SPACE; return true; }
+	if (token == "escape" || token == "esc") { outKey = SDLK_ESCAPE; return true; }
+	if (token == "enter" || token == "return") { outKey = SDLK_RETURN; return true; }
+	if (token == "tab") { outKey = SDLK_TAB; return true; }
+	if (token == "backspace") { outKey = SDLK_BACKSPACE; return true; }
+	if (token == "delete" || token == "del") { outKey = SDLK_DELETE; return true; }
+	if (token == "home") { outKey = SDLK_HOME; return true; }
+	if (token == "end") { outKey = SDLK_END; return true; }
+	if (token == "pageup" || token == "page_up") { outKey = SDLK_PAGEUP; return true; }
+	if (token == "pagedown" || token == "page_down") { outKey = SDLK_PAGEDOWN; return true; }
+	if (token == "left") { outKey = SDLK_LEFT; return true; }
+	if (token == "right") { outKey = SDLK_RIGHT; return true; }
+	if (token == "up") { outKey = SDLK_UP; return true; }
+	if (token == "down") { outKey = SDLK_DOWN; return true; }
+	if (token.size() >= 2 && token[0] == 'f')
+	{
+		int n = atoi(token.c_str() + 1);
+		if (n >= 1 && n <= 12) { outKey = SDLK_F1 + (n - 1); return true; }
+	}
+	return false;
+}
+
+static bool HandleAppKeyRequest(const std::shared_ptr<AutomationRequest>& req)
+{
+	auto it = req->params.find("combo");
+	if (it == req->params.end() || it->second.empty())
+	{
+		CompleteError(req, "app_key requires combo");
+		return true;
+	}
+	std::string combo = LowerTrim(it->second);
+	std::vector<std::string> tokens;
+	size_t pos = 0;
+	while (pos <= combo.size())
+	{
+		size_t plus = combo.find('+', pos);
+		std::string token = LowerTrim((plus == std::string::npos) ? combo.substr(pos) : combo.substr(pos, plus - pos));
+		if (!token.empty()) tokens.push_back(token);
+		if (plus == std::string::npos) break;
+		pos = plus + 1;
+	}
+	if (tokens.empty())
+	{
+		CompleteError(req, "app_key: empty combo");
+		return true;
+	}
+	bool ctrl = false, shift = false, alt = false;
+	for (size_t i = 0; i + 1 < tokens.size(); i++)
+	{
+		if (tokens[i] == "ctrl" || tokens[i] == "control") ctrl = true;
+		else if (tokens[i] == "shift") shift = true;
+		else if (tokens[i] == "alt") alt = true;
+		else { CompleteError(req, "app_key: unknown modifier " + tokens[i]); return true; }
+	}
+	unsigned base = 0;
+	if (!ParseAppKeyBase(tokens.back(), base))
+	{
+		CompleteError(req, "app_key: unknown key " + tokens.back());
+		return true;
+	}
+	if (base == SDLK_ESCAPE)
+	{
+		CompleteError(req, "app_key: escape would quit the app; use app_quit");
+		return true;
+	}
+	if (base == SDLK_RETURN && alt)
+	{
+		CompleteError(req, "app_key: alt+enter toggles fullscreen and is not allowed");
+		return true;
+	}
+	if (base == 'o')
+	{
+		CompleteError(req, "app_key: 'o' opens the package browser; use package_browser open_browser");
+		return true;
+	}
+	if (ctrl && (base == 'x' || base == 'p'))
+	{
+		CompleteError(req, "app_key: ctrl+x/ctrl+p open blocking dialogs; use viewer/settings semantic tools");
+		return true;
+	}
+	if (base == 's' && (ctrl || alt))
+	{
+		CompleteError(req, "app_key: ctrl+s/alt+s write screenshot files; use the screenshot tool");
+		return true;
+	}
+	unsigned key = base;
+	if (ctrl) key |= KEY_CTRL;
+	else if (shift) key |= KEY_SHIFT;
+	else if (alt) key |= KEY_ALT;
+	if (!GCurrentApp)
+	{
+		CompleteError(req, "app_key: application is not initialized");
+		return true;
+	}
+	TRY {
+		GCurrentApp->ProcessKey(key, true);
+		GCurrentApp->ProcessKey(key, false);
+	} CATCH {
+		GError.Reset();
+		CompleteError(req, "app_key raised an exception");
+		return true;
+	}
+	CompleteOk(req, "{\"ok\":true}");
+	return true;
+}
+
+static bool HandleInputRequest(const std::shared_ptr<AutomationRequest>& req)
+{
+	const std::map<std::string, std::string>& p = req->params;
+	if (req->op == "mouse_move")
+	{
+		float x, y;
+		if (!GetParamFloat(p, "x", x) || !GetParamFloat(p, "y", y))
+		{
+			CompleteError(req, "mouse_move requires numeric x and y");
+			return true;
+		}
+		std::vector<InputStep> steps;
+		steps.push_back(MakeMousePosStep(x, y));
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "click")
+	{
+		float x, y;
+		if (!GetParamFloat(p, "x", x) || !GetParamFloat(p, "y", y))
+		{
+			CompleteError(req, "click requires numeric x and y");
+			return true;
+		}
+		int button = 0;
+		std::string buttonName;
+		auto bit = p.find("button");
+		if (bit != p.end()) buttonName = LowerTrim(bit->second);
+		if (!ParseMouseButton(buttonName, button))
+		{
+			CompleteError(req, "click: invalid button");
+			return true;
+		}
+		int clicks = 1;
+		if (p.find("clicks") != p.end() && !GetParamIntChecked(p, "clicks", clicks))
+		{
+			CompleteError(req, "click: invalid clicks");
+			return true;
+		}
+		if (clicks < 1) clicks = 1;
+		if (clicks > 3) clicks = 3;
+		bool mods[4];
+		auto mit = p.find("mods");
+		if (!ParseModsString(mit == p.end() ? "" : mit->second, mods))
+		{
+			CompleteError(req, "click: invalid mods");
+			return true;
+		}
+		std::vector<InputStep> steps;
+		if (IsAnyMod(mods)) MakeModsStep(steps, mods);
+		steps.push_back(MakeMousePosStep(x, y));
+		for (int i = 0; i < clicks; i++)
+		{
+			steps.push_back(MakeMouseButtonStep(button, true));
+			steps.push_back(MakeMouseButtonStep(button, false));
+		}
+		if (IsAnyMod(mods))
+		{
+			bool none[4] = { false, false, false, false };
+			MakeModsStep(steps, none);
+		}
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "drag")
+	{
+		float x1, y1, x2, y2;
+		if (!GetParamFloat(p, "x1", x1) || !GetParamFloat(p, "y1", y1) || !GetParamFloat(p, "x2", x2) || !GetParamFloat(p, "y2", y2))
+		{
+			CompleteError(req, "drag requires numeric x1, y1, x2, y2");
+			return true;
+		}
+		int button = 0;
+		std::string buttonName;
+		auto bit = p.find("button");
+		if (bit != p.end()) buttonName = LowerTrim(bit->second);
+		if (!ParseMouseButton(buttonName, button))
+		{
+			CompleteError(req, "drag: invalid button");
+			return true;
+		}
+		int count = 8;
+		if (p.find("steps") != p.end() && !GetParamIntChecked(p, "steps", count))
+		{
+			CompleteError(req, "drag: invalid steps");
+			return true;
+		}
+		if (count < 1) count = 1;
+		if (count > 200) count = 200;
+		bool mods[4];
+		auto mit = p.find("mods");
+		if (!ParseModsString(mit == p.end() ? "" : mit->second, mods))
+		{
+			CompleteError(req, "drag: invalid mods");
+			return true;
+		}
+		std::vector<InputStep> steps;
+		if (IsAnyMod(mods)) MakeModsStep(steps, mods);
+		steps.push_back(MakeMousePosStep(x1, y1));
+		steps.push_back(MakeMouseButtonStep(button, true));
+		for (int i = 1; i <= count; i++)
+		{
+			float t = (float)i / (float)count;
+			steps.push_back(MakeMousePosStep(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t));
+		}
+		steps.push_back(MakeMouseButtonStep(button, false));
+		if (IsAnyMod(mods))
+		{
+			bool none[4] = { false, false, false, false };
+			MakeModsStep(steps, none);
+		}
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "scroll")
+	{
+		float x, y, dy, dx = 0;
+		if (!GetParamFloat(p, "x", x) || !GetParamFloat(p, "y", y) || !GetParamFloat(p, "dy", dy))
+		{
+			CompleteError(req, "scroll requires numeric x, y, dy");
+			return true;
+		}
+		auto dit = p.find("dx");
+		if (dit != p.end() && !dit->second.empty() && !GetParamFloat(p, "dx", dx))
+		{
+			CompleteError(req, "scroll: invalid dx");
+			return true;
+		}
+		std::vector<InputStep> steps;
+		steps.push_back(MakeMousePosStep(x, y));
+		InputStep wheel;
+		wheel.type = InputStep::MOUSE_WHEEL;
+		wheel.dx = dx;
+		wheel.dy = dy;
+		steps.push_back(wheel);
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "type_text")
+	{
+		auto tit = p.find("text");
+		if (tit == p.end())
+		{
+			CompleteError(req, "type_text requires text");
+			return true;
+		}
+		std::vector<std::string> chunks = SplitUtf8Chunks(tit->second, 256);
+		std::vector<InputStep> steps;
+		for (size_t i = 0; i < chunks.size(); i++)
+		{
+			InputStep s;
+			s.type = InputStep::TEXT;
+			s.text = chunks[i];
+			steps.push_back(s);
+		}
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "key")
+	{
+		auto kit = p.find("combo");
+		if (kit == p.end() || kit->second.empty())
+		{
+			CompleteError(req, "key requires combo");
+			return true;
+		}
+		int keyCode = 0;
+		bool mods[4];
+		if (!ParseImGuiKeyCombo(kit->second, keyCode, mods))
+		{
+			CompleteError(req, "key: invalid combo '" + kit->second + "'");
+			return true;
+		}
+		std::vector<InputStep> steps;
+		InputStep downStep;
+		downStep.type = InputStep::KEY;
+		downStep.key = keyCode;
+		downStep.down = true;
+		for (int i = 0; i < 4; i++) downStep.mods[i] = mods[i];
+		steps.push_back(downStep);
+		InputStep upStep;
+		upStep.type = InputStep::KEY;
+		upStep.key = keyCode;
+		upStep.down = false;
+		steps.push_back(upStep);
+		PushInputScript(req, steps);
+		return true;
+	}
+	if (req->op == "app_key")
+	{
+		return HandleAppKeyRequest(req);
+	}
+	return false;
+}
+
 static std::string BuildStateJson()
 {
 	std::string mode = gScreens.empty() ? "idle" : gScreens.back();
@@ -454,6 +1016,7 @@ static std::string BuildStateJson()
 
 	float dispW = 0, dispH = 0, mouseX = 0, mouseY = 0;
 	bool wantMouse = false, wantKeyboard = false;
+	bool mouseDown[3] = { false, false, false };
 	if (ImGui::GetCurrentContext())
 	{
 		ImGuiIO& io = ImGui::GetIO();
@@ -463,6 +1026,7 @@ static std::string BuildStateJson()
 		mouseY = io.MousePos.y;
 		wantMouse = io.WantCaptureMouse;
 		wantKeyboard = io.WantCaptureKeyboard;
+		for (int i = 0; i < 3; i++) mouseDown[i] = io.MouseDown[i];
 	}
 
 	std::string err = GError.History;
@@ -486,6 +1050,8 @@ static std::string BuildStateJson()
 	snprintf(fbuf, sizeof(fbuf), "\"display_width\":%.3f,\"display_height\":%.3f,\"mouse_x\":%.3f,\"mouse_y\":%.3f,",
 		dispW, dispH, mouseX, mouseY);
 	out += fbuf;
+	out += "\"mouse_down\":[" + JsonBool(mouseDown[0]) + "," + JsonBool(mouseDown[1]) + "," + JsonBool(mouseDown[2]) + "],";
+	out += "\"click_count\":" + std::to_string(gImguiClickCount) + ",";
 	out += "\"want_capture_mouse\":" + JsonBool(wantMouse) + ",";
 	out += "\"want_capture_keyboard\":" + JsonBool(wantKeyboard);
 	out += "},";
@@ -512,6 +1078,7 @@ static void CompleteError(const std::shared_ptr<AutomationRequest>& req, const s
 
 static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 {
+	if (HandleInputRequest(req)) return;
 	if (req->op == "state")
 	{
 		CompleteOk(req, BuildStateJson());
@@ -802,10 +1369,87 @@ void Pump()
 
 void BeforeImGuiFrame()
 {
+	if (!ImGui::GetCurrentContext()) return;
+	ImGuiIO& io = ImGui::GetIO();
+
+	InputStep* step = NULL;
+	if (!gInputScripts.empty() && !gInputScripts.front().finished)
+	{
+		InputScript& script = gInputScripts.front();
+		if (script.nextStep < script.steps.size())
+		{
+			step = &script.steps[script.nextStep];
+			// Apply state-changing parts before emitting queued ImGui events.
+			if (step->type == InputStep::MOUSE_POS)
+			{
+				gPointerActive = true;
+				gSynthMouseX = step->x;
+				gSynthMouseY = step->y;
+			}
+			else if (step->type == InputStep::MOUSE_BUTTON)
+			{
+				gPointerActive = true;
+				if (step->button >= 0 && step->button < 3) gSynthButtons[step->button] = step->down;
+			}
+			else if (step->type == InputStep::MODS)
+			{
+				for (int i = 0; i < 4; i++) gSynthMods[i] = step->mods[i];
+			}
+			else if (step->type == InputStep::KEY)
+			{
+				for (int i = 0; i < 4; i++) gSynthMods[i] = step->down ? step->mods[i] : false;
+			}
+		}
+	}
+
+	// Re-assert synthetic pointer state after the SDL backend's NewFrame so the
+	// backend's real-cursor fallback cannot overwrite the synthetic position.
+	if (gPointerActive) io.AddMousePosEvent(gSynthMouseX, gSynthMouseY);
+	ApplyModifierEvents(io);
+	ApplyButtonEvents(io);
+
+	if (step)
+	{
+		switch (step->type)
+		{
+		case InputStep::MOUSE_WHEEL:
+			io.AddMouseWheelEvent(step->dx, step->dy);
+			break;
+		case InputStep::TEXT:
+			if (!step->text.empty()) io.AddInputCharactersUTF8(step->text.c_str());
+			break;
+		case InputStep::KEY:
+			io.AddKeyEvent((ImGuiKey)step->key, step->down);
+			break;
+		default:
+			break;
+		}
+		InputScript& script = gInputScripts.front();
+		script.nextStep++;
+		if (script.nextStep >= script.steps.size()) script.finished = true;
+	}
 }
 
 void OnFrameRendered()
 {
+	if (ImGui::GetCurrentContext())
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		int frame = ImGui::GetFrameCount();
+		if (io.MouseClicked[0] && gImguiLastClickFrame != frame)
+		{
+			gImguiLastClickFrame = frame;
+			gImguiClickCount++;
+		}
+	}
+
+	if (!gInputScripts.empty() && gInputScripts.front().finished)
+	{
+		InputScript script = gInputScripts.front();
+		gInputScripts.pop_front();
+		CompleteOk(script.req, "{\"ok\":true}");
+	}
+
 	if (!gPendingScreenshot) return;
 	std::shared_ptr<AutomationRequest> req = gPendingScreenshot;
 	gPendingScreenshot.reset();

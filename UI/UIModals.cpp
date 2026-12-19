@@ -1,5 +1,6 @@
 #include "UIModals.h"
 #include "UITheme.h"
+#include "UIManager.h"
 #include "UIAutomation.h"
 #include "UIProgress.h"
 #include "MiscStrings.h"
@@ -226,9 +227,7 @@ void ShowErrorModal()
 
 		if (bDone) break;
 
-		ImGui_ImplOpenGL2_NewFrame();
-		ImGui_ImplSDL2_NewFrame();
-		ImGui::NewFrame();
+		UIManager::BeginFrame();
 
 		ImGuiIO& io = ImGui::GetIO();
 		ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -368,9 +367,7 @@ int ShowUE4Version(int verMin, int verMax)
 
 		if (bDone) break;
 
-		ImGui_ImplOpenGL2_NewFrame();
-		ImGui_ImplSDL2_NewFrame();
-		ImGui::NewFrame();
+		UIManager::BeginFrame();
 
 		ImGuiIO& io = ImGui::GetIO();
 		ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -490,9 +487,7 @@ bool ShowUE4AesKey(TArray<FString>& Values)
 
 		if (bDone) break;
 
-		ImGui_ImplOpenGL2_NewFrame();
-		ImGui_ImplSDL2_NewFrame();
-		ImGui::NewFrame();
+		UIManager::BeginFrame();
 
 		ImGuiIO& io = ImGui::GetIO();
 		ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);

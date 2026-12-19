@@ -1,5 +1,6 @@
 #include "UIProgress.h"
 #include "UITheme.h"
+#include "UIManager.h"
 #include "UIAutomation.h"
 #include "GlWindow.h"
 #include <SDL2/SDL.h>
@@ -123,9 +124,7 @@ void UIProgressDialog::DrawFrame()
 
 	if (bCancelled) return;
 
-	ImGui_ImplOpenGL2_NewFrame();
-	ImGui_ImplSDL2_NewFrame();
-	ImGui::NewFrame();
+	UIManager::BeginFrame();
 
 	RenderCurrent();
 

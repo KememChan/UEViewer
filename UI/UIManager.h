@@ -13,6 +13,7 @@ namespace UIManager
 	void Shutdown();
 	bool ProcessEvent(const SDL_Event* evt);
 	void NewFrame();
+	void BeginFrame();
 	void Draw(CObjectViewer* viewer);
 	void Render();
 

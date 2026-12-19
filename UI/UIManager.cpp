@@ -71,13 +71,19 @@ bool ProcessEvent(const SDL_Event* evt)
 	return ViewerUI::ProcessEvent(evt);
 }
 
+void BeginFrame()
+{
+	ImGui_ImplOpenGL2_NewFrame();
+	ImGui_ImplSDL2_NewFrame();
+	UIAutomation::BeforeImGuiFrame();
+	ImGui::NewFrame();
+}
+
 void NewFrame()
 {
 	if (!bInitialized) return;
 
-	ImGui_ImplOpenGL2_NewFrame();
-	ImGui_ImplSDL2_NewFrame();
-	ImGui::NewFrame();
+	BeginFrame();
 }
 
 void Draw(CObjectViewer* viewer)

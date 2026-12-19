@@ -1,5 +1,6 @@
 #include "UIStartup.h"
 #include "UITheme.h"
+#include "UIManager.h"
 #include "UIAutomation.h"
 #include "UIFileDialog.h"
 #include "UISettings.h"
@@ -192,9 +193,7 @@ void UIStartupDialog::DrawOneFrame(SDL_Window* window)
 	ImGuiContext* g = ImGui::GetCurrentContext();
 	if (!g || g->WithinFrameScope) return;
 
-	ImGui_ImplOpenGL2_NewFrame();
-	ImGui_ImplSDL2_NewFrame();
-	ImGui::NewFrame();
+	UIManager::BeginFrame();
 
 	ImGuiIO& io = ImGui::GetIO();
 	ImGui::SetNextWindowPos(ImVec2(0, 0));
