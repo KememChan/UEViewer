@@ -74,6 +74,29 @@ public:
 	int GetSortColumn() const { return SortColumn; }
 	bool IsSortAscending() const { return bSortAscending; }
 
+	const char* GetSearchFilter() const { return SearchFilter; }
+	const char* GetFolderSearchFilter() const { return FolderSearchFilter; }
+	bool IsFlatView() const { return bUseFlatView; }
+	bool IsIncludeSubfolders() const { return bIncludeSubfolders; }
+	const PackageList& GetMultiSelection() const { return MultiSelection; }
+	bool IsAppendMode() const { return bAppendMode; }
+	bool IsDone() const { return bDone; }
+
+	void AutoSetFilter(const char* text);
+	void AutoSetFolderFilter(const char* text);
+	bool AutoSelectFolder(const char* path);
+	int AutoSelectPackage(const char* spec);
+	int AutoAddSelection(const char* spec);
+	void AutoClearSelection();
+	void AutoSelectAll();
+	void AutoSetFlatView(bool value);
+	void AutoSetIncludeSubfolders(bool value);
+	void AutoSetSort(int column, bool ascending);
+	void AutoFinish(EResult result);
+	void AutoStartScan(bool force);
+	void AutoCancelScan();
+	static UIPackageDialog* GetActive();
+
 	CFolderTreeNode* FindFolderNode(const char* fullPath);
 	CFolderTreeNode* FindFolderNode(int folderIndex);
 	void SelectFolder(const char* fullPath);

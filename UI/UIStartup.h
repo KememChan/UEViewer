@@ -15,6 +15,16 @@ public:
 	bool Show();
 	void DrawOneFrame(SDL_Window* window);
 
+	const CStartupSettings& GetOptions() const { return Opt; }
+	CStartupSettings& GetOptions() { return Opt; }
+	bool& GetOverrideRef() { return bOverrideGame; }
+	int& GetSelectedGameRef() { return SelectedGameEnum; }
+	bool IsOverrideChecked() const { return bOverrideGame; }
+	int GetSelectedGame() const { return SelectedGameEnum; }
+	void AutoConfirm() { bConfirmed = true; bDone = true; }
+	void AutoCancel() { bConfirmed = false; bDone = true; }
+	static UIStartupDialog* GetActive();
+
 protected:
 	CStartupSettings& Opt;
 	bool bOverrideGame;

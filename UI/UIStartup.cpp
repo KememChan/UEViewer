@@ -14,6 +14,13 @@
 #include "imgui_internal.h"
 #include <GL/gl.h>
 
+static UIStartupDialog* GActiveStartupDialog = NULL;
+
+UIStartupDialog* UIStartupDialog::GetActive()
+{
+	return GActiveStartupDialog;
+}
+
 UIStartupDialog::UIStartupDialog(CStartupSettings& settings)
 :	Opt(settings)
 ,	bOverrideGame(settings.GameOverride != GAME_UNKNOWN)
@@ -27,6 +34,7 @@ bool UIStartupDialog::Show()
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return false;
 
+	GActiveStartupDialog = this;
 	UIAutomation::ScreenScope automationScreen("startup");
 
 	SDL_SetWindowTitle(window, "UE Viewer - Startup Options");
@@ -139,9 +147,11 @@ bool UIStartupDialog::Show()
 			Opt.SetGameProfile(SelectedGameEnum, *Opt.GamePath, *Opt.AesKeyUrl);
 		}
 
+		GActiveStartupDialog = NULL;
 		return true;
 	}
 
+	GActiveStartupDialog = NULL;
 	return false;
 }
 

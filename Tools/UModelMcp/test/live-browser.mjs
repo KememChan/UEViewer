@@ -1,0 +1,112 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { McpSession } from './mcp-client.mjs';
+
+const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+const fixtureDir = path.join(repoRoot, 'Tests', 'fixtures');
+function findExe() {
+  if (process.env.UMODEL_EXE) return process.env.UMODEL_EXE;
+  const root = path.join(repoRoot, 'umodel_64.exe');
+  if (fs.existsSync(root)) return root;
+  const dist = path.join(repoRoot, 'dist', 'umodel_64.exe');
+  if (fs.existsSync(dist)) return dist;
+  throw new Error('umodel_64.exe not found (set UMODEL_EXE)');
+}
+const exe = findExe();
+function toolText(result) {
+  if (result.isError) throw new Error('Tool error: ' + result.content.map((c) => c.text).join('\n'));
+  return result.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+}
+async function getState(session) {
+  return JSON.parse(toolText(await session.callTool('get_state', {})));
+}
+async function waitForMode(session, mode, timeoutMs) {
+  const t = await session.callTool('wait_for', { mode, timeout_ms: timeoutMs, interval_ms: 100 }, timeoutMs + 10000);
+  if (t.isError) throw new Error('wait_for ' + mode + ' failed: ' + toolText(t));
+  return JSON.parse(toolText(t));
+}
+async function screenshotOk(session, label) {
+  const s = await session.callTool('screenshot', {});
+  if (s.isError) throw new Error(label + ' screenshot failed: ' + toolText(s));
+  const img = s.content.find((item) => item.type === 'image');
+  if (!img || img.mimeType !== 'image/png') throw new Error(label + ' screenshot missing image');
+  const png = Buffer.from(img.data, 'base64');
+  if (!png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) throw new Error(label + ' screenshot bad PNG');
+}
+
+async function phaseStartup() {
+  console.log('--- phase 1: startup dialog state/actions ---');
+  const session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+  try {
+    await session.start();
+    await session.callTool('app_launch', {});
+    const s0 = await getState(session);
+    if (s0.app.mode !== 'startup' || !s0.startup) throw new Error('expected startup mode/state: ' + JSON.stringify({ mode: s0.app.mode, startup: s0.startup }));
+    toolText(await session.callTool('startup', { action: 'set', path: fixtureDir, aes_url: 'http://example.invalid/keys.json', override: true, animation: false }));
+    const s1 = await getState(session);
+    const st1 = s1.startup;
+    if (!st1) throw new Error('startup state missing');
+    if (!st1.path.toLowerCase().replace(/\\/g, '/').includes('/tests/fixtures')) throw new Error('startup path not applied: ' + st1.path);
+    if (st1.aes_url !== 'http://example.invalid/keys.json') throw new Error('aes_url not applied: ' + st1.aes_url);
+    if (st1.override_checked !== true) throw new Error('override not applied');
+    if (st1.use_animation !== false) throw new Error('animation false not applied');
+    toolText(await session.callTool('startup', { action: 'set', animation: true }));
+    const s2 = await getState(session);
+    if (s2.startup.use_animation !== true) throw new Error('animation true not applied');
+    await screenshotOk(session, 'startup');
+    await session.callTool('app_quit', {});
+    console.log('PASS phase 1');
+  } finally {
+    try { await session.callTool('app_quit', {}); } catch {}
+    await session.close();
+  }
+}
+
+async function phaseBrowser() {
+  console.log('--- phase 2: package browser state/actions ---');
+  const session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+  try {
+    await session.start();
+    await session.callTool('app_launch', {});
+    await waitForMode(session, 'startup', 15000);
+    toolText(await session.callTool('startup', { action: 'set', path: fixtureDir, game_tag: 'ue4.27', override: true }));
+    toolText(await session.callTool('startup', { action: 'confirm' }));
+    await waitForMode(session, 'package_browser', 60000);
+    let s = await getState(session);
+    if (!s.package_browser) throw new Error('package_browser state missing');
+    if (!(s.package_browser.all_count >= 0)) throw new Error('bad all_count');
+    toolText(await session.callTool('package_browser', { action: 'set_filter', text: 'test' }));
+    toolText(await session.callTool('package_browser', { action: 'set_folder_filter', text: '' }));
+    const folder = JSON.parse(toolText(await session.callTool('package_browser', { action: 'select_folder', path: '' })));
+    toolText(await session.callTool('package_browser', { action: 'set_flat_view', value: true }));
+    toolText(await session.callTool('package_browser', { action: 'set_include_subfolders', value: true }));
+    toolText(await session.callTool('package_browser', { action: 'set_sort', column: 5, ascending: true }));
+    toolText(await session.callTool('package_browser', { action: 'select_all' }));
+    toolText(await session.callTool('package_browser', { action: 'clear_selection' }));
+    const sel = JSON.parse(toolText(await session.callTool('package_browser', { action: 'select_package', name: 'test' })));
+    if (typeof sel.found !== 'boolean') throw new Error('select_package result missing found: ' + JSON.stringify(sel));
+    const add = JSON.parse(toolText(await session.callTool('package_browser', { action: 'add_selection', name: 'test' })));
+    if (typeof add.found !== 'boolean') throw new Error('add_selection result missing found');
+    s = await getState(session);
+    if (s.package_browser.filter !== 'test') throw new Error('filter not applied: ' + JSON.stringify(s.package_browser));
+    if (s.package_browser.flat_view !== true) throw new Error('flat view not applied');
+    await screenshotOk(session, 'package_browser');
+    toolText(await session.callTool('package_browser', { action: 'cancel' }));
+    // With no package selected the app exits after cancelling the browser.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    try { await session.callTool('app_quit', {}); } catch {}
+    console.log('PASS phase 2');
+  } finally {
+    try { await session.callTool('app_quit', {}); } catch {}
+    await session.close();
+  }
+}
+
+try {
+  await phaseStartup();
+  await phaseBrowser();
+  console.log('LIVE BROWSER SMOKE PASS');
+} catch (error) {
+  console.error('LIVE BROWSER SMOKE FAIL:', error && error.stack ? error.stack : error);
+  process.exitCode = 1;
+}

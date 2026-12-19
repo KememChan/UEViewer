@@ -28,6 +28,10 @@ namespace UIModals
 
 	// Render any pending active modals
 	void RenderActiveModals();
+
+	bool IsAboutOpen();
+	bool IsErrorOpen();
+	bool IsPackageScanOpen();
 }
 
 // Backward-compatibility aliases for dialog headers

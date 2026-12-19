@@ -18,6 +18,13 @@
 #include "UnrealPackage/UnPackage.h"
 #include "Parallel.h"
 
+static UIPackageDialog* GActivePackageDialog = NULL;
+
+UIPackageDialog* UIPackageDialog::GetActive()
+{
+	return GActivePackageDialog;
+}
+
 UIPackageDialog::UIPackageDialog()
 :	ModalResult(CANCEL)
 ,	bDone(false)
@@ -626,15 +633,158 @@ void UIPackageDialog::SelectPackage(UnPackage* package)
 	FilterAndSort();
 }
 
+static bool AutoPackageMatches(const CGameFileInfo* file, const char* spec, bool exact)
+{
+	if (!file || !spec || !spec[0]) return false;
+	FString rel, clean;
+	file->GetRelativeName(rel);
+	file->GetCleanName(clean);
+	const char* relStr = *rel;
+	const char* cleanStr = *clean;
+	const char* last = NULL;
+	for (const char* s = relStr; *s; s++)
+	{
+		if (*s == '/' || *s == '\\') last = s;
+	}
+	const char* base = last ? last + 1 : relStr;
+	auto match = [&](const char* s) -> bool
+	{
+		if (!s || !*s) return false;
+		return exact ? (stricmp(s, spec) == 0) : (appStristr(s, spec) != NULL);
+	};
+	return match(relStr) || match(cleanStr) || match(base);
+}
+
+void UIPackageDialog::AutoSetFilter(const char* text)
+{
+	appStrncpyz(SearchFilter, text ? text : "", sizeof(SearchFilter));
+	FilterAndSort();
+}
+
+void UIPackageDialog::AutoSetFolderFilter(const char* text)
+{
+	appStrncpyz(FolderSearchFilter, text ? text : "", sizeof(FolderSearchFilter));
+	UpdateFolderSearchFilter();
+}
+
+bool UIPackageDialog::AutoSelectFolder(const char* path)
+{
+	if (!RootFolderNode) return false;
+	CFolderTreeNode* node = FindFolderNode(path ? path : "");
+	if (!node) return false;
+	SelectedFolderNode = node;
+	SelectedFolderPath = node->FullPath;
+	SelectedFolderIndex = node->FolderIndex;
+	FilterAndSort();
+	return true;
+}
+
+int UIPackageDialog::AutoSelectPackage(const char* spec)
+{
+	if (!spec || !spec[0]) return -1;
+	const CGameFileInfo* found = NULL;
+	for (int i = 0; i < DisplayedPackages.Num() && !found; i++)
+		if (AutoPackageMatches(DisplayedPackages[i], spec, true)) found = DisplayedPackages[i];
+	for (int i = 0; i < AllPackages.Num() && !found; i++)
+		if (AutoPackageMatches(AllPackages[i], spec, true)) found = AllPackages[i];
+	for (int i = 0; i < DisplayedPackages.Num() && !found; i++)
+		if (AutoPackageMatches(DisplayedPackages[i], spec, false)) found = DisplayedPackages[i];
+	for (int i = 0; i < AllPackages.Num() && !found; i++)
+		if (AutoPackageMatches(AllPackages[i], spec, false)) found = AllPackages[i];
+	if (!found) return -1;
+	MultiSelection.Empty();
+	MultiSelection.Add(found);
+	return AllPackages.FindItem(found);
+}
+
+int UIPackageDialog::AutoAddSelection(const char* spec)
+{
+	if (!spec || !spec[0]) return -1;
+	const CGameFileInfo* found = NULL;
+	for (int i = 0; i < DisplayedPackages.Num() && !found; i++)
+		if (AutoPackageMatches(DisplayedPackages[i], spec, true)) found = DisplayedPackages[i];
+	for (int i = 0; i < AllPackages.Num() && !found; i++)
+		if (AutoPackageMatches(AllPackages[i], spec, true)) found = AllPackages[i];
+	for (int i = 0; i < DisplayedPackages.Num() && !found; i++)
+		if (AutoPackageMatches(DisplayedPackages[i], spec, false)) found = DisplayedPackages[i];
+	for (int i = 0; i < AllPackages.Num() && !found; i++)
+		if (AutoPackageMatches(AllPackages[i], spec, false)) found = AllPackages[i];
+	if (!found) return -1;
+	if (MultiSelection.FindItem(found) < 0) MultiSelection.Add(found);
+	return AllPackages.FindItem(found);
+}
+
+void UIPackageDialog::AutoClearSelection()
+{
+	MultiSelection.Empty();
+}
+
+void UIPackageDialog::AutoSelectAll()
+{
+	MultiSelection.Empty(DisplayedPackages.Num());
+	for (int i = 0; i < DisplayedPackages.Num(); i++)
+		MultiSelection.Add(DisplayedPackages[i]);
+}
+
+void UIPackageDialog::AutoSetFlatView(bool value)
+{
+	bUseFlatView = value;
+	FilterAndSort();
+}
+
+void UIPackageDialog::AutoSetIncludeSubfolders(bool value)
+{
+	bIncludeSubfolders = value;
+	FilterAndSort();
+}
+
+void UIPackageDialog::AutoSetSort(int column, bool ascending)
+{
+	if (column < 0) column = 0;
+	if (column > 5) column = 5;
+	SetSort(column, ascending);
+}
+
+void UIPackageDialog::AutoFinish(EResult result)
+{
+	ModalResult = result;
+	bDone = true;
+}
+
+void UIPackageDialog::AutoStartScan(bool force)
+{
+	if (ScanState.bActive) return;
+	PackageList list;
+	if (MultiSelection.Num() > 0)
+	{
+		for (int i = 0; i < MultiSelection.Num(); i++) list.Add(MultiSelection[i]);
+	}
+	else
+	{
+		for (int i = 0; i < AllPackages.Num(); i++) list.Add(AllPackages[i]);
+	}
+	if (list.Num() > 0)
+	{
+		StartScan(list, force ? "Rescanning Package Content" : "Scanning Package Content", force);
+	}
+}
+
+void UIPackageDialog::AutoCancelScan()
+{
+	CMutex::ScopedLock Lock(ScanState.Mutex);
+	ScanState.bCancelled = true;
+}
+
 UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 {
 	bAppendMode = inAppendMode;
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return CANCEL;
 
-	UIAutomation::ScreenScope automationScreen("package_browser");
-
 	InitPackagesAndFolders();
+
+	UIAutomation::ScreenScope automationScreen("package_browser");
+	GActivePackageDialog = this;
 
 	ModalResult = CANCEL;
 	bDone = false;
@@ -739,6 +889,7 @@ UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 		SelectedPackages.Add(MultiSelection[i]);
 	}
 
+	GActivePackageDialog = NULL;
 	return ModalResult;
 }
 

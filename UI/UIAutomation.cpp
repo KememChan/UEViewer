@@ -31,6 +31,11 @@
 
 #include "UIAutomation.h"
 #include "GlWindow.h"
+#include "UIManager.h"
+#include "UIStartup.h"
+#include "UIPackageBrowser.h"
+#include "UIModals.h"
+#include "GameDatabase.h"
 
 namespace UIAutomation
 {
@@ -995,6 +1000,436 @@ static bool HandleInputRequest(const std::shared_ptr<AutomationRequest>& req)
 	return false;
 }
 
+static bool GetParamString(const std::map<std::string, std::string>& params, const char* key, std::string& out)
+{
+	auto it = params.find(key);
+	if (it == params.end()) return false;
+	out = it->second;
+	return true;
+}
+
+static bool ParseBoolValue(const std::string& v, bool& out)
+{
+	if (v == "1" || v == "true" || v == "TRUE" || v == "True" || v == "on") { out = true; return true; }
+	if (v == "0" || v == "false" || v == "FALSE" || v == "False" || v == "off" || v.empty()) { out = false; return true; }
+	return false;
+}
+
+static bool ResolveGameTagChecked(const std::string& tag, int& outGame, std::string& error)
+{
+	if (tag.empty()) { error = "startup: empty game_tag"; return false; }
+	if (!strnicmp(tag.c_str(), "ue4.", 4))
+	{
+		const char* v = tag.c_str() + 4;
+		if (!*v) { error = "startup: invalid game_tag " + tag; return false; }
+		for (const char* s = v; *s; s++)
+		{
+			if (!isdigit((unsigned char)*s)) { error = "startup: invalid game_tag " + tag; return false; }
+		}
+		int n = atoi(v);
+		if (n > LATEST_SUPPORTED_UE4_VERSION)
+		{
+			error = "startup: unsupported ue4 version tag " + tag;
+			return false;
+		}
+	}
+	int g = FindGameTag(tag.c_str());
+	if (g == -1)
+	{
+		error = "startup: unknown game_tag " + tag;
+		return false;
+	}
+	outGame = g;
+	return true;
+}
+
+static bool ParsePlatformValue(const std::string& s, int& out)
+{
+	std::string v = LowerTrim(s);
+	if (v.empty()) return false;
+	if (v == "auto" || v == "unknown") { out = PLATFORM_UNKNOWN; return true; }
+	if (v == "pc" || v == "windows") { out = PLATFORM_PC; return true; }
+	if (v == "xbox360") { out = PLATFORM_XBOX360; return true; }
+	if (v == "ps3") { out = PLATFORM_PS3; return true; }
+	if (v == "ps4") { out = PLATFORM_PS4; return true; }
+	if (v == "switch" || v == "nsw") { out = PLATFORM_SWITCH; return true; }
+	if (v == "ios") { out = PLATFORM_IOS; return true; }
+	if (v == "android") { out = PLATFORM_ANDROID; return true; }
+	char* endPtr = NULL;
+	long n = strtol(v.c_str(), &endPtr, 10);
+	if (endPtr != v.c_str() && *endPtr == 0) { out = (int)n; return true; }
+	return false;
+}
+
+static bool ParseCompressionValue(const std::string& s, int& out)
+{
+	std::string v = LowerTrim(s);
+	if (v.empty()) return false;
+	if (v == "auto" || v == "default") { out = 0; return true; }
+	if (v == "lzo") { out = COMPRESS_LZO; return true; }
+	if (v == "zlib") { out = COMPRESS_ZLIB; return true; }
+	if (v == "lzx") { out = COMPRESS_LZX; return true; }
+	char* endPtr = NULL;
+	long n = strtol(v.c_str(), &endPtr, 10);
+	if (endPtr != v.c_str() && *endPtr == 0) { out = (int)n; return true; }
+	return false;
+}
+
+static std::string BuildStartupJson(UIStartupDialog* dlg)
+{
+	if (!dlg) return "null";
+	const CStartupSettings& o = dlg->GetOptions();
+	std::string out = "{";
+	out += "\"path\":" + JsonString(*o.GamePath) + ",";
+	out += "\"game_override\":" + std::to_string(o.GameOverride) + ",";
+	out += "\"selected_game\":" + std::to_string(dlg->GetSelectedGame()) + ",";
+	out += "\"override_checked\":" + JsonBool(dlg->IsOverrideChecked()) + ",";
+	out += "\"aes_url\":" + JsonString(*o.AesKeyUrl) + ",";
+	out += "\"use_skeletal_mesh\":" + JsonBool(o.UseSkeletalMesh) + ",";
+	out += "\"use_animation\":" + JsonBool(o.UseAnimation) + ",";
+	out += "\"use_static_mesh\":" + JsonBool(o.UseStaticMesh) + ",";
+	out += "\"use_vert_mesh\":" + JsonBool(o.UseVertMesh) + ",";
+	out += "\"use_texture\":" + JsonBool(o.UseTexture) + ",";
+	out += "\"use_morph_target\":" + JsonBool(o.UseMorphTarget) + ",";
+	out += "\"use_lightmap_texture\":" + JsonBool(o.UseLightmapTexture) + ",";
+	out += "\"use_sound\":" + JsonBool(o.UseSound) + ",";
+	out += "\"use_scaleform\":" + JsonBool(o.UseScaleForm) + ",";
+	out += "\"use_facefx\":" + JsonBool(o.UseFaceFx) + ",";
+	out += "\"platform\":" + std::to_string(o.Platform) + ",";
+	out += "\"package_compression\":" + std::to_string(o.PackageCompression);
+	out += "}";
+	return out;
+}
+
+static std::string BuildPackageBrowserJson(UIPackageDialog* dlg)
+{
+	if (!dlg) return "null";
+	std::string out = "{";
+	out += "\"append_mode\":" + JsonBool(dlg->IsAppendMode()) + ",";
+	out += "\"all_count\":" + std::to_string(dlg->GetAllPackages().Num()) + ",";
+	out += "\"displayed_count\":" + std::to_string(dlg->GetDisplayedPackages().Num()) + ",";
+	out += "\"filter\":" + JsonString(dlg->GetSearchFilter()) + ",";
+	out += "\"folder_filter\":" + JsonString(dlg->GetFolderSearchFilter()) + ",";
+	out += "\"selected_folder_path\":" + JsonString(*dlg->GetSelectedFolderPath()) + ",";
+	out += "\"flat_view\":" + JsonBool(dlg->IsFlatView()) + ",";
+	out += "\"include_subfolders\":" + JsonBool(dlg->IsIncludeSubfolders()) + ",";
+	out += "\"sort_column\":" + std::to_string(dlg->GetSortColumn()) + ",";
+	out += "\"sort_ascending\":" + JsonBool(dlg->IsSortAscending()) + ",";
+	const UIPackageDialog::PackageList& sel = dlg->GetMultiSelection();
+	out += "\"selected_count\":" + std::to_string(sel.Num()) + ",";
+	out += "\"selected\":[";
+	FString tmp;
+	int selCount = sel.Num();
+	if (selCount > 500) selCount = 500;
+	for (int i = 0; i < selCount; i++)
+	{
+		if (i) out += ",";
+		sel[i]->GetRelativeName(tmp);
+		out += JsonString(*tmp);
+	}
+	out += "],";
+	out += "\"displayed\":[";
+	const UIPackageDialog::PackageList& disp = dlg->GetDisplayedPackages();
+	int dispCount = disp.Num();
+	if (dispCount > 200) dispCount = 200;
+	for (int i = 0; i < dispCount; i++)
+	{
+		const CGameFileInfo* f = disp[i];
+		if (i) out += ",";
+		f->GetRelativeName(tmp);
+		out += "{\"name\":" + JsonString(*tmp);
+		out += ",\"path\":" + JsonString(*f->GetPath());
+		out += ",\"scanned\":" + JsonBool(f->IsPackageScanned);
+		out += ",\"skeletal\":" + std::to_string((unsigned)f->NumSkeletalMeshes);
+		out += ",\"static_meshes\":" + std::to_string((unsigned)f->NumStaticMeshes);
+		out += ",\"animations\":" + std::to_string((unsigned)f->NumAnimations);
+		out += ",\"textures\":" + std::to_string((unsigned)f->NumTextures);
+		out += ",\"size_kb\":" + std::to_string((long long)f->SizeInKb + (long long)f->ExtraSizeInKb);
+		out += "}";
+	}
+	out += "],";
+	bool scanActive, scanCancelled, scanCompleted, scanSuccess, scanForce;
+	int scanCur, scanTotal;
+	char scanFile[256], scanTitle[64];
+	{
+		CMutex::ScopedLock lock(dlg->ScanState.Mutex);
+		scanActive = dlg->ScanState.bActive;
+		scanCancelled = dlg->ScanState.bCancelled;
+		scanCompleted = dlg->ScanState.bCompleted;
+		scanSuccess = dlg->ScanState.bSuccess;
+		scanCur = dlg->ScanState.Current;
+		scanTotal = dlg->ScanState.Total;
+		scanForce = dlg->ScanState.bForceRescan;
+		appStrncpyz(scanFile, dlg->ScanState.CurrentFile, sizeof(scanFile));
+		appStrncpyz(scanTitle, dlg->ScanState.Title, sizeof(scanTitle));
+	}
+	out += "\"scan\":{";
+	out += "\"active\":" + JsonBool(scanActive);
+	out += ",\"cancelled\":" + JsonBool(scanCancelled);
+	out += ",\"completed\":" + JsonBool(scanCompleted);
+	out += ",\"success\":" + JsonBool(scanSuccess);
+	out += ",\"current\":" + std::to_string(scanCur);
+	out += ",\"total\":" + std::to_string(scanTotal);
+	out += ",\"current_file\":" + JsonString(scanFile);
+	out += ",\"title\":" + JsonString(scanTitle);
+	out += ",\"force_rescan\":" + JsonBool(scanForce);
+	out += "}";
+	out += "}";
+	return out;
+}
+
+static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
+{
+	UIStartupDialog* dlg = UIStartupDialog::GetActive();
+	if (!dlg)
+	{
+		CompleteError(req, "startup dialog is not active");
+		return;
+	}
+	const std::map<std::string, std::string>& params = req->params;
+	std::string action;
+	if (!GetParamString(params, "action", action) || action.empty())
+	{
+		CompleteError(req, "startup requires action");
+		return;
+	}
+	if (action == "confirm")
+	{
+		dlg->AutoConfirm();
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "cancel")
+	{
+		dlg->AutoCancel();
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action != "set")
+	{
+		CompleteError(req, "unknown startup action: " + action);
+		return;
+	}
+	static const char* known[] = {
+		"op", "action", "path", "game_tag", "game_override", "aes_url", "override",
+		"skeletal", "animation", "static", "vert", "texture", "morph", "lightmap",
+		"sound", "scaleform", "facefx", "platform", "compression"
+	};
+	for (auto it = params.begin(); it != params.end(); ++it)
+	{
+		bool ok = false;
+		for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+		{
+			if (it->first == known[i]) { ok = true; break; }
+		}
+		if (!ok)
+		{
+			CompleteError(req, "startup: unknown field " + it->first);
+			return;
+		}
+	}
+	CStartupSettings& o = dlg->GetOptions();
+	for (auto it = params.begin(); it != params.end(); ++it)
+	{
+		const std::string& key = it->first;
+		const std::string& val = it->second;
+		if (key == "op" || key == "action") continue;
+		if (key == "path") { o.SetPath(val.c_str()); continue; }
+		if (key == "aes_url") { o.AesKeyUrl = val.c_str(); continue; }
+		if (key == "game_tag")
+		{
+			int gameEnum = 0;
+			std::string err;
+			if (!ResolveGameTagChecked(val, gameEnum, err)) { CompleteError(req, err); return; }
+			dlg->GetSelectedGameRef() = gameEnum;
+			dlg->GetOverrideRef() = true;
+			continue;
+		}
+		if (key == "game_override")
+		{
+			char* endPtr = NULL;
+			long g = strtol(val.c_str(), &endPtr, 10);
+			if (endPtr == val.c_str() || *endPtr != 0) { CompleteError(req, "startup: invalid game_override"); return; }
+			dlg->GetSelectedGameRef() = (int)g;
+			dlg->GetOverrideRef() = true;
+			continue;
+		}
+		bool bval = false;
+		if (key == "override")
+		{
+			if (!ParseBoolValue(val, bval)) { CompleteError(req, "startup: invalid override"); return; }
+			dlg->GetOverrideRef() = bval;
+			continue;
+		}
+		if (key == "skeletal" || key == "animation" || key == "static" || key == "vert" || key == "texture" || key == "morph" || key == "lightmap" || key == "sound" || key == "scaleform" || key == "facefx")
+		{
+			if (!ParseBoolValue(val, bval)) { CompleteError(req, "startup: invalid boolean for " + key); return; }
+			if (key == "skeletal") o.UseSkeletalMesh = bval;
+			else if (key == "animation") o.UseAnimation = bval;
+			else if (key == "static") o.UseStaticMesh = bval;
+			else if (key == "vert") o.UseVertMesh = bval;
+			else if (key == "texture") o.UseTexture = bval;
+			else if (key == "morph") o.UseMorphTarget = bval;
+			else if (key == "lightmap") o.UseLightmapTexture = bval;
+			else if (key == "sound") o.UseSound = bval;
+			else if (key == "scaleform") o.UseScaleForm = bval;
+			else if (key == "facefx") o.UseFaceFx = bval;
+			continue;
+		}
+		if (key == "platform")
+		{
+			int p = 0;
+			if (!ParsePlatformValue(val, p)) { CompleteError(req, "startup: invalid platform"); return; }
+			o.Platform = p;
+			continue;
+		}
+		if (key == "compression")
+		{
+			int c = 0;
+			if (!ParseCompressionValue(val, c)) { CompleteError(req, "startup: invalid compression"); return; }
+			o.PackageCompression = c;
+			continue;
+		}
+	}
+	CompleteOk(req, BuildStartupJson(dlg));
+}
+
+static void HandleOpenPackageBrowserRequest(const std::shared_ptr<AutomationRequest>& req)
+{
+	if (!gScreens.empty() && gScreens.back() == "package_browser")
+	{
+		CompleteOk(req, "{\"scheduled\":false,\"already_open\":true}");
+		return;
+	}
+	bool append = false;
+	auto it = req->params.find("append");
+	if (it != req->params.end())
+	{
+		bool b = false;
+		if (!ParseBoolValue(it->second, b)) { CompleteError(req, "open_package_browser: invalid append"); return; }
+		append = b;
+	}
+	UIManager::DeferShowPackageUI(append);
+	CompleteOk(req, "{\"scheduled\":true}");
+}
+
+static void HandlePackageBrowserOp(const std::shared_ptr<AutomationRequest>& req)
+{
+	UIPackageDialog* dlg = UIPackageDialog::GetActive();
+	if (!dlg)
+	{
+		CompleteError(req, "package browser is not active");
+		return;
+	}
+	const std::map<std::string, std::string>& params = req->params;
+	std::string action;
+	if (!GetParamString(params, "action", action) || action.empty())
+	{
+		CompleteError(req, "package_browser requires action");
+		return;
+	}
+	auto getText = [&](const char* key, std::string& out) -> bool
+	{
+		auto it = params.find(key);
+		if (it == params.end()) { CompleteError(req, std::string("package_browser: missing field ") + key); return false; }
+		out = it->second;
+		return true;
+	};
+	auto getBool = [&](const char* key, bool& out, bool required) -> bool
+	{
+		auto it = params.find(key);
+		if (it == params.end())
+		{
+			if (required) { CompleteError(req, std::string("package_browser: missing field ") + key); return false; }
+			return true;
+		}
+		if (!ParseBoolValue(it->second, out)) { CompleteError(req, std::string("package_browser: invalid boolean ") + key); return false; }
+		return true;
+	};
+	if (action == "set_filter")
+	{
+		std::string text;
+		if (!getText("text", text)) return;
+		dlg->AutoSetFilter(text.c_str());
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "set_folder_filter")
+	{
+		std::string text;
+		if (!getText("text", text)) return;
+		dlg->AutoSetFolderFilter(text.c_str());
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "select_folder")
+	{
+		std::string path;
+		if (!getText("path", path)) return;
+		bool found = dlg->AutoSelectFolder(path.c_str());
+		CompleteOk(req, std::string("{\"found\":") + JsonBool(found) + "}");
+		return;
+	}
+	if (action == "select_package" || action == "add_selection")
+	{
+		std::string name;
+		if (!getText("name", name)) return;
+		int index = (action == "select_package") ? dlg->AutoSelectPackage(name.c_str()) : dlg->AutoAddSelection(name.c_str());
+		CompleteOk(req, "{\"index\":" + std::to_string(index) + ",\"found\":" + JsonBool(index >= 0) + "}");
+		return;
+	}
+	if (action == "clear_selection") { dlg->AutoClearSelection(); CompleteOk(req, "{\"ok\":true}"); return; }
+	if (action == "select_all") { dlg->AutoSelectAll(); CompleteOk(req, "{\"ok\":true}"); return; }
+	if (action == "set_flat_view" || action == "set_include_subfolders")
+	{
+		bool value = false;
+		if (!getBool("value", value, true)) return;
+		if (action == "set_flat_view") dlg->AutoSetFlatView(value);
+		else dlg->AutoSetIncludeSubfolders(value);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "set_sort")
+	{
+		int column = 0;
+		if (!GetParamIntChecked(params, "column", column) || column < 0 || column > 5)
+		{
+			CompleteError(req, "package_browser: invalid column");
+			return;
+		}
+		bool ascending = true;
+		if (!getBool("ascending", ascending, true)) return;
+		dlg->AutoSetSort(column, ascending);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "open" || action == "append" || action == "export" || action == "cancel")
+	{
+		UIPackageDialog::EResult res = UIPackageDialog::CANCEL;
+		if (action == "open") res = UIPackageDialog::OPEN;
+		else if (action == "append") res = UIPackageDialog::APPEND;
+		else if (action == "export") res = UIPackageDialog::EXPORT;
+		dlg->AutoFinish(res);
+		CompleteOk(req, std::string("{\"result\":\"") + action + "\"}");
+		return;
+	}
+	if (action == "scan")
+	{
+		bool force = false;
+		if (!getBool("force", force, false)) return;
+		dlg->AutoStartScan(force);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "cancel_scan")
+	{
+		dlg->AutoCancelScan();
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	CompleteError(req, "unknown package_browser action: " + action);
+}
+
 static std::string BuildStateJson()
 {
 	std::string mode = gScreens.empty() ? "idle" : gScreens.back();
@@ -1055,7 +1490,15 @@ static std::string BuildStateJson()
 	out += "\"want_capture_mouse\":" + JsonBool(wantMouse) + ",";
 	out += "\"want_capture_keyboard\":" + JsonBool(wantKeyboard);
 	out += "},";
-	out += "\"modals\":{\"about\":false,\"error\":false,\"scan\":false,\"ue4_version\":false,\"ue4_aes\":false}";
+	out += "\"startup\":" + BuildStartupJson(UIStartupDialog::GetActive()) + ",";
+	out += "\"package_browser\":" + BuildPackageBrowserJson(UIPackageDialog::GetActive()) + ",";
+	out += "\"modals\":{";
+	out += "\"about\":" + JsonBool(UIModals::IsAboutOpen());
+	out += ",\"error\":" + JsonBool(UIModals::IsErrorOpen());
+	out += ",\"scan\":" + JsonBool(UIModals::IsPackageScanOpen());
+	out += ",\"ue4_version\":" + JsonBool(mode == "ue4_version_modal");
+	out += ",\"ue4_aes\":" + JsonBool(mode == "ue4_aes_modal");
+	out += "}";
 	out += "}";
 	return out;
 }
@@ -1079,6 +1522,9 @@ static void CompleteError(const std::shared_ptr<AutomationRequest>& req, const s
 static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 {
 	if (HandleInputRequest(req)) return;
+	if (req->op == "open_package_browser") { HandleOpenPackageBrowserRequest(req); return; }
+	if (req->op == "startup") { HandleStartupOp(req); return; }
+	if (req->op == "package_browser") { HandlePackageBrowserOp(req); return; }
 	if (req->op == "state")
 	{
 		CompleteOk(req, BuildStateJson());

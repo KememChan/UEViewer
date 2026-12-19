@@ -77,7 +77,7 @@ export class McpSession {
     for (const waiter of waiters) waiter();
   }
 
-  async request(method, params = {}) {
+  async request(method, params = {}, timeoutMs = 15000) {
     if (!this.child) throw new Error('McpSession not started');
     const id = this.nextId++;
     const message = { jsonrpc: '2.0', id, method, params };
@@ -87,7 +87,7 @@ export class McpSession {
           this.pending.delete(id);
           reject(new Error(`MCP request timed out: ${method}; stderr=${this.stderr.slice(-1000)}`));
         }
-      }, 15000);
+      }, timeoutMs);
       timeout.unref?.();
       this.pending.set(id, {
         resolve: (value) => { clearTimeout(timeout); resolve(value); },
@@ -122,8 +122,8 @@ export class McpSession {
     }
   }
 
-  async callTool(name, args = {}) {
-    return await this.request('tools/call', { name, arguments: args });
+  async callTool(name, args = {}, timeoutMs = 15000) {
+    return await this.request('tools/call', { name, arguments: args }, timeoutMs);
   }
 
   async close() {

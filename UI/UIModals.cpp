@@ -31,6 +31,10 @@ void UISetExceptionHandler(void (*Handler)())
 namespace UIModals
 {
 
+bool IsAboutOpen() { return bShowAboutModal; }
+bool IsErrorOpen() { return bShowErrorModal; }
+bool IsPackageScanOpen() { return bShowPackageScanModal; }
+
 static void OpenURL(const char* url)
 {
 	appOpenURL(url);
