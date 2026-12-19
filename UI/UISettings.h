@@ -22,6 +22,13 @@ public:
 	bool Show();
 	void DrawOneFrame(SDL_Window* window);
 
+	CUmodelSettings& GetOptions() { return Opt; }
+	const CUmodelSettings& GetOptions() const { return Opt; }
+	OptionsKind GetKind() const { return Kind; }
+	void AutoConfirm() { bConfirmed = true; bDone = true; }
+	void AutoCancel() { bConfirmed = false; bDone = true; }
+	static UISettingsDialog* GetActive();
+
 	static bool ShowExportOptions(CUmodelSettings& settings)
 	{
 		if (!settings.bShowExportOptions)

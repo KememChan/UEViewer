@@ -35,6 +35,8 @@
 #include "UIStartup.h"
 #include "UIPackageBrowser.h"
 #include "UIModals.h"
+#include "UISettings.h"
+#include "UIProgress.h"
 #include "UIMenuBar.h"
 #include "GameDatabase.h"
 #include "UmodelTool/UmodelApp.h"
@@ -2138,9 +2140,157 @@ static void HandleViewerOp(const std::shared_ptr<AutomationRequest>& req)
 	CompleteError(req, "unknown viewer action: " + action);
 }
 
+static bool ParseMeshFormatValue(const std::string& raw, EExportMeshFormat& out)
+{
+	std::string v = LowerTrim(raw);
+	if (v == "psk" || v == "0") { out = EExportMeshFormat::psk; return true; }
+	if (v == "md5" || v == "1") { out = EExportMeshFormat::md5; return true; }
+	if (v == "gltf" || v == "2") { out = EExportMeshFormat::gltf; return true; }
+	if (v == "uemodel" || v == "3") { out = EExportMeshFormat::uemodel; return true; }
+	return false;
+}
+
+static bool ParseTextureFormatValue(const std::string& raw, ETextureExportFormat& out)
+{
+	std::string v = LowerTrim(raw);
+	if (v == "tga" || v == "0") { out = ETextureExportFormat::tga; return true; }
+	if (v == "tga_uncomp" || v == "1") { out = ETextureExportFormat::tga_uncomp; return true; }
+	if (v == "png" || v == "2") { out = ETextureExportFormat::png; return true; }
+	return false;
+}
+
+static std::string BuildSettingsJson(UISettingsDialog* dlg)
+{
+	if (!dlg) return "null";
+	const CUmodelSettings& o = dlg->GetOptions();
+	const char* kind = "full";
+	if (dlg->GetKind() == UISettingsDialog::OPT_Export) kind = "export";
+	else if (dlg->GetKind() == UISettingsDialog::OPT_Save) kind = "save";
+	std::string out = "{";
+	out += "\"kind\":" + JsonString(kind) + ",";
+	out += "\"show_export_options\":" + JsonBool(o.bShowExportOptions) + ",";
+	out += "\"show_save_options\":" + JsonBool(o.bShowSaveOptions) + ",";
+	out += "\"export\":{";
+	out += "\"path\":" + JsonString(*o.Export.ExportPath) + ",";
+	out += "\"dds_texture\":" + JsonBool(o.Export.ExportDdsTexture) + ",";
+	out += "\"skeletal_mesh_format\":" + std::to_string((int)o.Export.SkeletalMeshFormat) + ",";
+	out += "\"static_mesh_format\":" + std::to_string((int)o.Export.StaticMeshFormat) + ",";
+	out += "\"texture_format\":" + std::to_string((int)o.Export.TextureFormat) + ",";
+	out += "\"mesh_lods\":" + JsonBool(o.Export.ExportMeshLods) + ",";
+	out += "\"uncooked\":" + JsonBool(o.Export.SaveUncooked) + ",";
+	out += "\"groups\":" + JsonBool(o.Export.SaveGroups) + ",";
+	out += "\"dont_overwrite\":" + JsonBool(o.Export.DontOverwriteFiles) + ",";
+	out += "\"materials\":" + JsonBool(o.Export.ExportMaterials) + ",";
+	out += "\"mesh_only\":" + JsonBool(o.Export.ExportMeshOnly) + ",";
+	out += "\"compress_uemodel\":" + JsonBool(o.Export.CompressUEModel);
+	out += "},";
+	out += "\"save_packages\":{";
+	out += "\"path\":" + JsonString(*o.SavePackages.SavePath) + ",";
+	out += "\"keep_directory_structure\":" + JsonBool(o.SavePackages.KeepDirectoryStructure);
+	out += "}";
+	out += "}";
+	return out;
+}
+
+static std::string BuildProgressJson(UIProgressDialog* dlg)
+{
+	if (!dlg) return "null";
+	std::string out = "{";
+	out += "\"title\":" + JsonString(dlg->GetTitle()) + ",";
+	out += "\"description\":" + JsonString(dlg->GetDescription()) + ",";
+	out += "\"current_package\":" + JsonString(dlg->GetCurrentPackage()) + ",";
+	out += "\"current_index\":" + std::to_string(dlg->GetCurrentIndex()) + ",";
+	out += "\"total_items\":" + std::to_string(dlg->GetTotalItems()) + ",";
+	out += "\"cancelled\":" + JsonBool(dlg->IsCancelled());
+	out += "}";
+	return out;
+}
+
+static void HandleOpenSettingsRequest(const std::shared_ptr<AutomationRequest>& req)
+{
+	if (!gScreens.empty() && gScreens.back() == "settings")
+	{
+		CompleteOk(req, "{\"scheduled\":false,\"already_open\":true}");
+		return;
+	}
+	UIManager::DeferShowOptionsDialog();
+	CompleteOk(req, "{\"scheduled\":true}");
+}
+
+static void HandleSettingsOp(const std::shared_ptr<AutomationRequest>& req)
+{
+	UISettingsDialog* dlg = UISettingsDialog::GetActive();
+	if (!dlg)
+	{
+		CompleteError(req, "settings dialog is not active");
+		return;
+	}
+	const std::map<std::string, std::string>& params = req->params;
+	std::string action;
+	if (!GetParamString(params, "action", action) || action.empty())
+	{
+		CompleteError(req, "settings requires action");
+		return;
+	}
+	if (action == "confirm") { dlg->AutoConfirm(); CompleteOk(req, "{\"ok\":true}"); return; }
+	if (action == "cancel") { dlg->AutoCancel(); CompleteOk(req, "{\"ok\":true}"); return; }
+	if (action != "set")
+	{
+		CompleteError(req, "unknown settings action: " + action);
+		return;
+	}
+	static const char* known[] = {
+		"op", "action", "export_path", "dds", "skel_format", "static_format", "texture_format",
+		"mesh_lods", "uncooked", "groups", "no_overwrite", "materials", "mesh_only",
+		"compress_uemodel", "save_path", "keep_structure"
+	};
+	for (auto it = params.begin(); it != params.end(); ++it)
+	{
+		bool ok = false;
+		for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) if (it->first == known[i]) { ok = true; break; }
+		if (!ok) { CompleteError(req, "settings: unknown field " + it->first); return; }
+	}
+	CUmodelSettings& o = dlg->GetOptions();
+	for (auto it = params.begin(); it != params.end(); ++it)
+	{
+		const std::string& key = it->first;
+		const std::string& val = it->second;
+		if (key == "op" || key == "action") continue;
+		if (key == "export_path") { o.Export.SetPath(val.c_str()); continue; }
+		if (key == "save_path") { o.SavePackages.SetPath(val.c_str()); continue; }
+		if (key == "skel_format" || key == "static_format")
+		{
+			EExportMeshFormat fmt;
+			if (!ParseMeshFormatValue(val, fmt)) { CompleteError(req, "settings: invalid " + key); return; }
+			if (key == "skel_format") o.Export.SkeletalMeshFormat = fmt; else o.Export.StaticMeshFormat = fmt;
+			continue;
+		}
+		if (key == "texture_format")
+		{
+			ETextureExportFormat fmt;
+			if (!ParseTextureFormatValue(val, fmt)) { CompleteError(req, "settings: invalid texture_format"); return; }
+			o.Export.TextureFormat = fmt;
+			continue;
+		}
+		bool bval = false;
+		if (!ParseBoolValue(val, bval)) { CompleteError(req, "settings: invalid boolean for " + key); return; }
+		if (key == "dds") o.Export.ExportDdsTexture = bval;
+		else if (key == "mesh_lods") o.Export.ExportMeshLods = bval;
+		else if (key == "uncooked") o.Export.SaveUncooked = bval;
+		else if (key == "groups") o.Export.SaveGroups = bval;
+		else if (key == "no_overwrite") o.Export.DontOverwriteFiles = bval;
+		else if (key == "materials") o.Export.ExportMaterials = bval;
+		else if (key == "mesh_only") o.Export.ExportMeshOnly = bval;
+		else if (key == "compress_uemodel") o.Export.CompressUEModel = bval;
+		else if (key == "keep_structure") o.SavePackages.KeepDirectoryStructure = bval;
+	}
+	CompleteOk(req, BuildSettingsJson(dlg));
+}
+
 static std::string BuildStateJson()
 {
 	std::string mode = gScreens.empty() ? "idle" : gScreens.back();
+	if (UIProgressDialog::GetActive() && UIProgressDialog::GetActive()->IsActive()) mode = "progress";
 
 	SDL_Window* win = GCurrentApp ? GCurrentApp->GetWindow() : NULL;
 	std::string title;
@@ -2201,6 +2351,8 @@ static std::string BuildStateJson()
 	out += "\"startup\":" + BuildStartupJson(UIStartupDialog::GetActive()) + ",";
 	out += "\"package_browser\":" + BuildPackageBrowserJson(UIPackageDialog::GetActive()) + ",";
 	out += "\"viewer\":" + BuildViewerJson() + ",";
+	out += "\"settings\":" + BuildSettingsJson(UISettingsDialog::GetActive()) + ",";
+	out += "\"progress\":" + BuildProgressJson(UIProgressDialog::GetActive()) + ",";
 	out += "\"modals\":{";
 	out += "\"about\":" + JsonBool(UIModals::IsAboutOpen());
 	out += ",\"error\":" + JsonBool(UIModals::IsErrorOpen());
@@ -2235,6 +2387,8 @@ static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 	if (req->op == "startup") { HandleStartupOp(req); return; }
 	if (req->op == "package_browser") { HandlePackageBrowserOp(req); return; }
 	if (req->op == "viewer") { HandleViewerOp(req); return; }
+	if (req->op == "open_settings") { HandleOpenSettingsRequest(req); return; }
+	if (req->op == "settings") { HandleSettingsOp(req); return; }
 	if (req->op == "state")
 	{
 		CompleteOk(req, BuildStateJson());

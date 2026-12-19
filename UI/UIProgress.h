@@ -21,6 +21,12 @@ public:
 
 	bool IsCancelled() const { return bCancelled; }
 	bool IsActive() const { return bActive; }
+	const char* GetTitle() const { return Title; }
+	const char* GetDescription() const { return Description; }
+	const char* GetCurrentPackage() const { return CurrentPackage; }
+	int GetCurrentIndex() const { return CurrentIndex; }
+	int GetTotalItems() const { return TotalItems; }
+	static UIProgressDialog* GetActive();
 
 	// Render the progress modal within an active frame if active
 	static void RenderCurrent();

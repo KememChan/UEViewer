@@ -11,6 +11,11 @@
 
 static UIProgressDialog* GActiveProgress = NULL;
 
+UIProgressDialog* UIProgressDialog::GetActive()
+{
+	return GActiveProgress;
+}
+
 UIProgressDialog::UIProgressDialog()
 :	CurrentIndex(0)
 ,	TotalItems(0)

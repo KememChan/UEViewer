@@ -10,6 +10,13 @@
 #include "imgui_internal.h"
 #include <GL/gl.h>
 
+static UISettingsDialog* GActiveSettingsDialog = NULL;
+
+UISettingsDialog* UISettingsDialog::GetActive()
+{
+	return GActiveSettingsDialog;
+}
+
 UISettingsDialog::UISettingsDialog(CUmodelSettings& settings, OptionsKind kind)
 :	Kind(kind)
 ,	OptRef(&settings)
@@ -21,6 +28,7 @@ bool UISettingsDialog::Show()
 	SDL_Window* window = SDL_GL_GetCurrentWindow();
 	if (!window) return false;
 
+	GActiveSettingsDialog = this;
 	UIAutomation::ScreenScope automationScreen("settings");
 
 	const char* windowTitle = "UE Viewer Options###SettingsModal";
@@ -88,9 +96,11 @@ bool UISettingsDialog::Show()
 		*OptRef = Opt;
 		OptRef->Export.Apply();
 		OptRef->Save();
+		GActiveSettingsDialog = NULL;
 		return true;
 	}
 
+	GActiveSettingsDialog = NULL;
 	return false;
 }
 
