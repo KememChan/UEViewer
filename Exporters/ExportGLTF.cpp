@@ -3,11 +3,17 @@
 
 #include "UnObject.h"
 #include "UnrealMaterial/UnMaterial.h"
+#include "UnrealMaterial/UnMaterial3.h"
 
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
 
 #include "UnrealMesh/UnMathTools.h"
+#include "Wrappers/TexturePNG.h"
+
+#if UNREAL4
+#include "UnrealMesh/UnMesh4.h"
+#endif
 
 #include "Exporters.h"
 #include "../UmodelTool/Version.h"
@@ -29,27 +35,6 @@ static CVec3 GetMaterialDebugColor(int Index)
 	r[2] = table[C(Index >> 2)];
 	#undef C
 	return r;
-}
-
-static void ExportMaterial(UUnrealMaterial* Mat, FArchive& Ar, int index, bool bLast)
-{
-	char dummyName[64];
-	appSprintf(ARRAY_ARG(dummyName), "dummy_material_%d", index);
-
-	CVec3 Color = GetMaterialDebugColor(index);
-	Ar.Printf(
-		"    {\n"
-		"      \"name\" : \"%s\",\n"
-		"      \"pbrMetallicRoughness\" : {\n"
-		"        \"baseColorFactor\" : [ %g, %g, %g, 1.0 ],\n"
-		"        \"metallicFactor\" : 0.1,\n"
-		"        \"roughnessFactor\" : 0.5\n"
-		"      }\n"
-		"    }%s\n",
-		Mat ? Mat->Name : dummyName,
-		Color[0], Color[1], Color[2],
-		bLast ? "" : ","
-	);
 }
 
 // Fix vector orientation: glTF has right-handed coordinate system with Y up,
@@ -155,13 +140,23 @@ struct BufferData
 	}
 };
 
+struct GLTFTextureInfo
+{
+	const UUnrealMaterial* Tex;
+	char FileName[160];
+};
+
 struct GLTFExportContext
 {
 	const char* MeshName;
 	const CSkeletalMesh* SkelMesh;
 	const CStaticMesh* StatMesh;
+	const UObject* MeshObject;
+	const CAnimSet* Anim;
+	char TextureFolder[1024];
 
 	TArray<BufferData> Data;
+	TArray<GLTFTextureInfo> Textures;
 
 	GLTFExportContext()
 	{
@@ -193,6 +188,281 @@ struct GLTFExportContext
 		return LastIndex;
 	}
 };
+
+static int FindGLTFTexture(const GLTFExportContext& Context, const UUnrealMaterial* Tex)
+{
+	for (int i = 0; i < Context.Textures.Num(); i++)
+	{
+		if (Context.Textures[i].Tex == Tex)
+			return i;
+	}
+	return -1;
+}
+
+static bool IsGLTFTexture(const UUnrealMaterial* Tex)
+{
+	return Tex && Tex->GetTexturePixelFormat() != TPF_UNKNOWN;
+}
+
+// Decode a texture and write it as PNG next to the exported mesh. Returns the
+// glTF texture index, or -1 when the texture cannot be exported.
+static int ExportGLTFTexture(GLTFExportContext& Context, const UUnrealMaterial* Tex)
+{
+	if (!IsGLTFTexture(Tex))
+		return -1;
+
+	int Existing = FindGLTFTexture(Context, Tex);
+	if (Existing >= 0)
+		return Existing;
+
+	if (!Context.TextureFolder[0])
+		return -1;
+
+	CTextureData TexData;
+	if (!Tex->GetTextureData(TexData) || TexData.Mips.Num() == 0)
+	{
+		appPrintf("WARNING: texture %s has no mip data\n", Tex->Name);
+		return -1;
+	}
+	const int Width = TexData.Mips[0].USize;
+	const int Height = TexData.Mips[0].VSize;
+	if (Width <= 0 || Height <= 0)
+		return -1;
+
+	byte* Pixels = TexData.Decompress(0);
+	if (!Pixels)
+	{
+		appPrintf("WARNING: texture %s could not be decoded\n", Tex->Name);
+		return -1;
+	}
+
+	TArray<byte> Converted;
+	const byte* PngPixels = Pixels;
+	if (TexData.Format == TPF_FLOAT_RGBA)
+	{
+		Converted.AddUninitialized(Width * Height * 4);
+		const float* Src = (const float*)Pixels;
+		byte* Dst = Converted.GetData();
+		for (int i = 0; i < Width * Height * 4; i++)
+		{
+			float V = Src[i];
+			if (V < 0) V = 0;
+			if (V > 1) V = 1;
+			Dst[i] = (byte)(V * 255.0f + 0.5f);
+		}
+		PngPixels = Dst;
+	}
+
+	TArray<byte> Png;
+	CompressPNG(PngPixels, Width, Height, Png);
+	appFree(Pixels);
+
+	// Build a unique file name, keeping the original texture name when possible.
+	char FileName[160];
+	appSprintf(ARRAY_ARG(FileName), "%s.png", Tex->Name);
+	for (int Suffix = 2; Suffix < 100; Suffix++)
+	{
+		bool bTaken = false;
+		for (int i = 0; i < Context.Textures.Num(); i++)
+		{
+			if (!stricmp(Context.Textures[i].FileName, FileName))
+			{
+				bTaken = true;
+				break;
+			}
+		}
+		if (!bTaken)
+			break;
+		appSprintf(ARRAY_ARG(FileName), "%s_%d.png", Tex->Name, Suffix);
+	}
+
+	char Path[1200];
+	appSprintf(ARRAY_ARG(Path), "%s/%s", Context.TextureFolder, FileName);
+	FILE* File = fopen(Path, "wb");
+	if (!File)
+	{
+		appPrintf("WARNING: cannot write texture %s\n", Path);
+		return -1;
+	}
+	fwrite(Png.GetData(), 1, Png.Num(), File);
+	fclose(File);
+
+	GLTFTextureInfo Info;
+	Info.Tex = Tex;
+	appStrncpyz(Info.FileName, FileName, ARRAY_COUNT(Info.FileName));
+	Context.Textures.Add(Info);
+	return Context.Textures.Num() - 1;
+}
+
+static bool GLTFHasSuffix(const char* Str, const char* Suffix)
+{
+	if (!Str || !Suffix) return false;
+	int StrLen = strlen(Str);
+	int SuffixLen = strlen(Suffix);
+	if (SuffixLen > StrLen) return false;
+	return !stricmp(Str + StrLen - SuffixLen, Suffix);
+}
+
+static int GLTFDiffuseScore(const char* Param, const char* Tex)
+{
+	if (!Param) Param = "";
+	if (!Tex) Tex = "";
+	if (strstr(Param, "basemap") || strstr(Param, "base_map") || strstr(Param, "albedo"))
+		return 100;
+	if (strstr(Param, "diffuse") || strstr(Param, "basecolor") || strstr(Param, "base_color"))
+		return 95;
+	if (strstr(Param, "color") && !strstr(Param, "mask") && !strstr(Param, "blend") &&
+		!strstr(Param, "tint") && !strstr(Param, "shadow"))
+		return 80;
+	if (!strstr(Param, "mask") && !strstr(Param, "blend"))
+	{
+		if (GLTFHasSuffix(Tex, "_d") || GLTFHasSuffix(Tex, "_diff") || GLTFHasSuffix(Tex, "_albedo"))
+			return 75;
+		if (strstr(Tex, "_d_"))
+			return 65;
+	}
+	return 0;
+}
+
+struct GLTFMaterialTextures
+{
+	const UUnrealMaterial* Diffuse;
+	const UUnrealMaterial* Normal;
+	const UUnrealMaterial* Emissive;
+	bool bTranslucent;
+	TArray<const UUnrealMaterial*> All;
+
+	GLTFMaterialTextures()
+	: Diffuse(NULL), Normal(NULL), Emissive(NULL), bTranslucent(false)
+	{}
+};
+
+// The C ABI core is built without RENDERING, so UUnrealMaterial::GetParams()
+// is not available. Walk MaterialInstance texture parameters directly; this is
+// the same information the viewer uses for its material inspector.
+static void CollectMaterialTextures(const UUnrealMaterial* Mat, GLTFMaterialTextures& Out, int Depth = 0)
+{
+	if (!Mat || Depth > 8)
+		return;
+	if (IsGLTFTexture(Mat))
+	{
+		Out.All.AddUnique(Mat);
+		if (!Out.Diffuse) Out.Diffuse = Mat;
+		return;
+	}
+
+#if UNREAL4
+	if (strstr(Mat->GetClassName(), "MaterialInstance"))
+	{
+		const UMaterialInstance* MI = static_cast<const UMaterialInstance*>(Mat);
+		int BestScore = 0;
+		const UUnrealMaterial* BestDiffuse = NULL;
+		for (int i = 0; i < MI->TextureParameterValues.Num(); i++)
+		{
+			const FTextureParameterValue& Param = MI->TextureParameterValues[i];
+			const UUnrealMaterial* Tex = Param.ParameterValue;
+			if (!IsGLTFTexture(Tex))
+				continue;
+			Out.All.AddUnique(Tex);
+
+			const char* ParamName = Param.GetName();
+			int Score = GLTFDiffuseScore(ParamName, Tex->Name);
+			if (Score > BestScore)
+			{
+				BestScore = Score;
+				BestDiffuse = Tex;
+			}
+
+			const bool bNormalTex = GLTFHasSuffix(Tex->Name, "_n") ||
+				GLTFHasSuffix(Tex->Name, "_normal") || GLTFHasSuffix(Tex->Name, "_nm");
+			if (!Out.Normal && (appStristr(ParamName, "normal") || bNormalTex))
+			{
+				Out.Normal = Tex;
+			}
+
+			const bool bEmissiveTex = GLTFHasSuffix(Tex->Name, "_emit") ||
+				GLTFHasSuffix(Tex->Name, "_emissive") || GLTFHasSuffix(Tex->Name, "_em") ||
+				GLTFHasSuffix(Tex->Name, "_e");
+			if (!Out.Emissive && (appStristr(ParamName, "emissive") || appStristr(ParamName, "glow") || bEmissiveTex))
+			{
+				Out.Emissive = Tex;
+			}
+
+			if (appStristr(ParamName, "opacity") || appStristr(ParamName, "alpha") ||
+				appStristr(ParamName, "translucen"))
+			{
+				Out.bTranslucent = true;
+			}
+		}
+		// The most derived material wins; a parent only fills empty slots.
+		if (BestDiffuse && !Out.Diffuse)
+			Out.Diffuse = BestDiffuse;
+		if (MI->Parent && MI->Parent != Mat)
+			CollectMaterialTextures(MI->Parent, Out, Depth + 1);
+		return;
+	}
+#endif
+
+	// Fallback: a plain material with no introspectable texture list.
+	Out.All.AddUnique(Mat);
+}
+
+static void ExportMaterial(UUnrealMaterial* Mat, GLTFExportContext& Context, FArchive& Ar, int index, bool bLast)
+{
+	const char* MaterialName = Mat ? Mat->Name : NULL;
+	char DummyName[64];
+	if (!MaterialName)
+	{
+		appSprintf(ARRAY_ARG(DummyName), "dummy_material_%d", index);
+		MaterialName = DummyName;
+	}
+
+	GLTFMaterialTextures Textures;
+	if (Mat)
+		CollectMaterialTextures(Mat, Textures);
+
+	const int Diffuse = ExportGLTFTexture(Context, Textures.Diffuse);
+	const int Normal = ExportGLTFTexture(Context, Textures.Normal);
+	const int Emissive = ExportGLTFTexture(Context, Textures.Emissive);
+	bool bTranslucent = Textures.bTranslucent;
+	if (Mat && (appStristr(Mat->Name, "transparent") || appStristr(Mat->Name, "hair") ||
+		appStristr(Mat->Name, "bangs") || appStristr(Mat->Name, "eye")))
+	{
+		bTranslucent = true;
+	}
+	const CVec3 Color = GetMaterialDebugColor(index);
+
+	// glTF only references the core slots directly. Still export every other
+	// texture used by the material so nothing is lost from the character.
+	for (int i = 0; i < Textures.All.Num(); i++)
+		ExportGLTFTexture(Context, Textures.All[i]);
+
+	Ar.Printf("    {\n      \"name\" : \"%s\",\n", MaterialName);
+	Ar.Printf("      \"doubleSided\" : true,\n");
+	Ar.Printf("      \"pbrMetallicRoughness\" : {\n");
+	if (Diffuse >= 0)
+	{
+		Ar.Printf("        \"baseColorTexture\" : { \"index\" : %d },\n", Diffuse);
+		Ar.Printf("        \"baseColorFactor\" : [ 1.0, 1.0, 1.0, 1.0 ],\n");
+	}
+	else
+	{
+		Ar.Printf("        \"baseColorFactor\" : [ %g, %g, %g, 1.0 ],\n", Color[0], Color[1], Color[2]);
+	}
+	Ar.Printf("        \"metallicFactor\" : 0.0,\n");
+	Ar.Printf("        \"roughnessFactor\" : 0.75\n");
+	Ar.Printf("      }");
+	if (Normal >= 0)
+		Ar.Printf(",\n      \"normalTexture\" : { \"index\" : %d }", Normal);
+	if (Emissive >= 0)
+	{
+		Ar.Printf(",\n      \"emissiveTexture\" : { \"index\" : %d },\n", Emissive);
+		Ar.Printf("      \"emissiveFactor\" : [ 1.0, 1.0, 1.0 ]");
+	}
+	if (bTranslucent)
+		Ar.Printf(",\n      \"alphaMode\" : \"BLEND\"");
+	Ar.Printf("\n    }%s\n", bLast ? "" : ",");
+}
 
 #define VERT(n)		*OffsetPointer(Verts, (n) * VertexSize)
 
@@ -603,11 +873,11 @@ static void ExportSkinData(GLTFExportContext& Context, const CSkelMeshLod& Lod, 
 	unguard;
 }
 
-static void ExportAnimations(GLTFExportContext& Context, FArchive& Ar)
+static void ExportAnimations(GLTFExportContext& Context, const CAnimSet* Anim, FArchive& Ar)
 {
 	guard(ExportAnimations);
 
-	const CAnimSet* Anim = Context.SkelMesh->Anim;
+	if (!Anim || Anim->Sequences.Num() == 0) return;
 	int NumBones = Context.SkelMesh->RefSkeleton.Num();
 
 	// Build mesh to anim bone map
@@ -863,9 +1133,38 @@ static void ExportMeshLod(GLTFExportContext& Context, const CBaseMeshLod& Lod, c
 	Ar.Printf("  \"materials\" : [\n");
 	for (int i = 0; i < Lod.Sections.Num(); i++)
 	{
-		ExportMaterial(Lod.Sections[i].Material, Ar, i, i == Lod.Sections.Num() - 1);
+		ExportMaterial(Lod.Sections[i].Material, Context, Ar, i, i == Lod.Sections.Num() - 1);
 	}
 	Ar.Printf("  ],\n");
+
+	// Textures and samplers referenced by the materials above. Empty arrays are
+	// not valid glTF (array properties require at least one item), so omit them
+	// when no material has an exportable texture.
+	if (Context.Textures.Num())
+	{
+		Ar.Printf("  \"images\" : [\n");
+		for (int i = 0; i < Context.Textures.Num(); i++)
+		{
+			Ar.Printf("    { \"uri\" : \"textures/%s\" }%s\n",
+				Context.Textures[i].FileName,
+				i == Context.Textures.Num() - 1 ? "" : ",");
+		}
+		Ar.Printf("  ],\n");
+
+		Ar.Printf("  \"textures\" : [\n");
+		for (int i = 0; i < Context.Textures.Num(); i++)
+		{
+			Ar.Printf("    { \"sampler\" : 0, \"source\" : %d }%s\n",
+				i, i == Context.Textures.Num() - 1 ? "" : ",");
+		}
+		Ar.Printf("  ],\n");
+
+		Ar.Printf(
+			"  \"samplers\" : [\n"
+			"    { \"magFilter\" : 9729, \"minFilter\" : 9987, \"wrapS\" : 10497, \"wrapT\" : 10497 }\n"
+			"  ],\n"
+		);
+	}
 
 	// Meshes
 	Ar.Printf(
@@ -885,10 +1184,10 @@ static void ExportMeshLod(GLTFExportContext& Context, const CBaseMeshLod& Lod, c
 		Context.MeshName
 	);
 
-	// Write animations
-	if (Context.IsSkeletal() && Context.SkelMesh->Anim)
+	// Write animations (may live on the mesh's skeleton rather than the mesh)
+	if (Context.IsSkeletal() && Context.Anim && Context.Anim->Sequences.Num() > 0)
 	{
-		ExportAnimations(Context, Ar);
+		ExportAnimations(Context, Context.Anim, Ar);
 	}
 
 	// Write buffers
@@ -989,6 +1288,67 @@ static void ExportMeshLod(GLTFExportContext& Context, const CBaseMeshLod& Lod, c
 	unguard;
 }
 
+template<typename LodType>
+static void ExportGLTFTexturesForLods(const UObject* MeshObject, const TArray<LodType>& Lods)
+{
+	if (!MeshObject || !Lods.Num())
+		return;
+
+	GLTFExportContext Context;
+	Context.MeshObject = MeshObject;
+	appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(MeshObject));
+	appMakeDirectory(Context.TextureFolder);
+
+	TArray<const UUnrealMaterial*> Materials;
+	for (int LodIndex = 0; LodIndex < Lods.Num(); LodIndex++)
+	{
+		const CBaseMeshLod& Lod = Lods[LodIndex];
+		for (int SectionIndex = 0; SectionIndex < Lod.Sections.Num(); SectionIndex++)
+		{
+			const UUnrealMaterial* Mat = Lod.Sections[SectionIndex].Material;
+			if (Mat)
+				Materials.AddUnique(Mat);
+		}
+	}
+
+	for (int i = 0; i < Materials.Num(); i++)
+	{
+		GLTFMaterialTextures Textures;
+		CollectMaterialTextures(Materials[i], Textures);
+		for (int j = 0; j < Textures.All.Num(); j++)
+			ExportGLTFTexture(Context, Textures.All[j]);
+	}
+}
+
+void ExportSkeletalMeshTextures(const CSkeletalMesh* Mesh)
+{
+	if (Mesh)
+		ExportGLTFTexturesForLods(Mesh->OriginalMesh, Mesh->Lods);
+}
+
+void ExportStaticMeshTextures(const CStaticMesh* Mesh)
+{
+	if (Mesh)
+		ExportGLTFTexturesForLods(Mesh->OriginalMesh, Mesh->Lods);
+}
+
+static const CAnimSet* ResolveGLTFAnimSet(const CSkeletalMesh* Mesh)
+{
+	if (!Mesh) return NULL;
+	if (Mesh->Anim) return Mesh->Anim;
+#if UNREAL4
+	// The viewer loads full-body clips through the mesh's USkeleton; the
+	// converted mesh itself only carries them for some game families.
+	if (Mesh->OriginalMesh && Mesh->OriginalMesh->IsA("SkeletalMesh4"))
+	{
+		const USkeletalMesh4* RawMesh = static_cast<const USkeletalMesh4*>(Mesh->OriginalMesh);
+		if (RawMesh->Skeleton && RawMesh->Skeleton->ConvertedAnim)
+			return RawMesh->Skeleton->ConvertedAnim;
+	}
+#endif
+	return NULL;
+}
+
 void ExportSkeletalMeshGLTF(const CSkeletalMesh* Mesh)
 {
 	guard(ExportSkeletalMeshGLTF);
@@ -1017,7 +1377,11 @@ void ExportSkeletalMeshGLTF(const CSkeletalMesh* Mesh)
 		{
 			GLTFExportContext Context;
 			Context.MeshName = meshName;
+			Context.MeshObject = OriginalMesh;
 			Context.SkelMesh = Mesh;
+			Context.Anim = ResolveGLTFAnimSet(Mesh);
+			appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
+			appMakeDirectory(Context.TextureFolder);
 
 			FArchive* Ar2 = CreateExportArchive(OriginalMesh, EFileArchiveOptions::Default, "%s.bin", meshName);
 			assert(Ar2);
@@ -1058,7 +1422,10 @@ void ExportStaticMeshGLTF(const CStaticMesh* Mesh)
 		{
 			GLTFExportContext Context;
 			Context.MeshName = meshName;
+			Context.MeshObject = OriginalMesh;
 			Context.StatMesh = Mesh;
+			appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
+			appMakeDirectory(Context.TextureFolder);
 
 			FArchive* Ar2 = CreateExportArchive(OriginalMesh, EFileArchiveOptions::Default, "%s.bin", meshName);
 			assert(Ar2);

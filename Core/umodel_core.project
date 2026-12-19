@@ -1,0 +1,56 @@
+# perl highlighting
+
+R   = ..
+PRJ = umodel_core
+!include ../common.project
+
+# Unreal sources include some third-party headers with repo-root-relative paths
+# (e.g. "libs/astc/..."). Add the repository root to the include path.
+INCLUDES += ..
+# Headless Build.h lives in its own directory so Core/Core.h does not pick it up
+# in the full viewer/tool builds (which use their project's Build.h).
+INCLUDES += $R/Core/headless
+
+# The C ABI is consumed by the Rust GPUI frontend. Keep this library headless:
+# no SDL, no ImGui, no OpenGL, no UI/ sources.
+sources(CORE_API) = {
+	UModelCApi.cpp
+	UModelClasses.cpp
+}
+
+sources(MAIN) = {
+	$R/Core/Core.cpp
+	$R/Core/CoreWin32.cpp
+	$R/Core/PathUtils.cpp
+	$R/Core/Math3D.cpp
+	$R/Core/Memory.cpp
+	$R/Core/Parallel.cpp
+	$R/Core/UEFormatWriter.cpp
+
+	$R/Unreal/UnCore.cpp
+	$R/Unreal/UnCoreCompression.cpp
+	$R/Unreal/UnCoreDecrypt.cpp
+	$R/Unreal/UnCoreSerialize.cpp
+	$R/Unreal/UnObject.cpp
+	$R/Unreal/UnObject4.cpp
+	$R/Unreal/GameDatabase.cpp
+	$R/Unreal/TypeInfo.cpp
+
+	$R/Unreal/FileSystem/*.cpp
+	$R/Unreal/GameSpecific/*.cpp
+	$R/Unreal/Mesh/*.cpp
+	$R/Unreal/UnrealMaterial/*.cpp
+	$R/Unreal/UnrealMesh/*.cpp
+	$R/Unreal/UnrealPackage/*.cpp
+	$R/Unreal/Wrappers/*.cpp
+
+	$R/Exporters/ExportUEModel.cpp
+	$R/Exporters/ExportPsk.cpp
+	$R/Exporters/ExportMd5.cpp
+	$R/Exporters/ExportGLTF.cpp
+	$R/Exporters/ExportMaterial.cpp
+	$R/Exporters/ExportTexture.cpp
+	$R/Exporters/Exporters.cpp
+}
+
+target(static, $PRJ, CORE_API + MAIN + COMP_LIBS + UE4_LIBS + IMG_LIBS + NV_LIBS + MOBILE_LIBS, MAIN)

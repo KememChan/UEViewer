@@ -5,7 +5,7 @@
 #define MAX_FNAME_LEN			1024	// UE4: NAME_SIZE in NameTypes.h
 //#define DEBUG_PACKAGE			1
 
-#if 1
+#if DEBUG_PACKAGE
 #	define PKG_LOG(...)		appPrintf(__VA_ARGS__)
 #else
 #	define PKG_LOG(...)
@@ -306,11 +306,6 @@ public:
 	// This call is just more noticeable in code than use of 'operator delete'.
 	static void UnloadPackage(UnPackage* package);
 
-	FORCEINLINE static void ReservePackageMap(int count)
-	{
-		PackageMap.Reserve(count);
-	}
-
 	static const TArray<UnPackage*>& GetPackageMap()
 	{
 		return PackageMap;
@@ -472,6 +467,7 @@ private:
 	void RegisterPackage(const char* filename);
 	void UnregisterPackage();
 
+	void ValidateSummaryTables();
 	void LoadNameTable();
 	void LoadNameTable2();
 	void LoadNameTable3();

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "io_import_scene_ueviewer"
+version = "1.3.0"
+name = "UEViewer / UModel Importer & Material Setup"
+tagline = "ActorX PSK/PSKX importer with auto materials & shaders"
+maintainer = "Gildor / UEViewer Team"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Import-Export"]

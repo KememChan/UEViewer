@@ -170,13 +170,5 @@ void CObjectViewer::Draw2D()
 	GCurrentViewer = NULL;
 }
 
-#if HAS_UI
-
-UIMenuItem* CObjectViewer::GetObjectMenu(UIMenuItem* menu)
-{
-	return menu;
-}
-
-#endif // HAS_UI
 
 #endif // RENDERING

@@ -13,6 +13,7 @@ Usage:
 Options:
     --64                    build 64-bit version
     --nobuild               prevent from umodel rebuilding
+    --fixtures              run the synthetic Tests/ suite instead of a game
     --exe=<executable>      do not build when overrided (useful for testing with older exe from svn)
     --<game>                choose predefined game path; <game> = ut2|ut3|gow2 etc
     --debug                 build with --debug option
@@ -271,6 +272,7 @@ function rund()   {	run1 "data" $*; }
 cmd=""
 buildopt=
 nobuild=
+fixtures=0
 path=0
 
 # parse our command line options
@@ -286,6 +288,9 @@ for arg in "$@"; do		# using quoted $@ will allow to correctly separate argument
 		;;
 	--nobuild)
 		nobuild=1
+		;;
+	--fixtures)
+		fixtures=1
 		;;
 	--exe=*)
 		exe=${arg:6}
@@ -318,6 +323,24 @@ for arg in "$@"; do		# using quoted $@ will allow to correctly separate argument
 	DBG "processed $arg"
 	shift
 done
+
+# Synthetic fixture mode: no game installation is required.
+if [ "$fixtures" = "1" ]; then
+	tests_exe="Tests/tests.exe"
+	if [ "$OSTYPE" == "linux-gnu" ] || [ "$OSTYPE" == "linux" ]; then
+		tests_exe="Tests/tests"
+	fi
+	if [ -z "$nobuild" ]; then
+		./build.sh --tests $buildopt || exit 1
+	fi
+	if [ ! -x "$tests_exe" ] && [ ! -f "$tests_exe" ]; then
+		echo -e "${S_RED}ERROR: $tests_exe not found; run without --nobuild${S_DEFAULT}"
+		exit 1
+	fi
+	echo -e "${S_GREEN}Running synthetic fixture suite: $tests_exe${S_DEFAULT}"
+	"$tests_exe"
+	exit $?
+fi
 
 # rebuild umodel when not desired opposite
 if [ -z "$nobuild" ]; then

@@ -82,6 +82,16 @@ void FArray::Empty(int count, int elementSize)
 {
 	guard(FArray::Empty);
 
+	// Validate before touching the current storage: a rejected request must not
+	// leave DataCount/MaxCount/DataPtr in a half-updated state.
+	if (count < 0)
+		appError("FArray::Empty: negative count %d", count);
+	if (elementSize <= 0)
+		appError("FArray::Empty: invalid element size %d", elementSize);
+	int64 bytes = 0;
+	if (count > 0 && !CheckedArrayBytes(count, elementSize, (int64)MAX_ALLOCATION_SIZE - 1, bytes))
+		appError("FArray::Empty: count %d x %d exceeds the allocation limit", count, elementSize);
+
 	DataCount = 0;
 
 	if (IsStatic())
@@ -112,7 +122,7 @@ void FArray::Empty(int count, int elementSize)
 
 	if (count)
 	{
-		DataPtr = appMallocNoInit(count * elementSize);
+		DataPtr = appMallocNoInit((size_t)bytes);
 	}
 
 	unguardf("%d x %d", count, elementSize);
@@ -128,8 +138,12 @@ void FArray::GrowArray(int count, int elementSize)
 	if (count <= 0)
 		appError("FArray::GrowArray failed: count = %d", count);
 
-	// check for available space
-	int newCount = DataCount + count;
+	// check for available space; use 64-bit arithmetic, because both the count
+	// and the capacity rounding below can otherwise wrap for huge requests
+	int64 newCount64 = (int64)DataCount + count;
+	if (newCount64 > 0x7FFFFFFF)
+		appError("FArray::GrowArray: count overflow (%d + %d)", DataCount, count);
+	int newCount = (int)newCount64;
 
 	if (newCount <= MaxCount)
 		return;
@@ -137,23 +151,28 @@ void FArray::GrowArray(int count, int elementSize)
 	// Not enough space, resize ...
 	// Allow small initial size of array
 	const int minCount = 4;
+	int64 newMax;
 	if (newCount > minCount)
 	{
 		if (DataCount > 64 && count == 1)
 		{
 			// Array is large enough, and still growing - do the larger step
 			int increment = DataCount / 8 + 16;
-			MaxCount = Align(DataCount + increment, 16);
+			newMax = ((int64)DataCount + increment + 15) & ~(int64)15;
 		}
 		else
 		{
-			MaxCount = Align(DataCount + count, 16) + 16;
+			newMax = (newCount64 + 15) & ~(int64)15;
+			newMax += 16;
 		}
 	}
 	else
 	{
-		MaxCount = minCount;
+		newMax = minCount;
 	}
+	if (newMax > 0 && newMax * elementSize >= MAX_ALLOCATION_SIZE)
+		appError("FArray::GrowArray: capacity %d x %d exceeds the allocation limit", (int)newMax, elementSize);
+	MaxCount = (int)newMax;
 	// Align memory block to reduce fragmentation
 	int dataSize = Align(MaxCount * elementSize, 16);
 	// Recompute MaxCount in a case if alignment increases its capacity
@@ -559,7 +578,7 @@ const char* appStrdupPool(const char* str)
 		prevPoint = &current->HashNext;
 	}
 
-	if (!StringPool) StringPool = new CMemoryChain();
+	if (!StringPool) StringPool = new (4 * 1024 * 1024) CMemoryChain();
 
 	// Allocate new string from pool
 	CStringPoolEntry* n = (CStringPoolEntry*)StringPool->Alloc(sizeof(CStringPoolEntry) + len);	// note: null byte is taken into account in CStringPoolEntry
@@ -670,11 +689,38 @@ float half2float(uint16 h)
 		unsigned	df;
 	} f;
 
-	int sign = (h >> 15) & 0x00000001;
-	int exp  = (h >> 10) & 0x0000001F;
-	int mant =  h        & 0x000003FF;
+	unsigned sign = (h >> 15) & 0x00000001;
+	unsigned exp  = (h >> 10) & 0x0000001F;
+	unsigned mant =  h        & 0x000003FF;
 
-	exp  = exp + (127 - 15);
-	f.df = (sign << 31) | (exp << 23) | (mant << 13);
+	if (exp == 0)
+	{
+		if (mant == 0)
+		{
+			// +/- 0
+			f.df = sign << 31;
+		}
+		else
+		{
+			// Subnormal: normalize the mantissa and adjust the exponent.
+			exp = 1;
+			while ((mant & 0x400) == 0)
+			{
+				mant <<= 1;
+				exp--;
+			}
+			mant &= 0x3FF;
+			f.df = (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13);
+		}
+	}
+	else if (exp == 31)
+	{
+		// Infinity or NaN
+		f.df = (sign << 31) | 0x7F800000 | (mant << 13);
+	}
+	else
+	{
+		f.df = (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13);
+	}
 	return f.f;
 }

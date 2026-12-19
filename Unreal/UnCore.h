@@ -79,7 +79,22 @@ void appPrintProfiler(const char* label = NULL);
 
 extern char GRootDirectory[];
 
-void appSetRootDirectory(const char *dir, bool recurse = true);
+#ifndef __IPROGRESSCALLBACK_DEFINED__
+#define __IPROGRESSCALLBACK_DEFINED__
+class IProgressCallback
+{
+public:
+	virtual bool Progress(const char* package, int index, int total)
+	{
+		return true;
+	}
+	virtual bool Tick()
+	{
+		return true;
+	}
+};
+#endif
+void appSetRootDirectory(const char *dir, bool recurse = true, IProgressCallback* progress = NULL);
 // Set root directory from package file name
 void appSetRootDirectory2(const char *filename);
 const char *appGetRootDirectory();
@@ -114,6 +129,7 @@ public:
 
 	int64		Size;								// file size, in bytes
 													//todo: always used as 32-bit value??
+	int64		FileTime;							// last-write time, 0 when unavailable
 	int32		SizeInKb;							// file size, in kilobytes
 	int32		ExtraSizeInKb;						// size of additional non-package files (ubulk, uexp etc)
 	int32		IndexInVfs;							// index in VFS directory; 16 bits are not enough
@@ -203,6 +219,7 @@ extern int GNumForeignFiles;
 int appGetGameFolderIndex(const char* FolderName);
 
 int appGetGameFolderCount();
+int appGetGameFileCount();
 
 typedef bool (*EnumGameFoldersCallback_t)(const FString&, int, void*);
 void appEnumGameFoldersWorker(EnumGameFoldersCallback_t, void *Param = NULL);
@@ -757,7 +774,10 @@ private:
 // Booleans in UE are serialized as int32
 FORCEINLINE FArchive& operator<<(FArchive &Ar, bool &B)
 {
-	int32 b32 = B;
+	// Do not read B when loading: it may be an uninitialized (or otherwise
+	// invalid) bool and the value is overwritten below anyway. Reading it
+	// was undefined behavior flagged by UBSan.
+	int32 b32 = Ar.IsLoading ? 0 : (B ? 1 : 0);
 	Ar.Serialize(&b32, 4);
 	if (Ar.IsLoading) B = (b32 != 0);
 	return Ar;
@@ -1005,6 +1025,7 @@ public:
 	,	DataSize(size)
 	{
 		if (!data) appError("FMemReader constructed with NULL data");
+		if (size < 0) appError("FMemReader constructed with negative size %d", size);
 		IsLoading = true;
 		ArStopper = size;
 	}
@@ -1026,9 +1047,15 @@ public:
 	{
 		PROFILE_IF(size >= 1024);
 		guard(FMemReader::Serialize);
-		if (ArStopper > 0 && ArPos + size > ArStopper)
+		if (size < 0)
+			appError("FMemReader: negative serialize size %d", size);
+		if (!data && size > 0)
+			appError("FMemReader: NULL data with non-zero size %d", size);
+		if (ArPos < 0)
+			appError("FMemReader: negative archive position %d", ArPos);
+		if (ArStopper > 0 && (int64)ArPos + size > ArStopper)
 			appError("Serializing behind stopper (%X+%X > %X)", ArPos, size, ArStopper);
-		if (ArPos + size > DataSize)
+		if ((int64)ArPos + size > DataSize)
 			appError("Serializing behind end of buffer");
 		memcpy(data, DataPtr + ArPos, size);
 		ArPos += size;
@@ -1583,7 +1610,7 @@ protected:
 	void* GetItem(int index, int elementSize) const;
 
 	// serializers
-	FArchive& Serialize(FArchive &Ar, void (*Serializer)(FArchive&, void*), int elementSize);
+	FArchive& Serialize(FArchive &Ar, void (*Serializer)(FArchive&, void*), int elementSize, bool nonPodItems = false);
 	FArchive& SerializeSimple(FArchive &Ar, int NumFields, int FieldSize);
 	FArchive& SerializeRaw(FArchive &Ar, void (*Serializer)(FArchive&, void*), int elementSize);
 };
@@ -1927,7 +1954,7 @@ public:
 	{
 		if (!TTypeInfo<T>::IsPod && Ar.IsLoading)
 			Destruct(0, Num());
-		return FArray::Serialize(Ar, TArray<T>::SerializeItem2<F>, sizeof(T));
+		return FArray::Serialize(Ar, TArray<T>::SerializeItem2<F>, sizeof(T), !TTypeInfo<T>::IsPod);
 	}
 
 	template<SerializerFunc_t F>
@@ -1963,7 +1990,14 @@ protected:
 	// (makes code smaller)
 	FORCEINLINE void ResizeGrow(int count)
 	{
-		int NewCount = DataCount + count;
+		// Validate before the addition: a negative or overflowing count must not
+		// turn into a smaller (or negative) array size.
+		int64 NewCount64 = (int64)DataCount + count;
+		if (count < 0 || NewCount64 > 0x7FFFFFFF || NewCount64 * (int64)sizeof(T) > (int64)MAX_ALLOCATION_SIZE)
+		{
+			appError("TArray::ResizeGrow: invalid count %d", count);
+		}
+		int NewCount = (int)NewCount64;
 		if (NewCount > MaxCount)
 		{
 			// grow array
@@ -2046,7 +2080,7 @@ FArchive& operator<<(FArchive& Ar, TArray<T>& A)
 	// erase previous data before loading in a case of non-POD data
 	if (!TTypeInfo<T>::IsPod && Ar.IsLoading)
 		A.Destruct(0, A.Num());		// do not call Empty() - data will be freed anyway in FArray::Serialize()
-	return A.Serialize(Ar, TArray<T>::SerializeItem, sizeof(T));
+	return A.Serialize(Ar, TArray<T>::SerializeItem, sizeof(T), !TTypeInfo<T>::IsPod);
 #if DO_GUARD_MAX
 	unguard;
 #endif
@@ -2476,15 +2510,19 @@ struct FastNameComparer
 
 	bool operator() (const char* other) const
 	{
-		const uint32* a32 = (uint32*)buf;
-		const uint32* b32 = (uint32*)other;
-		for (int i = 0; i < dwords; i++, a32++, b32++)
+		// Do not cast the compared string to uint32*: 'other' may point into a
+		// package path buffer at an arbitrary (not 4-byte aligned) offset. Use
+		// memcpy for the word-sized loads so the comparison has defined behavior.
+		const char* a8 = buf;
+		const char* b8 = other;
+		for (int i = 0; i < dwords; i++, a8 += 4, b8 += 4)
 		{
-			if (((*a32 ^ *b32) & 0xdfdfdfdf) != 0) // 0xDF to ignore character case
+			uint32 a, b;
+			memcpy(&a, a8, 4);
+			memcpy(&b, b8, 4);
+			if (((a ^ b) & 0xdfdfdfdf) != 0) // 0xDF to ignore character case
 				return false;
 		}
-		const char* a8 = (char*)a32;
-		const char* b8 = (char*)b32;
 		for (int i = 0; i < chars; i++, a8++, b8++)
 			if (((*a8 ^ *b8) & 0xdf) != 0)
 				return false;

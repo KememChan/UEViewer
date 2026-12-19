@@ -416,6 +416,25 @@ CVec3 CSkelMeshInstance::GetMeshOrigin() const
 	return BoneData[BoneIndex].Coords.origin;
 }
 
+bool CSkelMeshInstance::GetSocketCoords(int SocketIndex, CCoords& OutCoords) const
+{
+	if (!pMesh || !BoneData || SocketIndex < 0 || SocketIndex >= pMesh->Sockets.Num())
+		return false;
+	const CSkelMeshSocket& S = pMesh->Sockets[SocketIndex];
+	int BoneIndex = FindBone(S.Bone);
+	if (BoneIndex == INDEX_NONE) return false;
+	BoneData[BoneIndex].Coords.UnTransformCoords(S.Transform, OutCoords);
+	return true;
+}
+
+bool CSkelMeshInstance::GetBoneCoords(int BoneIndex, CCoords& OutCoords) const
+{
+	if (!pMesh || !BoneData || BoneIndex < 0 || BoneIndex >= pMesh->RefSkeleton.Num())
+		return false;
+	OutCoords = BoneData[BoneIndex].Coords;
+	return true;
+}
+
 
 /*-----------------------------------------------------------------------------
 	Skeletal animation itself

@@ -43,15 +43,18 @@ void ExportMaterial(const UUnrealMaterial* Mat)
 		return;
 	}
 
-	FArchive* Ar = CreateExportArchive(Mat, EFileArchiveOptions::TextFile, "%s.mat", Mat->Name);
-	if (!Ar) return;
+	FArchive* Ar = NULL;
+	if (GExportMaterials)
+	{
+		Ar = CreateExportArchive(Mat, EFileArchiveOptions::TextFile, "%s.mat", Mat->Name);
+	}
 
 	TArray<UObject*> ToExport;
 
 #define PROC(Arg)	\
 	if (Params.Arg) \
 	{				\
-		Ar->Printf(#Arg"=%s\n", Params.Arg->Name); \
+		if (Ar) Ar->Printf(#Arg"=%s\n", Params.Arg->Name); \
 		ToExport.AddUnique(Params.Arg); \
 	}
 
@@ -64,12 +67,39 @@ void ExportMaterial(const UUnrealMaterial* Mat)
 	PROC(Cube);
 	PROC(Mask);
 
-	// Dump material properties to a separate file
-	FArchive* PropAr = CreateExportArchive(Mat, EFileArchiveOptions::TextFile, "%s.props.txt", Mat->Name);
-	if (PropAr)
+	if (Ar)
 	{
-		Mat->GetTypeinfo()->SaveProps(Mat, *PropAr);
-		delete PropAr;
+		if (Params.SpecularFromAlpha)
+			Ar->Printf("SpecularFromAlpha=1\n");
+		if (Params.OpacityFromAlpha)
+			Ar->Printf("OpacityFromAlpha=1\n");
+		if (Params.PBRMaterial)
+			Ar->Printf("PBRMaterial=1\n");
+		if (Params.Emissive)
+			Ar->Printf("EmissiveColor=%g,%g,%g,%g\n", Params.EmissiveColor.R, Params.EmissiveColor.G, Params.EmissiveColor.B, Params.EmissiveColor.A);
+		if (Params.Mask)
+		{
+			static const char* channelNames[] = { "None", "R", "G", "B", "A", "1-A" };
+			if (Params.EmissiveChannel < ARRAY_COUNT(channelNames))
+				Ar->Printf("EmissiveChannel=%s\n", channelNames[Params.EmissiveChannel]);
+			if (Params.SpecularMaskChannel < ARRAY_COUNT(channelNames))
+				Ar->Printf("SpecularMaskChannel=%s\n", channelNames[Params.SpecularMaskChannel]);
+			if (Params.SpecularPowerChannel < ARRAY_COUNT(channelNames))
+				Ar->Printf("SpecularPowerChannel=%s\n", channelNames[Params.SpecularPowerChannel]);
+			if (Params.CubemapMaskChannel < ARRAY_COUNT(channelNames))
+				Ar->Printf("CubemapMaskChannel=%s\n", channelNames[Params.CubemapMaskChannel]);
+		}
+	}
+
+	// Dump material properties to a separate file
+	if (GExportMaterials)
+	{
+		FArchive* PropAr = CreateExportArchive(Mat, EFileArchiveOptions::TextFile, "%s.props.txt", Mat->Name);
+		if (PropAr)
+		{
+			Mat->GetTypeinfo()->SaveProps(Mat, *PropAr);
+			delete PropAr;
+		}
 	}
 
 	// Export other textures
@@ -79,12 +109,12 @@ void ExportMaterial(const UUnrealMaterial* Mat)
 		UUnrealMaterial* Tex = AllTextures[i];
 		if (ToExport.FindItem(Tex) < 0)
 		{
-			Ar->Printf("Other[%d]=%s\n", numOtherTextures++, Tex->Name);
+			if (Ar) Ar->Printf("Other[%d]=%s\n", numOtherTextures++, Tex->Name);
 			ToExport.Add(Tex);
 		}
 	}
 
-	delete Ar; // close .mat file
+	if (Ar) delete Ar; // close .mat file
 
 	// We have done with current object, now let's export referenced objects.
 

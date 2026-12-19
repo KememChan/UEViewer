@@ -136,7 +136,7 @@ void DisplayPackageStats(const TArray<UnPackage*> &Packages)
 }
 
 
-static void CopyStream(FArchive *Src, FILE *Dst, int Count)
+static void CopyStream(FArchive *Src, FILE *Dst, int64 Count)
 {
 	guard(CopyStream);
 
@@ -144,7 +144,7 @@ static void CopyStream(FArchive *Src, FILE *Dst, int Count)
 
 	while (Count > 0)
 	{
-		int Size = min(Count, sizeof(buffer));
+		int Size = (Count > (int64)sizeof(buffer)) ? (int)sizeof(buffer) : (int)Count;
 		Src->Serialize(buffer, Size);
 		if (fwrite(buffer, Size, 1, Dst) != 1) appError("Write failed");
 		Count -= Size;
@@ -191,10 +191,31 @@ void SavePackages(const TArray<const CGameFileInfo*>& Packages, IProgressCallbac
 					file->GetCleanName(Name);
 					appSprintf(ARRAY_ARG(OutFile), "%s/%s", *GSettings.SavePackages.SavePath, *Name);
 				}
+				if (!appPathIsContained(*GSettings.SavePackages.SavePath, OutFile))
+				{
+					appPrintf("WARNING: refusing unsafe save path \"%s\"\n", OutFile);
+					delete Ar;
+					continue;
+				}
 				appMakeDirectoryForFile(OutFile);
 				FILE *out = fopen(OutFile, "wb");
+				if (!out)
+				{
+					appPrintf("ERROR: unable to create file \"%s\"\n", OutFile);
+					delete Ar;
+					continue;
+				}
 				// copy data
-				CopyStream(Ar, out, Ar->GetFileSize());
+				int64 FileSize = Ar->GetFileSize64();
+				if (FileSize < 0)
+				{
+					appPrintf("ERROR: invalid file size for \"%s\"\n", OutFile);
+					delete Ar;
+					fclose(out);
+					remove(OutFile);
+					continue;
+				}
+				CopyStream(Ar, out, FileSize);
 				// cleanup
 				delete Ar;
 				fclose(out);

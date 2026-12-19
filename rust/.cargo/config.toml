@@ -1,0 +1,7 @@
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# rust-lld ships with the pinned Rust toolchain and links this much faster
+# than link.exe, which matters for the debug loop (the GPUI binary is large).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

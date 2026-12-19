@@ -24,6 +24,7 @@
 #define MAX_FOREIGN_FILES		32768
 
 char GRootDirectory[MAX_PACKAGE_PATH];
+static IProgressCallback* GScanProgress = NULL;
 
 
 #define UE4_PACKAGE_EXTENSIONS	"uasset", "umap",
@@ -153,7 +154,7 @@ static TArray<CGameFileInfo*> GameFiles;
 int GNumPackageFiles = 0;
 int GNumForeignFiles = 0;
 
-#define GAME_FILE_HASH_SIZE		32768
+#define GAME_FILE_HASH_SIZE		2097152
 
 //#define PRINT_HASH_DISTRIBUTION	1
 //#define DEBUG_HASH				1
@@ -161,7 +162,7 @@ int GNumForeignFiles = 0;
 
 static CGameFileInfo* GameFileHash[GAME_FILE_HASH_SIZE];
 
-#define GAME_FOLDER_HASH_SIZE	1024
+#define GAME_FOLDER_HASH_SIZE	65536
 
 struct CGameFolderInfo
 {
@@ -195,12 +196,12 @@ void FVirtualFileSystem::Reserve(int count)
 
 FORCEINLINE uint32 GetHashInternal(const char* s, int len)
 {
-	uint16 hash = 0;
+	uint32 hash = 2166136261u;
 	for (int i = 0; i < len; i++)
 	{
-		char c = *s++ & 0xDF;				// uppercase the character with "& 0xDF"
-//		hash = ROL16(hash, 5) - hash + ((c << 4) + c ^ 0x13F);	// some crazy hash function
-		hash = ROL16(hash, 1) + c;			// note: if we'll use more than 16-bit GAME_FILE_HASH_SIZE value, should use ROL32 here
+		char c = *s++ & 0xDF;
+		hash ^= (uint8)c;
+		hash *= 16777619u;
 	}
 	return hash;
 }
@@ -304,9 +305,21 @@ int appGetGameFolderCount()
 	return GameFolders.Num();
 }
 
+int appGetGameFileCount()
+{
+	return GameFiles.Num();
+}
+
 int RegisterGameFolder(const char* FolderName)
 {
 	guard(RegisterGameFolder);
+
+	static int lastFolderIndex = -1;
+	static FString lastFolderName;
+	if (lastFolderIndex > 0 && lastFolderIndex < GameFolders.Num() && lastFolderName == FolderName)
+	{
+		return lastFolderIndex;
+	}
 
 	// Find existing folder entry. Copy-pasted of appGetGameFolderIndex, but with passing 'hash'
 	// to the code below.
@@ -317,6 +330,8 @@ int RegisterGameFolder(const char* FolderName)
 		if (!stricmp(*info.Name, FolderName))
 		{
 			// Found
+			lastFolderIndex = index;
+			lastFolderName = FolderName;
 			return index;
 		}
 		index = info.HashNext;
@@ -332,8 +347,9 @@ int RegisterGameFolder(const char* FolderName)
 
 	if (GameFolders.Num() + 1 >= GameFolders.Max())
 	{
-		// Resize GameFolders array with large steps
-		GameFolders.Reserve(GameFolders.Num() + 256);
+		// Resize GameFolders array with exponential doubling
+		int newCap = GameFolders.Max() ? GameFolders.Max() * 2 : 4096;
+		GameFolders.Reserve(newCap);
 	}
 
 	int newIndex = GameFolders.AddDefaulted();
@@ -341,6 +357,9 @@ int RegisterGameFolder(const char* FolderName)
 	info.Name = FolderName; // there's no much need to pass folder name through appStrdupPool, so keep it as FString
 	info.HashNext = GameFoldersHash[hash];
 	GameFoldersHash[hash] = newIndex;
+
+	lastFolderIndex = newIndex;
+	lastFolderName = FolderName;
 
 	return newIndex;
 
@@ -430,13 +449,14 @@ static void TryMountCompanionUtoc(const char* FullName, const char* ext, const F
 {
 	char Path[MAX_PACKAGE_PATH];
 	appStrncpyz(Path, FullName, ARRAY_COUNT(Path));
-	char* PathExt = Path + (ext - FullName);
-	strcpy(PathExt, "utoc");
+	char* PathExt = strrchr(Path, '.');
+	if (PathExt)
+		appStrncpyz(PathExt, ".utoc", ARRAY_COUNT(Path) - (PathExt - Path));
 	if (SpPathExists(Path))
 		MountIoStoreContainer(Path, PakEncryptionKey);
 }
 
-static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
+static void RegisterGameFile(const char* FullName, int64 FileSize = -1, int64 FileTime = 0)
 {
 	guard(RegisterGameFile);
 
@@ -481,6 +501,10 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 	// Note: VFS pointer is not stored in any global list, and not released at program exit
 	if (vfs)
 	{
+		if (GScanProgress)
+		{
+			GScanProgress->Progress(FullName, GameFiles.Num(), -1);
+		}
 		assert(reader);
 		// read VFS directory
 		FString error;
@@ -517,7 +541,6 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 			FString PakEncryptionKey = PakVfs->GetPakEncryptionKey();
 			// Check for presence of IOStore file system for this pak
 			TryMountCompanionUtoc(FullName, ext, PakEncryptionKey);
-
 			// Reset GIsUE4Pak
 			GIsUE4Pak = false;
 		}
@@ -548,6 +571,7 @@ static void RegisterGameFile(const char* FullName, int64 FileSize = -1)
 		{
 			info.Size = FileSize;
 		}
+		info.FileTime = FileTime;
 
 		// Cut GRootDirectory from filename
 		const char *s = FullName + strlen(GRootDirectory) + 1;
@@ -578,7 +602,7 @@ FORCEINLINE CGameFileInfo* AllocFileInfo()
 	}
 	if (FileInfoChain == NULL)
 	{
-		FileInfoChain = new CMemoryChain();
+		FileInfoChain = new (4 * 1024 * 1024) CMemoryChain();
 	}
 	return (CGameFileInfo*) FileInfoChain->Alloc(sizeof(CGameFileInfo));
 }
@@ -675,6 +699,7 @@ CGameFileInfo* CGameFileInfo::Register(FVirtualFileSystem* parentVfs, const CReg
 	info->ExtensionOffset = extOffset;
 	info->FolderIndex = FolderIndex;
 	info->Size = RegisterInfo.Size;
+	info->FileTime = RegisterInfo.FileTime;
 	info->SizeInKb = (info->Size + 512) / 1024;
 
 	if (info->Size < 16) info->Flags &= ~CGameFileInfo::GFI_Package;
@@ -726,8 +751,9 @@ CGameFileInfo* CGameFileInfo::Register(FVirtualFileSystem* parentVfs, const CReg
 	// Insert new CGameFileInfo into hash table
 	if (GameFiles.Num() + 1 >= GameFiles.Max())
 	{
-		// Resize GameFiles array with large steps
-		GameFiles.Reserve(GameFiles.Num() + 1024);
+		// Resize GameFiles array with exponential doubling
+		int newCap = GameFiles.Max() ? GameFiles.Max() * 2 : 65536;
+		GameFiles.Reserve(newCap);
 	}
 	GameFiles.Add(info);
 	if (IsPackage) GNumPackageFiles++;
@@ -1007,6 +1033,7 @@ static bool ScanGameDirectory(const char *dir, bool recurse)
 	{
 		FStaticString<256> Filename;	// short file name
 		int64 Size;						// file size
+		int64 Time;						// last-write time
 	};
 
 	//todo: check - there's TArray<FStaticString> what's unsafe
@@ -1034,7 +1061,7 @@ static bool ScanGameDirectory(const char *dir, bool recurse)
 		}
 		else
 		{
-			Files.Add( { found.name, found.size } );
+			Files.Add( { found.name, found.size, (int64)found.time_write } );
 		}
 	} while (res && _findnexti64(hFind, &found) != -1);
 	_findclose(hFind);
@@ -1057,7 +1084,7 @@ static bool ScanGameDirectory(const char *dir, bool recurse)
 		}
 		else
 		{
-			Files.Add( { ent->d_name, buf.st_size } );
+			Files.Add( { ent->d_name, buf.st_size, (int64)buf.st_mtime } );
 		}
 	}
 	closedir(find);
@@ -1071,10 +1098,15 @@ static bool ScanGameDirectory(const char *dir, bool recurse)
 			return stricmp(*p1.Filename, *p2.Filename);
 		});
 
-	for (const FileInfo& File : Files)
+	for (int i = 0; i < Files.Num(); i++)
 	{
+		const FileInfo& File = Files[i];
 		appSprintf(ARRAY_ARG(Path), "%s/%s", dir, *File.Filename);
-		RegisterGameFile(Path, File.Size);
+		if (GScanProgress)
+		{
+			GScanProgress->Progress(*File.Filename, i, Files.Num());
+		}
+		RegisterGameFile(Path, File.Size, File.Time);
 	}
 
 	return res;
@@ -1085,13 +1117,24 @@ static bool ScanGameDirectory(const char *dir, bool recurse)
 
 void LoadGears4Manifest(const CGameFileInfo* info);
 
-void appSetRootDirectory(const char *dir, bool recurse)
+void appSetRootDirectory(const char *dir, bool recurse, IProgressCallback* progress)
 {
 	guard(appSetRootDirectory);
 
 #if PROFILE
 	appResetProfiler();
 #endif
+
+	// Install the progress object only inside the guarded region. If the very
+	// first Progress() call throws, the CATCH handler below must clear the
+	// pointer before the exception leaves this function.
+	TRY {
+
+	GScanProgress = progress;
+	if (GScanProgress)
+	{
+		GScanProgress->Progress("Scanning directory...", 0, -1);
+	}
 
 	if (dir[0] == 0) dir = ".";	// using dir="" will cause scanning of "/dir1", "/dir2" etc (i.e. drive root)
 	appStrncpyz(GRootDirectory, dir, ARRAY_COUNT(GRootDirectory));
@@ -1123,6 +1166,10 @@ void appSetRootDirectory(const char *dir, bool recurse)
 	appPrintf("Found %d game files (%d skipped) in %d folders at path \"%s\"\n", GameFiles.Num(), GNumForeignFiles, GameFolders.Num() ? GameFolders.Num()-1 : 0, dir);
 
 #if UNREAL4
+	if (GScanProgress)
+	{
+		GScanProgress->Progress("Resolving package dependencies...", 0, -1);
+	}
 	// Count sizes of additional files. Should process .uexp and .ubulk files, register their information for .uasset.
 	ParallelFor(GameFiles.Num(), [](int index)
 		{
@@ -1139,6 +1186,17 @@ void appSetRootDirectory(const char *dir, bool recurse)
 			}
 		});
 #endif // UNREAL4
+
+	if (GScanProgress)
+	{
+		GScanProgress->Progress("Done", 1, 1);
+		GScanProgress = NULL;
+	}
+
+	} CATCH {
+		GScanProgress = NULL;
+		THROW_AGAIN;
+	}
 
 #if PROFILE
 	appPrintProfiler("Scanned game directory");
@@ -1462,19 +1520,10 @@ void CGameFileInfo::FindOtherFiles(TArray<const CGameFileInfo*>& files) const
 {
 	guard(CGameFileInfo::FindOtherFiles);
 
-	// Get file name to compute hash
-	FStaticString<MAX_PACKAGE_PATH> Name;
-	GetCleanName(Name);
-	// Cut extension
-	char* s = strrchr(&Name[0], '.');
-	if (!s) return;
-	*s = 0;
-
-	int hash = GetHashForFileName<false>(*Name);
-
-	// Restore point at extension part, for comparing "name."
-	*s = '.';
-	FastNameComparer FilenameCmp(*Name, s - *Name + 1);
+	if (ExtensionOffset <= 1) return;
+	int nameLen = ExtensionOffset - 1;
+	int hash = GetHashInternal(ShortFilename, nameLen) & (GAME_FILE_HASH_SIZE - 1);
+	FastNameComparer FilenameCmp(ShortFilename, ExtensionOffset);
 
 	int folderIndex = FolderIndex;
 	for (CGameFileInfo* otherFile = GameFileHash[hash]; otherFile; otherFile = otherFile->HashNext)

@@ -1350,7 +1350,7 @@ void UBioAnimSetData::PostLoad()
 
 	// generate UAnimSet
 	char AnimSetName[256];
-	strcpy(AnimSetName, Name);
+	appStrncpyz(AnimSetName, Name, ARRAY_COUNT(AnimSetName));
 	int len = strlen(AnimSetName);
 	if (len > 15 && !strcmp(AnimSetName + len - 15, "_BioAnimSetData"))	// truncate "_BioAnimSetData" suffix
 		AnimSetName[len - 15] = 0;

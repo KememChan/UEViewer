@@ -5,6 +5,7 @@
 #endif
 
 #include "UnCore.h"
+#include "Parallel.h"
 
 // includes for package decompression
 #include "lzo/lzo1x.h"
@@ -263,30 +264,39 @@ static void appDecompressOodle_DLL(byte *CompressedBuffer, int CompressedSize, b
 
 	if (!bOodleLoaded)
 	{
-		// Find the dll
-		static const char* SearchPaths[] =
+		static CMutex OodleLoadMutex;
+		CMutex::ScopedLock Lock(OodleLoadMutex);
+		if (!bOodleLoaded)
 		{
-			".", ".\\libs"
-		};
-		for (const char* DllName : OodleDllNames)
-		{
-			hOodleDll = LoadLibrary(DllName);
-			if (hOodleDll) break;
-			for (const char* Path : SearchPaths)
+			// Find the dll next to the executable (or in its libs folder). The
+			// loader refuses modules which resolve outside of that directory.
+			static const char* SearchPaths[] =
 			{
-				hOodleDll = LoadLibrary(va("%s\\%s", Path, DllName));
+				"", "libs"
+			};
+			char relPath[128];
+			for (const char* DllName : OodleDllNames)
+			{
 				if (hOodleDll) break;
+				for (const char* Path : SearchPaths)
+				{
+					if (Path[0])
+						appSprintf(ARRAY_ARG(relPath), "%s/%s", Path, DllName);
+					else
+						appStrncpyz(relPath, DllName, ARRAY_COUNT(relPath));
+					hOodleDll = (HMODULE)appLoadLibraryFromExecutableDir(relPath);
+					if (hOodleDll) break;
+				}
 			}
-			if (hOodleDll) break;
+
+			if (!hOodleDll)
+				appErrorNoLog("Internal Oodle decompressor failed, oo2core_*.dll not found. Please place oo2core_9_win64.dll (or oo2core_5..8) in the umodel folder.");
+
+			OodleLZ_Decompress = (OodleDecompress_t)GetProcAddress(hOodleDll, OodleFuncName);
+			assert(OodleLZ_Decompress != NULL);
+
+			bOodleLoaded = true;
 		}
-
-		if (!hOodleDll)
-			appErrorNoLog("Internal Oodle decompressor failed, oo2core_*.dll not found. Please place oo2core_9_win64.dll (or oo2core_5..8) in the umodel folder.");
-
-		OodleLZ_Decompress = (OodleDecompress_t)GetProcAddress(hOodleDll, OodleFuncName);
-		assert(OodleLZ_Decompress != NULL);
-
-		bOodleLoaded = true;
 	}
 
 	size_t ret = OodleLZ_Decompress(CompressedBuffer, CompressedSize, UncompressedBuffer, UncompressedSize,

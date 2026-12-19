@@ -22,8 +22,15 @@ namespace ViewerUI
 	bool IsVisible();
 	void SetVisible(bool bVisible);
 
+	bool IsFPSCounterVisible();
+	void SetFPSCounterVisible(bool bVisible);
+
 	bool WantCaptureMouse();
 	bool WantCaptureKeyboard();
+
+	void StopPlayback();
+	void ScrubAnim(float deltaFrames);
+	void CycleAnim(int delta);
 }
 
 #endif // RENDERING

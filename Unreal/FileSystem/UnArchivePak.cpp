@@ -331,7 +331,9 @@ void FPakFile::Serialize(void *data, int size)
 {
 	PROFILE_IF(size >= 1024);
 	guard(FPakFile::Serialize);
-	if (ArStopper > 0 && ArPos + size > ArStopper)
+	if (size < 0)
+		appError("FPakFile::Serialize: negative size %d", size);
+	if (ArStopper > 0 && (int64)ArPos + size > ArStopper)
 		appError("Serializing behind stopper (%X+%X > %X)", ArPos, size, ArStopper);
 
 	// (Re-)open pak file if needed
@@ -357,25 +359,45 @@ void FPakFile::Serialize(void *data, int size)
 					UncompressedBuffer = (byte*)appMallocNoInit((int)Info->CompressionBlockSize); // size of uncompressed block
 				}
 				// prepare buffer
+				if (Info->CompressionBlockSize <= 0)
+					appError("Pak: invalid compression block size %d", (int)Info->CompressionBlockSize);
 				int BlockIndex = ArPos / Info->CompressionBlockSize;
+				if (BlockIndex < 0 || BlockIndex >= Info->CompressionBlocks.Num())
+					appError("Pak: compression block index %d is out of range (%d blocks)", BlockIndex, Info->CompressionBlocks.Num());
 				UncompressedBufferPos = Info->CompressionBlockSize * BlockIndex;
 
 				const FPakCompressedBlock& Block = Info->CompressionBlocks[BlockIndex];
 				int CompressedBlockSize = (int)(Block.CompressedEnd - Block.CompressedStart);
 				int UncompressedBlockSize = min((int)Info->CompressionBlockSize, (int)Info->UncompressedSize - UncompressedBufferPos); // don't pass file end
+				if (CompressedBlockSize < 0 || CompressedBlockSize >= MAX_ALLOCATION_SIZE)
+					appError("Pak: invalid compressed block size %d", CompressedBlockSize);
+				if (UncompressedBlockSize < 0 || UncompressedBlockSize > (int)Info->CompressionBlockSize)
+					appError("Pak: invalid uncompressed block size %d", UncompressedBlockSize);
+				int64 PakFileSize = Reader->GetFileSize64();
+				if (Block.CompressedStart < 0 || Block.CompressedEnd < Block.CompressedStart || Block.CompressedEnd > PakFileSize)
+					appError("Pak: compressed block %d range %lld..%lld is outside the file (%lld bytes)",
+						BlockIndex, (long long)Block.CompressedStart, (long long)Block.CompressedEnd, (long long)PakFileSize);
 				byte* CompressedData;
 				if (!Info->bEncrypted)
 				{
 					CompressedData = (byte*)appMallocNoInit(CompressedBlockSize);
-					Reader->Seek64(Block.CompressedStart);
-					Reader->Serialize(CompressedData, CompressedBlockSize);
+					{
+						CMutex::ScopedLock Lock(Parent->Mutex);
+						Reader->Seek64(Block.CompressedStart);
+						Reader->Serialize(CompressedData, CompressedBlockSize);
+					}
 				}
 				else
 				{
 					int EncryptedSize = Align(CompressedBlockSize, EncryptionAlign);
+					if (Block.CompressedStart + EncryptedSize > Reader->GetFileSize64())
+						appError("Pak: encrypted block %d read (%d bytes) goes past the end of the file", BlockIndex, EncryptedSize);
 					CompressedData = (byte*)appMallocNoInit(EncryptedSize);
-					Reader->Seek64(Block.CompressedStart);
-					Reader->Serialize(CompressedData, EncryptedSize);
+					{
+						CMutex::ScopedLock Lock(Parent->Mutex);
+						Reader->Seek64(Block.CompressedStart);
+						Reader->Serialize(CompressedData, EncryptedSize);
+					}
 					FileRequiresAesKey();
 
 					int Limit = Info->GetEncryptedLimit();
@@ -399,8 +421,49 @@ void FPakFile::Serialize(void *data, int size)
 						Parent->DecryptDataBlock(CompressedData, EncryptedSize);
 					}
 				}
-				appDecompress(CompressedData, CompressedBlockSize, UncompressedBuffer, UncompressedBlockSize, Info->CompressionMethod);
+
+				bool bDecompressSuccess = false;
+				TRY
+				{
+					appDecompress(CompressedData, CompressedBlockSize, UncompressedBuffer, UncompressedBlockSize, Info->CompressionMethod);
+					bDecompressSuccess = true;
+				}
+				CATCH
+				{
+					GError.Reset();
+				}
+
+				if (!bDecompressSuccess && Info->bEncrypted)
+				{
+					int EncryptedSize = Align(CompressedBlockSize, (int)EncryptionAlign);
+					{
+						CMutex::ScopedLock Lock(Parent->Mutex);
+						Reader->Seek64(Block.CompressedStart);
+						Reader->Serialize(CompressedData, EncryptedSize);
+					}
+					Parent->DecryptDataBlock(CompressedData, EncryptedSize);
+					TRY
+					{
+						appDecompress(CompressedData, CompressedBlockSize, UncompressedBuffer, UncompressedBlockSize, Info->CompressionMethod);
+						bDecompressSuccess = true;
+					}
+					CATCH
+					{
+						GError.Reset();
+					}
+				}
+
 				appFree(CompressedData);
+
+				if (!bDecompressSuccess)
+				{
+					// Never serve zero-filled data: a corrupt block (wrong key or
+					// damaged pak) must fail with a descriptive error.
+					appError("Pak: failed to decompress block %d of \"%s\" (method %d, %d compressed / %d uncompressed bytes)",
+						BlockIndex,
+						Info->FileInfo ? *Info->FileInfo->GetRelativeName() : "unknown",
+						Info->CompressionMethod, CompressedBlockSize, UncompressedBlockSize);
+				}
 			}
 
 			// data is in buffer, copy it
@@ -437,12 +500,15 @@ void FPakFile::Serialize(void *data, int size)
 				// Should fetch block and decrypt it.
 				// Note: AES is block encryption, so we should always align read requests for correct decryption.
 				UncompressedBufferPos = ArPos & ~(EncryptionAlign - 1);
-				Reader->Seek64(Info->Pos + Info->StructSize + UncompressedBufferPos);
 				int RemainingSize = Info->Size - UncompressedBufferPos;
 				if (RemainingSize > EncryptedBufferSize)
 					RemainingSize = EncryptedBufferSize;
 				RemainingSize = Align(RemainingSize, EncryptionAlign); // align for AES, pak contains aligned data
-				Reader->Serialize(UncompressedBuffer, RemainingSize);
+				{
+					CMutex::ScopedLock Lock(Parent->Mutex);
+					Reader->Seek64(Info->Pos + Info->StructSize + UncompressedBufferPos);
+					Reader->Serialize(UncompressedBuffer, RemainingSize);
+				}
 				FileRequiresAesKey();
 
 				int Limit = Info->GetEncryptedLimit();
@@ -477,13 +543,18 @@ void FPakFile::Serialize(void *data, int size)
 		// Pure data
 		// seek every time in a case if the same 'Reader' was used by different FPakFile
 		// (this is a lightweight operation for buffered FArchive)
-		Reader->Seek64(Info->Pos + Info->StructSize + ArPos);
-		Reader->Serialize(data, size);
+		{
+			CMutex::ScopedLock Lock(Parent->Mutex);
+			Reader->Seek64(Info->Pos + Info->StructSize + ArPos);
+			Reader->Serialize(data, size);
+		}
 		ArPos += size;
 
 		unguard;
 	}
-	unguardf("file=%s", *Info->FileInfo->GetRelativeName());
+	// A fuzzed or malformed pak may not have an associated game file info; do
+	// not dereference it while formatting the error message.
+	unguardf("file=%s", Info->FileInfo ? *Info->FileInfo->GetRelativeName() : "(no file info)");
 }
 
 bool FPakVFS::AttachReader(FArchive* reader, FString& error)
@@ -533,6 +604,18 @@ bool FPakVFS::AttachReader(FArchive* reader, FString& error)
 	// Prefer key assigned to this pak's encryption key GUID (zero GUID -> main key)
 	if (const FString* GuidKey = FindAesKeyForGuid(info.EncryptionKeyGuid))
 		PakEncryptionKey = *GuidKey;
+	// Validate the index range before seeking and allocating the index buffer.
+	{
+		int64 FileSize = reader->GetFileSize64();
+		if (info.IndexOffset < 0 || info.IndexSize < 0 || info.IndexSize > MAX_ALLOCATION_SIZE ||
+			info.IndexOffset > FileSize || info.IndexSize > FileSize - info.IndexOffset)
+		{
+			appPrintf("WARNING: Pak file \"%s\" has an index outside the file (offset %lld, size %lld, file %lld bytes)\n",
+				*Filename, (long long)info.IndexOffset, (long long)info.IndexSize, (long long)FileSize);
+			error = "Pak index is outside the file";
+			return false;
+		}
+	}
 
 	mainVer = info.Version;
 
@@ -588,6 +671,7 @@ bool FPakVFS::AttachReader(FArchive* reader, FString& error)
 
 // FPakVFS objects which has Reader open, but no active files (MRU)
 static TStaticArray<FPakVFS*, MAX_OPEN_PAKS>  VFSWithOpenReaders;
+static CMutex GVFSReadersMutex;
 
 FArchive* FPakVFS::CreateReader(int index)
 {
@@ -603,6 +687,7 @@ FArchive* FPakVFS::CreateReader(int index)
 void FPakVFS::FileOpened()
 {
 	guard(FPakVFS::FileOpened);
+	CMutex::ScopedLock Lock(GVFSReadersMutex);
 
 	if (NumOpenFiles++ == 0)
 	{
@@ -625,9 +710,25 @@ void FPakVFS::FileOpened()
 	unguard;
 }
 
+FPakVFS::~FPakVFS()
+{
+	// Drop the "recently used" cache entry: FileClosed() stores 'this' when the
+	// last file handle closes, and a destroyed VFS must not stay in the global
+	// list (a later VFS can reuse the same address, which used to dereference a
+	// dangling Reader).
+	{
+		CMutex::ScopedLock Lock(GVFSReadersMutex);
+		int FoundIndex = VFSWithOpenReaders.FindItem(this);
+		if (FoundIndex >= 0)
+			VFSWithOpenReaders.RemoveAt(FoundIndex);
+	}
+	delete Reader;
+}
+
 void FPakVFS::FileClosed()
 {
 	guard(FPakVFS::FileClosed);
+	CMutex::ScopedLock Lock(GVFSReadersMutex);
 
 	assert(NumOpenFiles > 0);
 	if (--NumOpenFiles == 0)
@@ -794,10 +895,22 @@ bool FPakVFS::LoadPakIndexLegacy(FArchive* reader, const FPakInfo& info, FString
 	// Read number of files
 	int32 count;
 	InfoReader << count;
+	if (count < 0)
+		appError("Pak: invalid file count %d", count);
 	if (!count)
 	{
 //		appPrintf("Empty pak file \"%s\"\n", *Filename);
 		return true;
+	}
+	{
+		// Every entry stores at least a name length and the fixed FPakEntry fields.
+		int64 remaining = (int64)InfoReader.GetStopper() - InfoReader.Tell();
+		int64 allocSize;
+		if (remaining < 0 || (int64)count * 8 > remaining ||
+			!CheckedMul((int64)count, (int64)sizeof(FPakEntry), allocSize) || allocSize > MAX_ALLOCATION_SIZE)
+		{
+			appError("Pak: file count %d does not fit the %d byte index", count, InfoReader.GetStopper());
+		}
 	}
 
 	// Process MountPoint
@@ -822,6 +935,13 @@ bool FPakVFS::LoadPakIndexLegacy(FArchive* reader, const FPakInfo& info, FString
 		CompactFilePath(CombinedPath);
 		// serialize other fields
 		E.Serialize(InfoReader);
+
+		// The index entry name must not be able to leave the mount point.
+		if (appPathContainsParent(*CombinedPath))
+		{
+			appPrintf("WARNING: pak entry \"%s\" contains a parent directory component, skipping\n", *CombinedPath);
+			continue;
+		}
 
 		if (E.Size == 0)
 		{
@@ -913,10 +1033,17 @@ bool FPakVFS::LoadPakIndex(FArchive* reader, const FPakInfo& info, FString& erro
 	// Read number of files
 	int32 count;
 	InfoReader << count;
+	if (count < 0)
+		appError("Pak: invalid file count %d", count);
 	if (!count)
 	{
 //		appPrintf("Empty pak file \"%s\"\n", *Filename);
 		return true;
+	}
+	{
+		int64 allocSize;
+		if (!CheckedMul((int64)count, (int64)sizeof(FPakEntry), allocSize) || allocSize > MAX_ALLOCATION_SIZE)
+			appError("Pak: file count %d exceeds the allocation limit", count);
 	}
 	Reserve(count);
 
@@ -987,7 +1114,11 @@ bool FPakVFS::LoadPakIndex(FArchive* reader, const FPakInfo& info, FString& erro
 	unguard;
 
 	// Now InfoReader points to the full index data, either with use of 'reader' or 'InfoReaderProxy'.
-	// Build "legacy" FileInfos array from new data format
+	// Build "legacy" FileInfos array from new data format.
+	// The directory index needs at least 8 bytes per file; reject counts that
+	// cannot be backed by the data we actually read.
+	if (FullDirectoryIndexSize < 0 || (int64)count * 8 > FullDirectoryIndexSize)
+		appError("Pak: file count %d does not fit the %lld byte directory index", count, (long long)FullDirectoryIndexSize);
 	FileInfos.AddZeroed(count);
 
 	guard(BuildFullDirectory);
@@ -1017,8 +1148,16 @@ bool FPakVFS::LoadPakIndex(FArchive* reader, const FPakInfo& info, FString& erro
 		DirectoryPath = MountPoint;
 		DirectoryPath += DirectoryName;
 		CompactFilePath(DirectoryPath);
-		// Remove any trailing slashes. Note that MountPoint may be empty (consisting just of '/'), so let's use a loop.
-		while (DirectoryPath[DirectoryPath.Len()-1] == '/')
+		// A directory index entry must stay inside the (already validated)
+		// mount point.
+		bool bUnsafeDirectory = appPathContainsParent(*DirectoryName) || appPathContainsParent(*DirectoryPath);
+		if (bUnsafeDirectory)
+		{
+			appPrintf("WARNING: pak directory \"%s\" contains a parent directory component, skipping its files\n", *DirectoryPath);
+		}
+		// Remove any trailing slashes. The path may consist only of '/' (mount
+		// point at the root), so keep the length check inside the loop.
+		while (DirectoryPath.Len() > 0 && DirectoryPath[DirectoryPath.Len()-1] == '/')
 			DirectoryPath.RemoveAt(DirectoryPath.Len()-1);
 
 		// Read size of FPakDirectory (DirectoryIndex::Value)
@@ -1026,7 +1165,7 @@ bool FPakVFS::LoadPakIndex(FArchive* reader, const FPakInfo& info, FString& erro
 		InfoReader << NumFilesInDirectory;
 
 		int FolderIndex = -1;
-		if (NumFilesInDirectory)
+		if (NumFilesInDirectory && !bUnsafeDirectory)
 		{
 			FolderIndex = RegisterGameFolder(*DirectoryPath);
 		}
@@ -1080,13 +1219,21 @@ bool FPakVFS::LoadPakIndex(FArchive* reader, const FPakInfo& info, FString& erro
 				E.CompressionMethod = 0;
 			}
 
-			// Register the file
-			CRegisterFileInfo reg;
-			reg.Filename = *DirectoryFileName;
-			reg.FolderIndex = FolderIndex;
-			reg.Size = E.UncompressedSize;
-			reg.IndexInArchive = FileIndex;
-			E.FileInfo = RegisterFile(reg);
+			// Register the file, unless its name or directory would escape the
+			// mount point.
+			if (!bUnsafeDirectory && !appPathContainsParent(*DirectoryFileName))
+			{
+				CRegisterFileInfo reg;
+				reg.Filename = *DirectoryFileName;
+				reg.FolderIndex = FolderIndex;
+				reg.Size = E.UncompressedSize;
+				reg.IndexInArchive = FileIndex;
+				E.FileInfo = RegisterFile(reg);
+			}
+			else
+			{
+				appPrintf("WARNING: skipping unsafe pak entry \"%s\"\n", *DirectoryFileName);
+			}
 
 			unguard;
 		}

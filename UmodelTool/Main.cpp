@@ -2,6 +2,16 @@
 
 #if _WIN32
 #include <signal.h>					// abort handler
+#include <io.h>
+extern "C" {
+	__declspec(dllimport) int           __stdcall AttachConsole(unsigned long dwProcessId);
+	__declspec(dllimport) void*         __stdcall GetStdHandle(unsigned long nStdHandle);
+	__declspec(dllimport) unsigned long __stdcall GetFileType(void* hFile);
+}
+#define ATTACH_PARENT_PROCESS ((unsigned long)-1)
+#define WIN_STD_INPUT_HANDLE  ((unsigned long)-10)
+#define WIN_STD_OUTPUT_HANDLE ((unsigned long)-11)
+#define WIN_STD_ERROR_HANDLE  ((unsigned long)-12)
 #endif
 
 // Classes for registration
@@ -35,6 +45,9 @@
 
 #include "UmodelApp.h"
 #include "UmodelCommands.h"
+#if HAS_UI
+#include "UI/UIProgress.h"
+#endif
 #include "Viewers/ObjectViewer.h"
 #include "MeshInstance/MeshInstance.h"
 #include "Version.h"
@@ -275,6 +288,9 @@ static void CallExportSkeletalMesh(const CSkeletalMesh* Mesh)
 	case EExportMeshFormat::md5:
 		ExportMd5Mesh(Mesh);
 		break;
+	case EExportMeshFormat::uemodel:
+		ExportSkeletalMeshUEModel(Mesh);
+		break;
 	}
 }
 
@@ -289,6 +305,9 @@ static void CallExportStaticMesh(const CStaticMesh* Mesh)
 		break;
 	case EExportMeshFormat::gltf:
 		ExportStaticMeshGLTF(Mesh);
+		break;
+	case EExportMeshFormat::uemodel:
+		ExportStaticMeshUEModel(Mesh);
 		break;
 	}
 }
@@ -309,6 +328,10 @@ static void CallExportAnimation(const CAnimSet* Anim)
 	case EExportMeshFormat::md5:
 		ExportMd5Anim(Anim);
 		break;
+	case EExportMeshFormat::uemodel:
+		if (Anim && Anim->Sequences.Num())
+			appPrintf("ERROR: UEFormat animation export is not supported; only .uemodel meshes are available.\n");
+		break;
 	}
 }
 
@@ -321,6 +344,9 @@ static void CallExportSingleAnimation(const CAnimSet* Anim, int SeqIndex)
 	{
 	case EExportMeshFormat::md5:
 		ExportSingleMd5Anim(Anim, SeqIndex);
+		break;
+	case EExportMeshFormat::uemodel:
+		appPrintf("ERROR: UEFormat animation export is not supported.\n");
 		break;
 	case EExportMeshFormat::psk:
 	default:
@@ -481,6 +507,9 @@ static void PrintUsage()
 			"    -psk            use ActorX format for meshes (default)\n"
 			"    -md5            use md5mesh/md5anim format for skeletal mesh\n"
 			"    -gltf           use glTF 2.0 format for mesh\n"
+			"    -uemodel        use UEFormat .uemodel for meshes\n"
+		"    -uemodelgzip    compress .uemodel files with GZIP\n"
+		"    -meshonly       skip material and texture export\n"
 			"    -lods           export all available mesh LOD levels\n"
 			"    -dds            export textures in DDS format whenever possible\n"
 			"    -png            export textures in PNG format instead of TGA\n"
@@ -489,10 +518,10 @@ static void PrintUsage()
 			"                    performance)\n"
 			"\n"
 			"Supported resources for export:\n"
-			"    SkeletalMesh    exported as ActorX psk file, MD5Mesh or glTF\n"
+			"    SkeletalMesh    exported as ActorX psk file, MD5Mesh, glTF or UEFormat\n"
 			"    MeshAnimation   exported as ActorX psa file or MD5Anim\n"
 			"    VertMesh        exported as Unreal 3d file\n"
-			"    StaticMesh      exported as psk file with no skeleton (pskx) or glTF\n"
+			"    StaticMesh      exported as psk file with no skeleton (pskx), glTF or UEFormat\n"
 			"    Texture         exported in tga or dds format\n"
 			"    Sounds          file extension depends on object contents\n"
 			"    ScaleForm       gfx\n"
@@ -563,7 +592,10 @@ static void ExceptionHandler()
 	FFileWriter::CleanupOnError();
 #if HAS_UI
 	if (GApplication.GuiShown)
+	{
 		GApplication.ShowErrorDialog();
+		return;
+	}
 #endif // HAS_UI
 	exit(1);
 }
@@ -1155,6 +1187,63 @@ static void TestStrings()
 
 int main(int argc, const char **argv)
 {
+#if _WIN32
+	bool hasConsole = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+
+	void* hOut = GetStdHandle(WIN_STD_OUTPUT_HANDLE);
+	unsigned long outType = (hOut && hOut != (void*)(intptr_t)-1) ? GetFileType(hOut) : 0;
+	if (outType == 1 || outType == 3) // FILE_TYPE_DISK (1) or FILE_TYPE_PIPE (3)
+	{
+		int fd = _open_osfhandle((intptr_t)hOut, 0);
+		if (fd >= 0)
+		{
+			_dup2(fd, 1);
+			_close(fd);
+		}
+	}
+	else if (hasConsole)
+	{
+		FILE* dummy;
+		freopen_s(&dummy, "CONOUT$", "w", stdout);
+	}
+	setvbuf(stdout, NULL, _IONBF, 0);
+
+	void* hErr = GetStdHandle(WIN_STD_ERROR_HANDLE);
+	unsigned long errType = (hErr && hErr != (void*)(intptr_t)-1) ? GetFileType(hErr) : 0;
+	if (errType == 1 || errType == 3)
+	{
+		int fd = _open_osfhandle((intptr_t)hErr, 0);
+		if (fd >= 0)
+		{
+			_dup2(fd, 2);
+			_close(fd);
+		}
+	}
+	else if (hasConsole)
+	{
+		FILE* dummy;
+		freopen_s(&dummy, "CONOUT$", "w", stderr);
+	}
+	setvbuf(stderr, NULL, _IONBF, 0);
+
+	void* hIn = GetStdHandle(WIN_STD_INPUT_HANDLE);
+	unsigned long inType = (hIn && hIn != (void*)(intptr_t)-1) ? GetFileType(hIn) : 0;
+	if (inType == 1 || inType == 3)
+	{
+		int fd = _open_osfhandle((intptr_t)hIn, 0);
+		if (fd >= 0)
+		{
+			_dup2(fd, 0);
+			_close(fd);
+		}
+	}
+	else if (hasConsole)
+	{
+		FILE* dummy;
+		freopen_s(&dummy, "CONIN$", "r", stdin);
+	}
+#endif
+
 	appInitPlatform();
 
 #if PRIVATE_BUILD
@@ -1212,9 +1301,11 @@ int main(int argc, const char **argv)
 		CMD_Export,
 		CMD_Save,
 		CMD_TestAnim,
+		CMD_Scan,
 	};
 
 	static byte mainCmd = CMD_View;
+	static int GScanLimit = 0;
 	static bool bAll = false, forceUI = false;
 	static bool hasRootDir = false;
 	if (!GSettings.Startup.GamePath.IsEmpty())
@@ -1243,6 +1334,7 @@ int main(int argc, const char **argv)
 			OPT_VALUE("pkginfo",  mainCmd, CMD_PkgInfo)
 			OPT_VALUE("list",     mainCmd, CMD_List)
 			OPT_VALUE("testanim", mainCmd, CMD_TestAnim)
+			OPT_VALUE("scan",     mainCmd, CMD_Scan)
 #if VSTUDIO_INTEGRATION
 			OPT_BOOL ("debug",   GUseDebugger)
 #endif
@@ -1300,6 +1392,18 @@ int main(int argc, const char **argv)
 		{
 			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::gltf;
 		}
+		else if (!stricmp(opt, "uemodel"))
+		{
+			GSettings.Export.SkeletalMeshFormat = GSettings.Export.StaticMeshFormat = EExportMeshFormat::uemodel;
+		}
+		else if (!stricmp(opt, "uemodelgzip"))
+		{
+			GSettings.Export.CompressUEModel = true;
+		}
+		else if (!stricmp(opt, "meshonly"))
+		{
+			GSettings.Export.ExportMeshOnly = true;
+		}
 		else if (!stricmp(opt, "all") && mainCmd == CMD_Dump)
 		{
 			// -all should be used only with -dump
@@ -1338,6 +1442,10 @@ int main(int argc, const char **argv)
 				exit(0);
 			}
 			GForcePackageVersion = ver;
+		}
+		else if (!strnicmp(opt, "scanlimit=", 10))
+		{
+			GScanLimit = atoi(opt + 10);
 		}
 		else if (!strnicmp(opt, "pkg=", 4))
 		{
@@ -1434,7 +1542,11 @@ int main(int argc, const char **argv)
 	{
 		// no arguments provided - display startup options
 		bool res = GApplication.ShowStartupDialog(GSettings.Startup);
-		if (!res) exit(0);
+		if (!res)
+		{
+			GApplication.ShutdownWindow();
+			exit(0);
+		}
 		hasRootDir = true;
 		GSettings.Save();
 #if UNREAL4
@@ -1462,7 +1574,28 @@ int main(int argc, const char **argv)
 	}
 #endif
 	if (hasRootDir)
+	{
+#if HAS_UI
+		if (!GApplication.IsWindowCreated() && (mainCmd == CMD_View || forceUI || argc < 2))
+		{
+			GApplication.InitWindow("UE Viewer");
+		}
+		if (GApplication.IsWindowCreated())
+		{
+			UIProgressDialog progress;
+			progress.Show("Loading Game");
+			progress.SetDescription("Scanning game directory and mounting packages...");
+			appSetRootDirectory(*GSettings.Startup.GamePath, true, &progress);
+			progress.CloseDialog();
+		}
+		else
+		{
+			appSetRootDirectory(*GSettings.Startup.GamePath);
+		}
+#else
 		appSetRootDirectory(*GSettings.Startup.GamePath);
+#endif
+	}
 	GSettings.Export.Apply();
 	GSettings.Save();
 
@@ -1566,12 +1699,35 @@ int main(int argc, const char **argv)
 #if !HAS_UI
 	if (!GameFiles.Num())
 	{
-		CommandLineError("failed to load provided packages");
+		if (mainCmd == CMD_Scan)
+		{
+			appEnumGameFiles<TArray<const CGameFileInfo*>&>(
+				[](const CGameFileInfo* file, TArray<const CGameFileInfo*>& list) -> bool
+				{
+					if (file->IsPackage())
+						list.Add(file);
+					return true;
+				}, GameFiles);
+		}
+		else
+		{
+			CommandLineError("failed to load provided packages");
+		}
 	}
 #else
 	if (!GameFiles.Num())
 	{
-		if (mainCmd != CMD_View)
+		if (mainCmd == CMD_Scan)
+		{
+			appEnumGameFiles<TArray<const CGameFileInfo*>&>(
+				[](const CGameFileInfo* file, TArray<const CGameFileInfo*>& list) -> bool
+				{
+					if (file->IsPackage())
+						list.Add(file);
+					return true;
+				}, GameFiles);
+		}
+		else if (mainCmd != CMD_View)
 		{
 			CommandLineError("failed to load provided packages");
 		}
@@ -1579,11 +1735,70 @@ int main(int argc, const char **argv)
 		{
 			// open package selection UI
 			if (!GApplication.ShowPackageUI())
+			{
+				GApplication.ShutdownWindow();
 				return 0;		// user has cancelled the dialog when it appears for the first time
+			}
 			goto main_loop;
 		}
 	}
 #endif // HAS_UI
+
+	if (mainCmd == CMD_Scan)
+	{
+		bool success = false;
+		guard(Scan);
+		appPrintf("Starting content scan on %d packages (limit: %d)...\n", GameFiles.Num(), GScanLimit);
+		if (GScanLimit > 0 && GameFiles.Num() > GScanLimit)
+		{
+			GameFiles.RemoveAt(GScanLimit, GameFiles.Num() - GScanLimit);
+			appPrintf("Clamped scan to %d packages\n", GameFiles.Num());
+		}
+
+		class CConsoleScanProgress : public IProgressCallback
+		{
+		public:
+			int LastPrint = 0;
+			virtual bool Progress(const char* package, int index, int total) override
+			{
+				int now = appMilliseconds();
+				if (now - LastPrint > 250 || index == total)
+				{
+					LastPrint = now;
+					appPrintf("[%d/%d] (%.1f%%) %s\n", index, total, total > 0 ? (float)index * 100.0f / total : 0.0f, package ? package : "");
+				}
+				return true;
+			}
+			virtual bool Tick() override
+			{
+				return true;
+			}
+		};
+
+		CConsoleScanProgress progress;
+		int startTime = appMilliseconds();
+		success = ScanContent(GameFiles, &progress, /*bForceRescan=*/ true);
+		int elapsed = appMilliseconds() - startTime;
+
+		int numSkel = 0, numStat = 0, numAnim = 0, numTex = 0;
+		for (int i = 0; i < GameFiles.Num(); i++)
+		{
+			const CGameFileInfo* f = GameFiles[i];
+			if (f->NumSkeletalMeshes) numSkel++;
+			if (f->NumStaticMeshes) numStat++;
+			if (f->NumAnimations) numAnim++;
+			if (f->NumTextures) numTex++;
+		}
+
+		appPrintf("\nScan completed in %.2f sec (success=%d):\n", (float)elapsed / 1000.0f, success);
+		appPrintf("Packages with SkeletalMeshes: %d\n", numSkel);
+		appPrintf("Packages with StaticMeshes:   %d\n", numStat);
+		appPrintf("Packages with Animations:     %d\n", numAnim);
+		appPrintf("Packages with Textures:       %d\n", numTex);
+
+		unguard;
+		return success ? 0 : 1;
+	}
 
 	if (mainCmd == CMD_List)
 	{
@@ -1701,9 +1916,11 @@ int main(int argc, const char **argv)
 #endif
 
 #if UNREAL4
-	// UE4 animations are attached to the skeleton/mesh for glTF export. Avoid
-	// reporting them as unsupported standalone objects when a mesh is selected.
-	if (mainCmd == CMD_Export && GSettings.Export.SkeletalMeshFormat == EExportMeshFormat::gltf)
+	// UE4 animations are attached to the skeleton/mesh for glTF/UEFormat export.
+	// Avoid reporting them as unsupported standalone objects when a mesh is selected.
+	if (mainCmd == CMD_Export &&
+		(GSettings.Export.SkeletalMeshFormat == EExportMeshFormat::gltf ||
+		 GSettings.Export.SkeletalMeshFormat == EExportMeshFormat::uemodel))
 	{
 		bool hasSkeletalMesh = false;
 		for (UObject* Obj : Objects)
@@ -1905,6 +2122,14 @@ int main(int argc, const char **argv)
 #if DO_GUARD
 	} CATCH_CRASH {
 		GError.HandleError();
+#if HAS_UI
+		if (GApplication.GuiShown && GApplication.IsWindowCreated())
+		{
+			GError.History[0] = 0;
+			GError.IsSwError = false;
+			GApplication.ShowPackageUI();
+		}
+#endif
 	}
 #endif
 

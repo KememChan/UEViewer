@@ -19,8 +19,6 @@ int    GTotalAllocationCount = 0;
 #define UNINIT_BLOCK			0xCC
 #define FREE_BLOCK				0xFE
 
-#define MAX_ALLOCATION_SIZE		(513<<20)		// upper limit for single allocation is 513+1 Mb
-
 #if DEBUG_MEMORY
 
 #if THREADING
@@ -110,7 +108,7 @@ CBlockHeader* CBlockHeader::first = NULL;
 static void* ReservedMemory = NULL;
 #endif
 
-inline void OutOfMemory(int size)
+inline void OutOfMemory(size_t size)
 {
 #if DEBUG_MEMORY
 	static bool recurse = false;
@@ -124,10 +122,10 @@ inline void OutOfMemory(int size)
 	appDumpMemoryAllocations();
 #endif
 	// Crash ...
-	appErrorNoLog("Out of memory: failed to allocate %d bytes", size);
+	appErrorNoLog("Out of memory: failed to allocate %llu bytes", (unsigned long long)size);
 }
 
-void* appMalloc(int size, int alignment, bool noInit)
+void* appMalloc(size_t size, int alignment, bool noInit)
 {
 	guard(appMalloc);
 	PROFILE_LABEL(noInit ? "NoInit" : "Zero");
@@ -137,8 +135,10 @@ void* appMalloc(int size, int alignment, bool noInit)
 	if (!ReservedMemory) ReservedMemory = malloc(RESERVE_MEMORY_SIZE);
 #endif
 
-	if (size < 0 || size >= MAX_ALLOCATION_SIZE)
-		appError("Memory: bad allocation size %d bytes", size);
+	if (size >= (size_t)MAX_ALLOCATION_SIZE)
+		appError("Memory: bad allocation size %llu bytes", (unsigned long long)size);
+	// Safe after the range check above: MAX_ALLOCATION_SIZE fits in int.
+	const int allocSize = (int)size;
 	assert(alignment > 1 && alignment <= 256 && ((alignment & (alignment - 1)) == 0));
 
 	// Allocate memory
@@ -161,7 +161,7 @@ void* appMalloc(int size, int alignment, bool noInit)
 	hdr->magic     = BLOCK_MAGIC;
 	hdr->offset    = offset - 1;
 	hdr->align     = alignment - 1;
-	hdr->blockSize = size;
+	hdr->blockSize = allocSize;
 
 #if DEBUG_MEMORY
 	// Setup debug stuff
@@ -217,12 +217,16 @@ void* appMalloc(int size, int alignment, bool noInit)
 #endif
 
 	return ptr;
-	unguardf("size=%d (total=%d Mbytes)", size, (int)(GTotalAllocationSize >> 20));
+	unguardf("size=%llu (total=%d Mbytes)", (unsigned long long)size, (int)(GTotalAllocationSize >> 20));
 }
 
-void* appRealloc(void* ptr, int newSize)
+void* appRealloc(void* ptr, size_t newSize)
 {
 	guard(appRealloc);
+
+	// Validate before any narrowing cast or comparison with the old size.
+	if (newSize >= (size_t)MAX_ALLOCATION_SIZE)
+		appError("Memory: bad reallocation size %llu bytes", (unsigned long long)newSize);
 
 	// special case
 	if (!ptr) return appMallocNoInit(newSize);
@@ -231,12 +235,12 @@ void* appRealloc(void* ptr, int newSize)
 	assert(hdr->magic == BLOCK_MAGIC);
 
 	int oldSize = hdr->blockSize;
-	if (oldSize == newSize) return ptr;	// size not changed
+	if (oldSize == (int)newSize) return ptr;	// size not changed
 
 	// Allocate new memory block and copy contents
 	int alignment = hdr->align + 1;
 	void* newData = appMallocNoInit(newSize, alignment);
-	memcpy(newData, ptr, min(newSize, oldSize));
+	memcpy(newData, ptr, min(newSize, (size_t)oldSize));
 
 	// Release old memory block
 	hdr->magic--;		// modify to any value
@@ -378,8 +382,9 @@ void *CMemoryChain::Alloc(size_t size, int alignment)
 		PROFILE_IF(true);
 		guard(NewMemoryChain);
 		//?? may be, search in other blocks ...
-		// allocate in the new block
-		b = new (size + alignment - 1) CMemoryChain;
+		// allocate in the new block, preserving block size
+		int newBlockSize = max((int)(size + alignment - 1), b->size - (int)sizeof(CMemoryChain));
+		b = new (newBlockSize) CMemoryChain;
 		// insert new block immediately after 1st block (==this)
 		b->next = next;
 		next = b;

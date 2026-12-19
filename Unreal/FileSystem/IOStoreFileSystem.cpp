@@ -140,19 +140,25 @@ struct FIoStoreTocCompressedBlockEntry
 
 	uint64 GetOffset() const
 	{
-		uint64 Result = *(uint64*)Data;
+		// Data is a byte array at an arbitrary element offset (entry size is
+		// 12 bytes, so it is not necessarily 8-byte aligned). memcpy gives the
+		// compiler an unaligned-safe load with no undefined behavior.
+		uint64 Result;
+		memcpy(&Result, Data, sizeof(Result));
 		return Result & 0xFFFFFFFFFF; // mask 5 bytes
 	}
 
 	uint32 GetCompressedSize() const
 	{
-		uint32 Result = *(uint32*)(Data + 5); // skip "offset" bytes
+		uint32 Result;
+		memcpy(&Result, Data + 5, sizeof(Result)); // skip "offset" bytes
 		return Result & 0xFFFFFF;
 	}
 
 	uint32 GetUncompressedSize() const
 	{
-		uint32 Result = *(uint32*)(Data + 8); // skip offset and compressed size bytes
+		uint32 Result;
+		memcpy(&Result, Data + 8, sizeof(Result)); // skip offset and compressed size bytes
 		return Result & 0xFFFFFF;
 	}
 
@@ -308,17 +314,54 @@ struct FIoStoreTocResource
 				PakEncryptionKey = GAesKeys[0];
 		}
 
-		// Read remaining data
-		int BufferSize = Ar.GetFileSize() - Ar.Tell();
-		byte* Buffer = new byte[BufferSize];
-		Ar.Serialize(Buffer, BufferSize);
+		// Read remaining data. The TOC header and every declared table must fit
+		// in the real file before anything is allocated or copied.
+		int64 Remaining = (int64)Ar.GetFileSize() - Ar.Tell();
+		if (Remaining < 0 || Remaining > (int64)MAX_ALLOCATION_SIZE)
+			return false;
+		int BufferSize = (int)Remaining;
 
-		const byte* DataPtr = Buffer;
+		TArray<byte> Buffer;
+		Buffer.SetNumUninitialized(BufferSize > 0 ? BufferSize : 1);
+		byte* BufferData = Buffer.GetData();
+		Ar.Serialize(BufferData, BufferSize);
 
-		CopyArrayView(ChunkIds, Buffer, Header.TocEntryCount);
+		const byte* DataPtr = BufferData;
+		const byte* End = BufferData + BufferSize;
+
+		auto AddBytes = [](int64 Count, int64 ElemSize, int64& Total, int64 Limit) -> bool
+		{
+			int64 Bytes, Sum;
+			if (Count < 0 || ElemSize < 0)
+				return false;
+			if (!CheckedMul(Count, ElemSize, Bytes) || !CheckedAdd(Total, Bytes, Sum))
+				return false;
+			if (Sum > Limit)
+				return false;
+			Total = Sum;
+			return true;
+		};
+
+		int64 Needed = 0;
+		if (!AddBytes((int64)Header.TocEntryCount, (int64)sizeof(FIoChunkId), Needed, Remaining) ||
+			!AddBytes((int64)Header.TocEntryCount, (int64)sizeof(FIoOffsetAndLength), Needed, Remaining) ||
+			!AddBytes((int64)Header.TocCompressedBlockEntryCount, (int64)sizeof(FIoStoreTocCompressedBlockEntry), Needed, Remaining) ||
+			!AddBytes((int64)Header.CompressionMethodNameCount, (int64)Header.CompressionMethodNameLength, Needed, Remaining))
+			return false;
+
+		if (Header.CompressionMethodNameCount >= FIOStoreFileSystem::MAX_COMPRESSION_METHODS)
+			return false;
+		if (Header.CompressionMethodNameCount != 0 && Header.CompressionMethodNameLength == 0)
+			return false;
+		if (Header.CompressionBlockSize == 0 && (Header.TocEntryCount || Header.TocCompressedBlockEntryCount))
+			return false;
+		if (Header.CompressionBlockSize > (uint32)MAX_ALLOCATION_SIZE)
+			return false;
+
+		CopyArrayView(ChunkIds, BufferData, (int)Header.TocEntryCount);
 		DataPtr += sizeof(FIoChunkId) * Header.TocEntryCount;
 
-		CopyArrayView(ChunkOffsetLengths, DataPtr, Header.TocEntryCount);
+		CopyArrayView(ChunkOffsetLengths, DataPtr, (int)Header.TocEntryCount);
 		DataPtr += sizeof(FIoOffsetAndLength) * Header.TocEntryCount;
 
 		// Perfect hash tables (version 4+)
@@ -332,14 +375,16 @@ struct FIoStoreTocResource
 			DataPtr += sizeof(int32) * Header.TocChunkPerfectHashSeedsCount;
 		}
 
-		CopyArrayView(CompressionBlocks, DataPtr, Header.TocCompressedBlockEntryCount);
+		CopyArrayView(CompressionBlocks, DataPtr, (int)Header.TocCompressedBlockEntryCount);
 		DataPtr += sizeof(FIoStoreTocCompressedBlockEntry) * Header.TocCompressedBlockEntryCount;
 
-		// Compression methods
+		// Compression methods. Each slot must contain a NUL-terminated name; the
+		// parser must not read into the following slot or past the TOC buffer.
 		CompressionMethods[0] = 0; // no compression
-		assert(Header.CompressionMethodNameCount < FIOStoreFileSystem::MAX_COMPRESSION_METHODS);
-		for (int i = 0; i < Header.CompressionMethodNameCount; i++)
+		for (uint32 i = 0; i < Header.CompressionMethodNameCount; i++)
 		{
+			if (memchr(DataPtr, 0, Header.CompressionMethodNameLength) == NULL)
+				return false;
 			CompressionMethods[i + 1] = StringToCompressionMethod((const char*)DataPtr);
 			DataPtr += Header.CompressionMethodNameLength;
 		}
@@ -347,23 +392,33 @@ struct FIoStoreTocResource
 		// Skip signatures if needed
 		if (Header.ContainerFlags & (int)EIoContainerFlags::Signed)
 		{
-			int32 HashSize = *(int32*)DataPtr;
+			if (End - DataPtr < (ptrdiff_t)sizeof(int32))
+				return false;
+			// DataPtr is an arbitrary offset in the TOC byte buffer.
+			int32 HashSize;
+			memcpy(&HashSize, DataPtr, sizeof(HashSize));
 			DataPtr += sizeof(HashSize);
-			DataPtr += HashSize * 2; // tok and block signatures
-			DataPtr += Header.TocCompressedBlockEntryCount * 20; // SHA hash for every compressed block
+			if (HashSize < 0)
+				return false;
+			int64 SignedBytes;
+			if (!CheckedMul((int64)HashSize, 2, SignedBytes) ||
+				!CheckedAdd(SignedBytes, (int64)Header.TocCompressedBlockEntryCount * 20, SignedBytes) ||
+				SignedBytes > (int64)(End - DataPtr))
+				return false;
+			DataPtr += SignedBytes;
 		}
 
 		// Directory index data
 		if (Header.ContainerFlags & (int)EIoContainerFlags::Indexed)
 		{
-			assert(DataPtr + Header.DirectoryIndexSize <= Buffer + BufferSize);
+			if ((int64)Header.DirectoryIndexSize > (int64)(End - DataPtr))
+				return false;
 			if ((Header.ContainerFlags & (int)EIoContainerFlags::Encrypted) != 0)
 			{
 				FString MatchedKey;
 				if (!TryDecryptIoStoreDirectoryIndex(const_cast<byte*>(DataPtr), Header.DirectoryIndexSize, PakEncryptionKey, MatchedKey))
 				{
 					appPrintf("WARNING: Missing or wrong AES key for encrypted utoc directory index\n");
-					delete[] Buffer;
 					return false;
 				}
 				PakEncryptionKey = MatchedKey;
@@ -374,8 +429,6 @@ struct FIoStoreTocResource
 		}
 
 		// The next is only Meta left to read
-
-		delete[] Buffer;
 
 		return true;
 
@@ -391,6 +444,8 @@ FIOStoreFile::FIOStoreFile(int InFileIndex, FIOStoreFileSystem* InParent)
 :	Parent(InParent)
 ,	FileIndex(InFileIndex)
 ,	UncompressedBuffer(NULL)
+,	UncompressedBufferPos(0)
+,	UncompressedBufferSize(0)
 ,	IsFileOpen(true)
 {
 	const FIoOffsetAndLength& OffsetAndLength = Parent->ChunkLocations[FileIndex];
@@ -411,9 +466,12 @@ void FIOStoreFile::Close()
 		appFree(UncompressedBuffer);
 		UncompressedBuffer = NULL;
 	}
+	UncompressedBufferPos = 0;
+	UncompressedBufferSize = 0;
 	if (IsFileOpen)
 	{
-//		Parent->FileClosed();
+		// The underlying FIOStoreFileSystem owns Reader for the container's
+		// lifetime; unlike FPakVFS there is no MRU close/reopen here.
 		IsFileOpen = false;
 	}
 }
@@ -422,7 +480,7 @@ void FIOStoreFile::Serialize(void *data, int size)
 {
 	PROFILE_IF(size >= 1024);
 	guard(FIOStoreFile::Serialize);
-	if (ArStopper > 0 && ArPos + size > ArStopper)
+	if (ArStopper > 0 && (int64)ArPos + size > ArStopper)
 		appError("Serializing behind stopper (%X+%X > %X)", ArPos, size, ArStopper);
 
 	// TODO: partitions. When PartitionCount is greater than 1, then we should read
@@ -434,12 +492,13 @@ void FIOStoreFile::Serialize(void *data, int size)
 	// boundaries, so it's worth adding the checks inside a loop "while (size > 0)". File handles
 	// should be precached at FS startup time.
 	// Can't implement this logic right now as there's no games using it.
-	assert(Parent->PartitionCount == 1);
+	if (Parent->PartitionCount != 1)
+		appError("IOStore: partitioned containers are not supported (%d partitions)", Parent->PartitionCount);
 
-	// (Re-)open pak file if needed
+	// (Re-)open pak file if needed. The container reader stays open, so this
+	// only restores the per-file logical state.
 	if (!IsFileOpen)
 	{
-//		Parent->FileOpened();
 		IsFileOpen = true;
 	}
 
@@ -450,7 +509,7 @@ void FIOStoreFile::Serialize(void *data, int size)
 	// - FFileIoStore::ReadBlocks() - more complex asynchronous reading, doing the same
 	while (size > 0)
 	{
-		if ((UncompressedBuffer == NULL) || (ArPos < UncompressedBufferPos) || (ArPos >= UncompressedBufferPos + Parent->CompressionBlockSize))
+		if ((UncompressedBuffer == NULL) || (ArPos < UncompressedBufferPos) || (ArPos >= UncompressedBufferPos + UncompressedBufferSize))
 		{
 			// buffer is not ready
 			if (UncompressedBuffer == NULL)
@@ -458,25 +517,53 @@ void FIOStoreFile::Serialize(void *data, int size)
 				UncompressedBuffer = (byte*)appMallocNoInit(Parent->CompressionBlockSize); // size of uncompressed block
 			}
 			// prepare buffer
-			int BlockIndex = int((UncompressedOffset + ArPos) / Parent->CompressionBlockSize);
+			if (Parent->CompressionBlockSize <= 0)
+				appError("IOStore: invalid compression block size %d", Parent->CompressionBlockSize);
+			int64 BlockOffset = (int64)UncompressedOffset + ArPos;
+			int BlockIndex = int(BlockOffset / Parent->CompressionBlockSize);
+			if (BlockIndex < 0 || BlockIndex >= Parent->CompressionBlocks.Num())
+				appError("IOStore: block index %d is out of range (%d blocks)", BlockIndex, Parent->CompressionBlocks.Num());
 			UncompressedBufferPos = int(int64(Parent->CompressionBlockSize) * BlockIndex - UncompressedOffset);
+			UncompressedBufferSize = 0;
 
 			const FIoStoreTocCompressedBlockEntry& Block = Parent->CompressionBlocks[BlockIndex];
 			int CompressedBlockSize = Block.GetCompressedSize();
 			int UncompressedBlockSize = Block.GetUncompressedSize();
+			if (CompressedBlockSize <= 0 || CompressedBlockSize >= MAX_ALLOCATION_SIZE)
+				appError("IOStore: invalid compressed block size %d", CompressedBlockSize);
+			if (UncompressedBlockSize <= 0 || UncompressedBlockSize > Parent->CompressionBlockSize)
+				appError("IOStore: invalid uncompressed block size %d (block size is %d)", UncompressedBlockSize, Parent->CompressionBlockSize);
+
+			// Validate the block read against the real container size before
+			// seeking. This also covers the aligned encrypted read length.
+			int64 ReadSize = CompressedBlockSize;
+			if (Parent->ContainerFlags & int(EIoContainerFlags::Encrypted))
+				ReadSize = Align(CompressedBlockSize, EncryptionAlign);
+			int64 ContainerSize = Reader->GetFileSize();
+			int64 BlockOffset64 = (int64)Block.GetOffset();
+			if (ContainerSize < 0 || BlockOffset64 < 0 || BlockOffset64 > ContainerSize || ReadSize > ContainerSize - BlockOffset64)
+				appError("IOStore: block %d is outside the container (offset %lld, size %lld, file size %lld)",
+					BlockIndex, BlockOffset64, ReadSize, ContainerSize);
+
 			byte* CompressedData;
 			if (!(Parent->ContainerFlags & int(EIoContainerFlags::Encrypted)))
 			{
 				CompressedData = (byte*)appMallocNoInit(CompressedBlockSize);
-				Reader->Seek64(Block.GetOffset());
-				Reader->Serialize(CompressedData, CompressedBlockSize);
+				{
+					CMutex::ScopedLock Lock(Parent->Mutex);
+					Reader->Seek64(Block.GetOffset());
+					Reader->Serialize(CompressedData, CompressedBlockSize);
+				}
 			}
 			else
 			{
-				int EncryptedSize = Align(CompressedBlockSize, EncryptionAlign);
+				int EncryptedSize = (int)ReadSize;
 				CompressedData = (byte*)appMallocNoInit(EncryptedSize);
-				Reader->Seek64(Block.GetOffset());
-				Reader->Serialize(CompressedData, EncryptedSize);
+				{
+					CMutex::ScopedLock Lock(Parent->Mutex);
+					Reader->Seek64(Block.GetOffset());
+					Reader->Serialize(CompressedData, EncryptedSize);
+				}
 				FileRequiresAesKey();
 				Parent->DecryptDataBlock(CompressedData, EncryptedSize);
 			}
@@ -484,7 +571,9 @@ void FIOStoreFile::Serialize(void *data, int size)
 			if (CompressionMethodIndex)
 			{
 				// Compressed data
-				assert(CompressionMethodIndex <= Parent->NumCompressionMethods); // 0 = None is not counted, so "<=" is used here
+				// 0 = None is not counted, so "<=" is used here
+				if (CompressionMethodIndex > (uint32)Parent->NumCompressionMethods)
+					appError("IOStore: compression method index %d is out of range", CompressionMethodIndex);
 				int CompressionFlags = Parent->CompressionMethods[CompressionMethodIndex];
 				appDecompress(CompressedData, CompressedBlockSize, UncompressedBuffer, UncompressedBlockSize, CompressionFlags);
 				appFree(CompressedData);
@@ -493,16 +582,20 @@ void FIOStoreFile::Serialize(void *data, int size)
 			{
 				// Uncompressed data
 				//todo: don't allocate 'CompressedData' and don't 'memcpy', read directly to 'UncompressedBuffer'
-				assert(CompressedBlockSize == UncompressedBlockSize);
+				if (CompressedBlockSize != UncompressedBlockSize)
+					appError("IOStore: uncompressed block sizes differ (%d vs %d)", CompressedBlockSize, UncompressedBlockSize);
 				memcpy(UncompressedBuffer, CompressedData, UncompressedBlockSize);
 				appFree(CompressedData);
 			}
+			UncompressedBufferSize = UncompressedBlockSize;
 		}
 
-		// data is in buffer, copy it
-		int BytesToCopy = UncompressedBufferPos + Parent->CompressionBlockSize - ArPos; // number of bytes until end of the buffer
+		// data is in buffer, copy it. Only the bytes actually produced for this
+		// block are valid; the final block may be shorter than CompressionBlockSize.
+		int BytesToCopy = UncompressedBufferPos + UncompressedBufferSize - ArPos;
+		if (BytesToCopy <= 0)
+			appError("IOStore: invalid read position %d in block buffer (loaded %d)", ArPos, UncompressedBufferSize);
 		if (BytesToCopy > size) BytesToCopy = size;
-		assert(BytesToCopy > 0);
 
 		// copy uncompressed data
 		int OffsetInBuffer = ArPos - UncompressedBufferPos;
@@ -528,7 +621,7 @@ struct PackageHashEntry
 	PackageHashEntry* Next;
 };
 
-#define PACKAGE_HASH_BITS	12
+#define PACKAGE_HASH_BITS	19
 #define PACKAGE_HASH_MASK	((1 << PACKAGE_HASH_BITS)-1)
 
 static PackageHashEntry* PackageHashHeads[1 << PACKAGE_HASH_BITS];
@@ -537,7 +630,8 @@ static CMemoryChain* PackageHashMemory = NULL;
 
 FORCEINLINE int PackageIdToHash(FPackageId PackageId)
 {
-	return PackageId & PACKAGE_HASH_MASK;
+	uint64 h = PackageId ^ (PackageId >> 32);
+	return (int)(h & PACKAGE_HASH_MASK);
 }
 
 const CGameFileInfo* FindPackageById(FPackageId PackageId)
@@ -566,7 +660,7 @@ void RegisterPackageId(FPackageId PackageId, const CGameFileInfo* File)
 		}
 	}
 
-	if (!PackageHashMemory) PackageHashMemory = new CMemoryChain();
+	if (!PackageHashMemory) PackageHashMemory = new (4 * 1024 * 1024) CMemoryChain();
 	PackageHashEntry* Entry = (PackageHashEntry*)PackageHashMemory->Alloc(sizeof(PackageHashEntry));
 	Entry->Next = PackageHashHeads[Hash];
 	PackageHashHeads[Hash] = Entry;
@@ -669,8 +763,14 @@ bool FIOStoreFileSystem::AttachReader(FArchive* reader, FString& error)
 	// Find the container file first
 	char ContainerFileName[MAX_PACKAGE_PATH];
 	appStrncpyz(ContainerFileName, *Filename, ARRAY_COUNT(ContainerFileName));
-	char* ext = strrchr(ContainerFileName, '.') + 1;
-	strcpy(ext, "ucas");
+	char* ext = strrchr(ContainerFileName, '.');
+	if (!ext)
+	{
+		error = ContainerFileName;
+		error += " has no extension";
+		return false;
+	}
+	appStrncpyz(ext, ".ucas", ARRAY_COUNT(ContainerFileName) - (ext - ContainerFileName));
 	FArchive* ContainerFile = new FFileReader(ContainerFileName, EFileArchiveOptions::NoOpenError);
 	if (!ContainerFile->IsOpen())
 	{
@@ -696,6 +796,77 @@ bool FIOStoreFileSystem::AttachReader(FArchive* reader, FString& error)
 		error = ContainerFileName;
 		error += " has no index";
 		return false;
+	}
+
+	// This reader does not implement multi-volume containers. Reject the TOC
+	// instead of asserting later during a read.
+	if (Resource.Header.PartitionCount != 1)
+	{
+		delete ContainerFile;
+		error = ContainerFileName;
+		error += " uses an unsupported partitioned layout";
+		return false;
+	}
+
+	// Every chunk and compression block must lie inside the real container.
+	// Doing this before the TOC is accepted makes a malformed TOC fail cleanly
+	// instead of failing halfway through an unrelated file read.
+	int64 ContainerSize = ContainerFile->GetFileSize();
+	if (ContainerSize < 0)
+	{
+		delete ContainerFile;
+		error = ContainerFileName;
+		error += " has an invalid container size";
+		return false;
+	}
+	// Chunk offsets address the uncompressed virtual block space (block index *
+	// CompressionBlockSize), not physical .ucas byte offsets: a compressed or
+	// encrypted container is smaller than the virtual stream it expands to.
+	// Each chunk starts on a compression-block boundary and spans whole blocks.
+	uint64 MaxChunkEnd = (uint64)ContainerSize;
+	if (Resource.CompressionBlocks.Num() > 0)
+	{
+		uint64 BlockSize = Resource.Header.CompressionBlockSize;
+		uint64 BlockCount = Resource.CompressionBlocks.Num();
+		if (BlockSize == 0 || BlockCount > ~(uint64)0 / BlockSize)
+		{
+			delete ContainerFile;
+			error = ContainerFileName;
+			error += " has an invalid compression block layout";
+			return false;
+		}
+		MaxChunkEnd = BlockCount * BlockSize;
+	}
+	uint64 ChunkBlockSize = Resource.CompressionBlocks.Num() > 0 ? Resource.Header.CompressionBlockSize : 0;
+	for (int i = 0; i < Resource.ChunkOffsetLengths.Num(); i++)
+	{
+		uint64 Offset = Resource.ChunkOffsetLengths[i].GetOffset();
+		uint64 Length = Resource.ChunkOffsetLengths[i].GetLength();
+		if (Length == 0)
+			continue;
+		if ((ChunkBlockSize && (Offset % ChunkBlockSize) != 0) ||
+			Offset > MaxChunkEnd || Length > MaxChunkEnd - Offset)
+		{
+			delete ContainerFile;
+			error = ContainerFileName;
+			error += " contains a chunk outside the container";
+			return false;
+		}
+	}
+	for (int i = 0; i < Resource.CompressionBlocks.Num(); i++)
+	{
+		const FIoStoreTocCompressedBlockEntry& Block = Resource.CompressionBlocks[i];
+		uint64 Offset = Block.GetOffset();
+		int64 ReadSize = Block.GetCompressedSize();
+		if (Resource.Header.ContainerFlags & (int)EIoContainerFlags::Encrypted)
+			ReadSize = Align(ReadSize, FIOStoreFile::EncryptionAlign);
+		if (ReadSize != 0 && (Offset > (uint64)ContainerSize || ReadSize > (int64)((uint64)ContainerSize - Offset)))
+		{
+			delete ContainerFile;
+			error = ContainerFileName;
+			error += " contains a compression block outside the container";
+			return false;
+		}
 	}
 
 	// Store relevant data in FIOStoreFileSystem
@@ -776,6 +947,7 @@ void FIOStoreFileSystem::WalkDirectoryTreeRecursive(struct FIoDirectoryIndexReso
 #else
 	const FString& CurrentParentDirectory = ParentDirectory;
 #endif
+	Reserve(IndexResource.FileEntries.Num());
 
 	while (DirectoryIndex != -1)
 	{
@@ -791,20 +963,33 @@ void FIOStoreFileSystem::WalkDirectoryTreeRecursive(struct FIoDirectoryIndexReso
 			DirectoryPath += IndexResource.StringTable[Directory.Name];
 		}
 		CompactFilePath(DirectoryPath);
+		// A TOC directory name must stay inside the validated mount point.
+		bool bUnsafeDirectory = appPathContainsParent(*DirectoryPath);
+		if (bUnsafeDirectory)
+		{
+			appPrintf("WARNING: IOStore directory \"%s\" contains a parent directory component, skipping its files\n", *DirectoryPath);
+		}
 
 		// Process files
 		int FileIndex = Directory.FirstFileEntry;
 		if (FileIndex != -1)
 		{
 			// Register the content folder
-			int FolderIndex = RegisterGameFolder(*DirectoryPath);
+			int FolderIndex = bUnsafeDirectory ? -1 : RegisterGameFolder(*DirectoryPath);
 
 			while (FileIndex != -1)
 			{
 				const FIoFileIndexEntry& File = IndexResource.FileEntries[FileIndex];
+				const char* FileName = *IndexResource.StringTable[File.Name];
+				if (bUnsafeDirectory || appPathContainsParent(FileName))
+				{
+					appPrintf("WARNING: skipping unsafe IOStore entry \"%s\"\n", FileName);
+					FileIndex = File.NextFileEntry;
+					continue;
+				}
 				// Register the file
 				CRegisterFileInfo reg;
-				reg.Filename = *IndexResource.StringTable[File.Name];
+				reg.Filename = FileName;
 				reg.FolderIndex = FolderIndex;
 				reg.Size = ChunkLocations[File.UserData].GetLength();
 				reg.Flags = CGameFileInfo::GFI_IOStoreFile;

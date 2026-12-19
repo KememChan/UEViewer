@@ -606,7 +606,7 @@ static void DoExportPsa(const CAnimSet* Anim, const UObject* OriginalAnim, const
 		AnimInfoBinary A;
 		memset(&A, 0, sizeof(A));
 		const CAnimSequence &S = *Anim->Sequences[i];
-		strcpy(A.Name,  *S.Name);
+		CopyBoneName(A.Name, ARRAY_COUNT(A.Name), *S.Name);
 		strcpy(A.Group, /*??S.Groups.Num() ? *S.Groups[0] :*/ "None");
 		A.TotalBones          = numBones;
 		A.RootInclude         = 0;				// unused

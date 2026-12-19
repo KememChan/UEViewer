@@ -13,3 +13,6 @@ Docs/* linguist-documentation
 libs/* linguist-vendored
 *.h linguist-language=cpp
 # There's also a number of generated files, however it is not possible to mark them with special attribute
+
+# Binary test fixtures: .ucas payloads may contain LF bytes and must not be converted
+Tests/fixtures/*.ucas -text

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/umodel-gpui",
+    "crates/umodel-viewport",
+    "crates/umodel-core-sys",
+]
+
+[workspace.package]
+edition = "2024"
+license = "BSD-3-Clause"
+
+# Debug builds: keep line tables for our crates, skip full debug info for
+# dependencies. This cuts compile and link time noticeably.
+[profile.dev]
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package]
+memchr = { opt-level = 3 }
+taffy = { opt-level = 3 }
+cosmic-text = { opt-level = 3 }
+swash = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+fontdb = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+umodel-viewport = { opt-level = 2 }

@@ -672,7 +672,7 @@ void CMaterialViewer::FlushProps()
 
 		// find same properties
 		char propNames[1024];
-		strcpy(propNames, linkNames[i]);
+		appStrncpyz(propNames, linkNames[i], ARRAY_COUNT(propNames));
 #if NEW_OUTLINE
 		levelFinished[textIndent] = true;
 #endif

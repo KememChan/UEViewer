@@ -12,6 +12,11 @@ UmodelTool/Version.h
 # Ignore makefiles for tools
 Tools/**/makefile-*
 
+# Python bytecode (Tools/Blender is a maintained importer, but its
+# generated caches are not source)
+__pycache__/
+*.pyc
+
 # Other ignores
 Docs/cmdline.cfg
 Docs/fortnite.txt
@@ -37,6 +42,8 @@ umodel[-_]*.exe
 umodel*.pdb
 Tools/**/*.exe
 Tools/**/*.pdb
+Tests/*.exe
+Tests/*.pdb
 *todo.md
 
 # UI_Dev
@@ -65,3 +72,18 @@ keys_cache/
 libs/acl/source/
 qingxiao_files.txt
 
+# Runtime logs and test scratch state
+/log
+/Tests/notify.log
+/Tests/UmodelCache/
+umodel.exe
+
+# Rust GPUI frontend build artifacts
+rust/target/
+rust/viewport.png
+Core/umodel_core.lib
+
+# Local mesh exports
+exported/
+exported_*/
+keys.json.bak

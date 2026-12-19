@@ -114,6 +114,7 @@ enum class EExportMeshFormat : int
 	psk,
 	md5,
 	gltf,
+	uemodel,
 };
 
 enum class ETextureExportFormat : int
@@ -136,6 +137,9 @@ struct CExportSettings
 	bool			SaveUncooked;
 	bool			SaveGroups;
 	bool			DontOverwriteFiles;
+	bool			ExportMaterials;
+	bool			ExportMeshOnly;
+	bool			CompressUEModel;
 
 	BEGIN_PROP_TABLE
 		PROP_STRING(ExportPath)
@@ -147,6 +151,9 @@ struct CExportSettings
 		PROP_BOOL(SaveUncooked)
 		PROP_BOOL(SaveGroups)
 		PROP_BOOL(DontOverwriteFiles)
+		PROP_BOOL(ExportMaterials)
+		PROP_BOOL(ExportMeshOnly)
+		PROP_BOOL(CompressUEModel)
 	END_PROP_TABLE
 
 	CExportSettings()

@@ -164,7 +164,7 @@ void PixelShaderMain()
 	// Completely bypasses normals, specular, and Fresnel.
 	if (lightingMode == 0)
 	{
-		gl_FragColor = vec4(diffTexColor.rgb * lightIntensity, diffTexColor.a * GetMaterialOpacity(TexCoord));
+		gl_FragColor = vec4(diffTexColor.rgb * lightIntensity, GetMaterialOpacity(TexCoord));
 		return;
 	}
 

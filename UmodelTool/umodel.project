@@ -17,6 +17,7 @@ INCLUDES += $UMODEL UI
 # Allow GUI for Windows platform
 !if "$IS_WINDOWS" eq "1"
 	DEFINES += HAS_UI=1
+	CONSOLE = 0
 !endif
 
 sources(MAIN) = {
@@ -31,7 +32,18 @@ sources(MAIN) = {
 	Unreal/Wrappers/*.cpp
 	Viewers/*.cpp
 	MeshInstance/*.cpp
-	Core/*.cpp
+	Core/Core.cpp
+	Core/CoreGL.cpp
+	Core/CoreWin32.cpp
+	Core/GLBind.cpp
+	Core/GLText.cpp
+	Core/GlWindow.cpp
+	Core/Math3D.cpp
+	Core/Memory.cpp
+	Core/Parallel.cpp
+	Core/PathUtils.cpp
+	Core/TextContainer.cpp
+	Core/UEFormatWriter.cpp
 	$UMODEL/*.cpp
 	libs/imgui/*.cpp
 	libs/imgui/backends/imgui_impl_sdl2.cpp

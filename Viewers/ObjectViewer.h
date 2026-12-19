@@ -9,6 +9,7 @@
 class CMeshInstance;
 class CVertMeshInstance;
 class CSkelMeshInstance;
+class CStatMeshInstance;
 
 class CSkeletalMesh;
 class CAnimSet;
@@ -57,10 +58,6 @@ public:
 	virtual void ProcessKey(unsigned key);
 	virtual void ProcessKeyUp(unsigned key)
 	{}
-
-#if HAS_UI
-	virtual UIMenuItem* GetObjectMenu(UIMenuItem* menu);
-#endif
 
 	virtual void PreDraw3D(float TimeDelta)
 	{}
@@ -138,11 +135,10 @@ public:
 
 	virtual void ShowHelp() override;
 	virtual void ProcessKey(unsigned key) override;
-#if HAS_UI
-	virtual UIMenuItem* GetObjectMenu(UIMenuItem* menu) override;
-#endif
 
+	virtual void PreDraw3D(float TimeDelta) override;
 	virtual void Draw3D(float TimeDelta) override;
+	virtual void Export() override;
 	virtual CVec3 GetObjectOrigin() const override;
 
 	virtual void DrawMesh(CMeshInstance *Inst);
@@ -154,6 +150,18 @@ public:
 	void PrintMaterialInfo(int Index, UUnrealMaterial *Material, int NumFaces);
 
 	void DisplayUV(const CMeshVertex* Verts, int VertexSize, const CBaseMeshLod* Mesh, int UVIndex);
+
+	static TArray<CStatMeshInstance*> TaggedStaticMeshes;
+	static void UntagAllStaticMeshes();
+	static bool AddTaggedStaticMesh(CStaticMesh* Mesh);
+	static void RemoveTaggedStaticMesh(int index);
+
+	static int GetAppendedMeshCount();
+	static void UpdateAppendedMeshTransforms();
+	virtual void RecalculateBounds();
+
+	static int LayoutMode;       // 0 = Multipart (Origin), 1 = Side-by-Side
+	static float ModelSpacing;   // Distance between models in Side-by-Side mode
 };
 
 
@@ -201,11 +209,10 @@ public:
 
 	void TagMesh(CSkelMeshInstance *Inst);
 	static void UntagAllMeshes();
+	static bool AddTaggedMesh(CSkeletalMesh* Mesh);
+	static void RemoveTaggedMesh(int index);
 
 	virtual void ShowHelp() override;
-#if HAS_UI
-	virtual UIMenuItem* GetObjectMenu(UIMenuItem* menu) override;
-#endif
 
 	virtual void Dump() override;
 	virtual void Export() override;
@@ -260,9 +267,6 @@ public:
 	CStatMeshViewer(CStaticMesh* Mesh, CApplication* Window);
 
 	virtual void ShowHelp() override;
-#if HAS_UI
-	virtual UIMenuItem* GetObjectMenu(UIMenuItem* menu) override;
-#endif
 
 	virtual void Dump() override;
 	virtual void Draw2D() override;

@@ -31,6 +31,7 @@ TODO:
 
 #define MAX_MESHBONES				(1024*3)		// NGD had a mesh with ~2100 bones! (basepose_0000.uasset)
 #define NUM_INFLUENCES				4
+#define MAX_MESH_INFLUENCES			8 // UE4 can store up to 8 (MAX_TOTAL_INFLUENCES_UE4)
 //#define SUPPORT_SCALE_KEYS			1
 //#define ANIM_DEBUG_INFO				1
 
@@ -53,16 +54,28 @@ struct CSkelMeshVertex : public CMeshVertex
 	}
 };
 
+// Original (unrenormalized) bone influences for UEFormat export. UEViewer's
+// canonical CSkelMeshVertex keeps only 4 influences and renormalizes them, but
+// UEFormat/FModel stores all 8 raw influences.
+struct CSkelMeshInfluence
+{
+	int16					Bone;
+	uint8					Weight;
+};
+
 struct CSkelMeshLod : public CBaseMeshLod
 {
 	CSkelMeshVertex			*Verts;
+	CSkelMeshInfluence		*RawInfluences; // [NumVerts * MAX_MESH_INFLUENCES], or NULL
 
 	CSkelMeshLod()
 	:	Verts(NULL)
+	,	RawInfluences(NULL)
 	{}
 	~CSkelMeshLod()
 	{
 		if (Verts) appFree(Verts);
+		if (RawInfluences) appFree(RawInfluences);
 	}
 
 	void BuildNormals()

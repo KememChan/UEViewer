@@ -37,7 +37,7 @@ CPP_STD = c++14				# allow modern C++ features
 		CPP_EXCEPT = 0									# used with WIN32_USE_SEH in Core.h
 	!endif
 	WINXP      = 1										# we're not using any modern Win32 features, so allow to worn at WinXP
-	OPTIONS = -GS- -GR-
+	OPTIONS = -GR-
 #	WARNINGS += -W4										# maximal warning level for Visual C++
 	WDKCRT = $R/../Libs/msvcrt
 	!if "$OLDCRT" eq "1" && -e "$WDKCRT/msvcrt.project"
@@ -52,6 +52,14 @@ CPP_STD = c++14				# allow modern C++ features
 	!endif
 	LINKFLAGS += -largeaddressaware						# allow 32-bit build to use more than 2Gb or RAM
 	OPTIONS += -std:$CPP_STD
+	!if defined(SANITIZE)
+		# Non-distribution AddressSanitizer build (MSVC x64). UBSan is not
+		# available in MSVC; the Linux jobs provide the UBSan coverage.
+		OPTIONS += -fsanitize=address
+		# The linker is invoked directly by genmake, so it needs the explicit
+		# "infer ASan libraries" switch instead of the cl driver option.
+		LINKFLAGS += -INFERASANLIBS
+	!endif
 !endif
 
 !if "$COMPILER" eq "GnuC"
@@ -70,7 +78,11 @@ CPP_STD = c++14				# allow modern C++ features
 	LIBC      = shared
 	OPTIONS   = -msse2									# enable SSE instructions
 	OPTIONS   += -fno-strict-aliasing					# required for our uint_cast()-based FP hacks (check!! taken from my Quake2)
-	OPTIONS   += -fno-stack-protector					# this will remove GLIBC_2.4 dependency
+	# Stack-protector canaries for release builds. The old
+	# "-fno-stack-protector" existed to avoid a GLIBC_2.4 dependency;
+	# the canary symbol has been in glibc since 2.4 (2006), which is older
+	# than every Linux distribution we currently support or build on.
+	OPTIONS   += -fstack-protector-strong
 	OPTIONS   += {
 		# enable some warnings
 #		-Wsuggest-override								# enforce use of 'override' keyword for virtual methods
@@ -79,6 +91,13 @@ CPP_STD = c++14				# allow modern C++ features
 	CPP_OPTIONS += -std=$CPP_STD
 	CPP_OPTIONS += -Wno-invalid-offsetof
 	USE_SYSTEM_LIBS = 1
+
+	!if defined(SANITIZE)
+		# Non-distribution sanitizer build (Linux CI): used to validate the parser
+		# and the first-party test suite. Do not ship these binaries.
+		OPTIONS += -fsanitize=address,undefined -fno-omit-frame-pointer -g
+		LINKFLAGS += -fsanitize=address,undefined
+	!endif
 !endif
 
 # GCC debug build
@@ -198,6 +217,10 @@ sources(UE4_LIBS) = {
 #------------------------------------------------
 
 OBJDIR     = $R/obj/$PRJ-$PLATFORM
+!if defined(SANITIZE)
+	# Keep sanitizer objects separate from the normal build.
+	OBJDIR = $OBJDIR-asan
+!endif
 INCLUDES  += . $R/Core $R/Unreal $LIBINCLUDES
 OPTIONS   += $WARNINGS
 

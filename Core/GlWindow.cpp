@@ -7,6 +7,8 @@
 
 #include "GlWindow.h"
 #include "CoreGL.h"
+#include "imgui.h"
+#include "imgui_internal.h"
 
 
 #define LIGHTING_MODES			1		// allow switching scene lighting modes with Ctrl+L
@@ -56,7 +58,7 @@ static unsigned lightHUDTimer = 0;
 
 int   GCameraMode     = CAMERA_MODE_ORBIT_OBJECT;
 static unsigned cameraHUDTimer = 0;
-static CApplication* GCurrentApp = NULL;
+CApplication* GCurrentApp = NULL;
 
 
 //-----------------------------------------------------------------------------
@@ -82,7 +84,7 @@ static CApplication* GCurrentApp = NULL;
 namespace Viewport
 {
 
-Point Size = { 800, 600 };
+Point Size = { 1120, 760 };
 
 Point MousePos = { 0, 0 };
 
@@ -240,6 +242,13 @@ void ResetView()
 	RecomputeViewOrigin(objOrigin);
 }
 
+void SetCameraAngles(float yaw, float pitch, float roll)
+{
+	viewAngles.Set(pitch, yaw, roll);
+	CVec3 objOrigin = (GCurrentApp && GCameraMode == CAMERA_MODE_ORBIT_OBJECT) ? GCurrentApp->GetTrackedObjectOrigin() : nullVec3;
+	RecomputeViewOrigin(objOrigin);
+}
+
 void SetDistScale(float scale)
 {
 	distScale = scale;
@@ -293,14 +302,12 @@ static SDL_Window* sdlWindow;
 static SDL_GLContext sdlContext;
 
 // called when window resized
-static void ResizeWindow(int w, int h)
+void ResizeWindow(int w, int h)
 {
 	guard(ResizeWindow);
 
 	Viewport::Size.X = w;
 	Viewport::Size.Y = h;
-	SDL_SetWindowSize(sdlWindow, Viewport::Size.X, Viewport::Size.Y);
-	SDL_CHECK_ERROR;
 
 	static bool loaded = false;
 	if (!loaded)
@@ -569,8 +576,10 @@ static void BuildMatrices()
 #endif
 
 	// compute projection matrix
+	float vpHeight = (Viewport::Size.Y > 0) ? (float)Viewport::Size.Y : 1.0f;
+	float vpWidth  = (Viewport::Size.X > 0) ? (float)Viewport::Size.X : 1.0f;
 	tFovY = tan(yFov * M_PI / 360.0f);
-	tFovX = tFovY / Viewport::Size.Y * Viewport::Size.X; // tan(xFov * M_PI / 360.0f);
+	tFovX = tFovY / vpHeight * vpWidth; // tan(xFov * M_PI / 360.0f);
 	float zMin = zNear * distScale;
 	float zMax = zFar  * distScale;
 	float xMin = -zMin * tFovX;
@@ -606,7 +615,35 @@ static void BuildMatrices()
 #undef m
 }
 
-//-----------------------------------------------------------------------------
+#if _WIN32
+static void EnableNativeDarkMode(SDL_Window* window)
+{
+	SDL_SysWMinfo wmInfo;
+	SDL_VERSION(&wmInfo.version);
+	if (SDL_GetWindowWMInfo(window, &wmInfo))
+	{
+		HWND hwnd = wmInfo.info.win.window;
+		HMODULE hDwm = LoadLibraryA("dwmapi.dll");
+		if (hDwm)
+		{
+			typedef HRESULT (WINAPI *PDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+			PDwmSetWindowAttribute pfnDwmSetWindowAttribute = (PDwmSetWindowAttribute)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+			if (pfnDwmSetWindowAttribute)
+			{
+				BOOL darkMode = TRUE;
+				#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+				#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+				#endif
+				if (FAILED(pfnDwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode))))
+				{
+					pfnDwmSetWindowAttribute(hwnd, 19, &darkMode, sizeof(darkMode));
+				}
+			}
+			FreeLibrary(hDwm);
+		}
+	}
+}
+#endif
 
 static void Init(const char *caption)
 {
@@ -622,14 +659,30 @@ static void Init(const char *caption)
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 //	SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, 1);
 
+	// Adjust default window dimensions to display resolution if needed
+	SDL_Rect displayBounds;
+	if (SDL_GetDisplayUsableBounds(0, &displayBounds) == 0)
+	{
+		int maxW = displayBounds.w - 40;
+		int maxH = displayBounds.h - 40;
+		if (Viewport::Size.X > maxW && maxW > 400) Viewport::Size.X = maxW;
+		if (Viewport::Size.Y > maxH && maxH > 300) Viewport::Size.Y = maxH;
+	}
+
 	sdlWindow = SDL_CreateWindow(caption,
-		SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, Viewport::Size.X, Viewport::Size.Y,
+		SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, Viewport::Size.X, Viewport::Size.Y,
 		SDL_WINDOW_OPENGL|SDL_WINDOW_SHOWN|SDL_WINDOW_RESIZABLE);
 	if (!sdlWindow)
 	{
 		const char* errorString = SDL_GetError();
 		appError("Failed to create SDL window\nError: %s", errorString);
 	}
+#if _WIN32
+	EnableNativeDarkMode(sdlWindow);
+#endif
+#if SMART_RESIZE
+	SDL_SetEventFilter(&CApplication::OnEvent, GCurrentApp);
+#endif
 	sdlContext = SDL_GL_CreateContext(sdlWindow);
 	#if LIMIT_FPS
 	SDL_GL_SetSwapInterval(0);			// FPS will be limited by Sleep()
@@ -656,6 +709,18 @@ static void Shutdown()
 	guard(Shutdown);
 	if (GCurrentApp)
 		GCurrentApp->OnShutdownGL();
+
+	if (sdlContext)
+	{
+		SDL_GL_DeleteContext(sdlContext);
+		sdlContext = NULL;
+	}
+	if (sdlWindow)
+	{
+		SDL_DestroyWindow(sdlWindow);
+		sdlWindow = NULL;
+	}
+
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
 	InvalidateContext();
 	unguard;
@@ -775,32 +840,62 @@ static void BloomScene(CFramebuffer &FBO)
 static void DrawBackground()
 {
 	if (GUseGLSL) CShader::Unset();
-	// clear screen buffer
-#if FUNNY_BACKGROUND
+
+	// Full clear across entire window dimensions
+	glViewport(0, 0, Viewport::Size.X, Viewport::Size.Y);
+	glDisable(GL_SCISSOR_TEST);
+	glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+	// Studio gradient background
 	glDisable(GL_BLEND);
 	glDisable(GL_ALPHA_TEST);
 	glDisable(GL_TEXTURE_2D);
-	glDisable(GL_TEXTURE_CUBE_MAP_ARB);
 	Set2Dmode();
 	glBegin(GL_QUADS);
-	glColor4f(CLEAR_COLOR);
+	glColor4f(0.12f, 0.13f, 0.16f, 1.0f); // Top: subtle dark slate
 	glVertex2f(Viewport::Size.X, 0);
 	glVertex2f(0, 0);
-	glColor4f(CLEAR_COLOR2);
+	glColor4f(0.06f, 0.07f, 0.08f, 1.0f); // Bottom: deep charcoal
 	glVertex2f(0, Viewport::Size.Y);
 	glVertex2f(Viewport::Size.X, Viewport::Size.Y);
 	glEnd();
 	glClear(GL_DEPTH_BUFFER_BIT);
-#else
-	glClearColor(CLEAR_COLOR);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-#endif // FUNNY_BACKGROUND
+
+	glEnable(GL_SCISSOR_TEST);
 }
 
 //!! rename function!
 void CApplication::Display()
 {
 	guard(CApplication::Display);
+
+	if (!sdlWindow) return;
+
+	// Minimized or hidden window early out to prevent zero-size division or invalid glViewport
+	if (SDL_GetWindowFlags(sdlWindow) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN))
+		return;
+
+	int curW = 0, curH = 0;
+	SDL_GetWindowSize(sdlWindow, &curW, &curH);
+	if (curW <= 0 || curH <= 0)
+		return;
+
+	// Re-entrancy guard: NEVER allow nested calls to Display() on the same thread
+	static bool bInsideDisplay = false;
+	if (bInsideDisplay)
+		return;
+	bInsideDisplay = true;
+
+	// Ensure the guard is cleared even when rendering throws through the outer
+	// guard macro. On Windows this is SEH, so a C++ scope guard is not enough.
+	TRY {
+
+	// Always ensure Viewport::Size matches the physical window dimensions
+	if (curW != Viewport::Size.X || curH != Viewport::Size.Y)
+	{
+		::ResizeWindow(curW, curH);
+	}
 
 	GCurrentFrame++;
 
@@ -1002,6 +1097,14 @@ void CApplication::Display()
 	BeforeSwap();
 	SDL_GL_SwapWindow(sdlWindow);
 
+	} CATCH {
+		bInsideDisplay = false;
+		THROW_AGAIN;
+	}
+
+	bInsideDisplay = false;
+	ProcessDeferredWindowActions();
+
 	unguard;
 }
 
@@ -1154,6 +1257,8 @@ CApplication::CApplication()
 :	IsHelpVisible(false)
 ,	RequestingQuit(false)
 ,	IsFullscreen(false)
+,	bDeferToggleMaximize(false)
+,	bDeferMinimize(false)
 {}
 
 CApplication::~CApplication()
@@ -1161,14 +1266,71 @@ CApplication::~CApplication()
 
 #if SMART_RESIZE
 
+static FModalRedrawFunc GCurrentModalRedraw = NULL;
+static void* GCurrentModalRedrawUserData = NULL;
+
+void SetActiveModalRedraw(FModalRedrawFunc func, void* userData)
+{
+	GCurrentModalRedraw = func;
+	GCurrentModalRedrawUserData = userData;
+}
+
 int CApplication::OnEvent(void *userdata, SDL_Event *evt)
 {
-	if (evt->type == SDL_WINDOWEVENT && evt->window.event == SDL_WINDOWEVENT_RESIZED)
+	if (evt->type == SDL_WINDOWEVENT)
 	{
-		CApplication* app = (CApplication*)userdata;
-		::ResizeWindow(evt->window.data1, evt->window.data2);
-		app->Display();
-		return 0;	// drop this event (already handled)
+		if (evt->window.event == SDL_WINDOWEVENT_MINIMIZED)
+		{
+			return 1;
+		}
+
+		if (evt->window.event == SDL_WINDOWEVENT_RESIZED ||
+		    evt->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+		    evt->window.event == SDL_WINDOWEVENT_EXPOSED)
+		{
+			int w = evt->window.data1;
+			int h = evt->window.data2;
+			if (w <= 0 || h <= 0)
+			{
+				if (sdlWindow) SDL_GetWindowSize(sdlWindow, &w, &h);
+			}
+			if (w <= 0 || h <= 0)
+			{
+				return 1;
+			}
+			if (sdlWindow && (SDL_GetWindowFlags(sdlWindow) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)))
+			{
+				return 1;
+			}
+
+			::ResizeWindow(w, h);
+
+			ImGuiContext* imguiCtx = ImGui::GetCurrentContext();
+			if (imguiCtx && imguiCtx->WithinFrameScope)
+			{
+				return 1;
+			}
+
+			if (GCurrentModalRedraw)
+			{
+				static bool bInModalRedraw = false;
+				if (!bInModalRedraw)
+				{
+					bInModalRedraw = true;
+					GCurrentModalRedraw(GCurrentModalRedrawUserData);
+					bInModalRedraw = false;
+				}
+			}
+			else
+			{
+				CApplication* app = userdata ? static_cast<CApplication*>(userdata) : GCurrentApp;
+				if (app && app->IsWindowCreated())
+				{
+					app->Display();
+				}
+			}
+			return 1;
+		}
 	}
 	return 1;		// add event to queue
 }
@@ -1201,18 +1363,49 @@ static int TranslateKey(int sym, int scan)
 	return sym;
 }
 
+bool CApplication::InitWindow(const char* caption)
+{
+	guard(CApplication::InitWindow);
+	if (sdlWindow) return true;
+	GCurrentApp = this;
+	Init(caption ? caption : "UE Viewer");
+	WindowCreated();
+	ClearTexts();
+	SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
+	return sdlWindow != NULL;
+	unguard;
+}
+
+bool CApplication::IsWindowCreated() const
+{
+	return sdlWindow != NULL;
+}
+
 void CApplication::VisualizerLoop(const char *caption)
 {
 	guard(VisualizerLoop);
 
 	GCurrentApp = this;
 
-	Init(caption);
-	WindowCreated();
-	ClearTexts();
+	if (!sdlWindow)
+	{
+		Init(caption);
+		WindowCreated();
+		ClearTexts();
+		SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
+	}
+	else
+	{
+		if (caption && caption[0])
+			SDL_SetWindowTitle(sdlWindow, caption);
 
-	// Hook window messages
-    SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
+		int curW = 0, curH = 0;
+		SDL_GetWindowSize(sdlWindow, &curW, &curH);
+		if (curW > 0 && curH > 0)
+		{
+			::ResizeWindow(curW, curH);
+		}
+	}
 
 #if LIMIT_FPS
 	// get display refresh rate
@@ -1255,6 +1448,7 @@ void CApplication::VisualizerLoop(const char *caption)
 					break;
 	#if !SMART_RESIZE
 				case SDL_WINDOWEVENT_RESIZED:
+				case SDL_WINDOWEVENT_SIZE_CHANGED:
 					::ResizeWindow(evt.window.data1, evt.window.data2);
 					break;
 	#endif // SMART_RESIZE
@@ -1285,6 +1479,12 @@ void CApplication::VisualizerLoop(const char *caption)
 						{
 							ScrollText(-6);
 						}
+					}
+					else
+					{
+						// Zoom camera when mouse wheel is not consumed by UI
+						float distDelta = -evt.wheel.y * 30.0f * distScale;
+						MoveCamera(0, 0, distDelta, 0, 0);
 					}
 				}
 				break;
@@ -1342,9 +1542,66 @@ void CApplication::ResizeWindow()
 	::ResizeWindow(Viewport::Size.X, Viewport::Size.Y);
 }
 
+void CApplication::MinimizeWindow()
+{
+	if (ImGui::GetCurrentContext() && ImGui::GetCurrentContext()->WithinFrameScope)
+	{
+		bDeferMinimize = true;
+		return;
+	}
+	if (sdlWindow)
+		SDL_MinimizeWindow(sdlWindow);
+}
+
+void CApplication::ToggleMaximize()
+{
+	if (!sdlWindow) return;
+	if (ImGui::GetCurrentContext() && ImGui::GetCurrentContext()->WithinFrameScope)
+	{
+		bDeferToggleMaximize = true;
+		return;
+	}
+	Uint32 flags = SDL_GetWindowFlags(sdlWindow);
+	if (flags & SDL_WINDOW_MAXIMIZED)
+		SDL_RestoreWindow(sdlWindow);
+	else
+		SDL_MaximizeWindow(sdlWindow);
+}
+
+void CApplication::ProcessDeferredWindowActions()
+{
+	if (!sdlWindow) return;
+
+	if (bDeferMinimize)
+	{
+		bDeferMinimize = false;
+		SDL_MinimizeWindow(sdlWindow);
+	}
+	else if (bDeferToggleMaximize)
+	{
+		bDeferToggleMaximize = false;
+		Uint32 flags = SDL_GetWindowFlags(sdlWindow);
+		if (flags & SDL_WINDOW_MAXIMIZED)
+			SDL_RestoreWindow(sdlWindow);
+		else
+			SDL_MaximizeWindow(sdlWindow);
+	}
+}
+
+bool CApplication::IsWindowMaximized() const
+{
+	if (!sdlWindow) return false;
+	return (SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_MAXIMIZED) != 0;
+}
+
 void CApplication::Exit()
 {
 	RequestingQuit = true;
+}
+
+void CApplication::ShutdownWindow()
+{
+	Shutdown();
 }
 
 #endif // RENDERING

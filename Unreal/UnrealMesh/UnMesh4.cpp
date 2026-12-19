@@ -364,8 +364,10 @@ static int GNumSkelInfluences = 4;
 // Bone influence mapping for skeletal mesh vertex
 struct FSkinWeightInfo
 {
-	uint16				BoneIndex[NUM_INFLUENCES_UE4];
-	byte				BoneWeight[NUM_INFLUENCES_UE4];
+	// UE4/UE5 may store up to 8 influences per vertex, and bone indices may
+	// exceed 255 (e.g. Silver Palace has 511 bones).
+	uint16				BoneIndex[MAX_TOTAL_INFLUENCES_UE4];
+	byte				BoneWeight[MAX_TOTAL_INFLUENCES_UE4];
 
 	static byte ReadByte(FArchive& Ar)
 	{
@@ -377,29 +379,13 @@ struct FSkinWeightInfo
 	friend FArchive& operator<<(FArchive& Ar, FSkinWeightInfo& W)
 	{
 		memset(&W, 0, sizeof(W));
-		if (GNumSkelInfluences <= NUM_INFLUENCES_UE4)
-		{
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				W.BoneIndex[i] = ReadByte(Ar);
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << W.BoneWeight[i];
-		}
-		else
-		{
-			// possibly this vertex has more vertex influences
-			assert(GNumSkelInfluences <= MAX_TOTAL_INFLUENCES_UE4);
-			byte BoneIndex2[MAX_TOTAL_INFLUENCES_UE4];
-			byte BoneWeight2[MAX_TOTAL_INFLUENCES_UE4];
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				BoneIndex2[i] = ReadByte(Ar);
-			for (int i = 0; i < GNumSkelInfluences; i++)
-				Ar << BoneWeight2[i];
-			for (int i = 0; i < NUM_INFLUENCES_UE4; i++)
-			{
-				W.BoneIndex[i] = BoneIndex2[i];
-				W.BoneWeight[i] = BoneWeight2[i];
-			}
-		}
+		assert(GNumSkelInfluences <= MAX_TOTAL_INFLUENCES_UE4);
+		if (GNumSkelInfluences > MAX_TOTAL_INFLUENCES_UE4)
+			appError("Unsupported number of skeletal mesh influences: %d", GNumSkelInfluences);
+		for (int i = 0; i < GNumSkelInfluences; i++)
+			W.BoneIndex[i] = ReadByte(Ar);
+		for (int i = 0; i < GNumSkelInfluences; i++)
+			Ar << W.BoneWeight[i];
 		return Ar;
 	}
 };
@@ -438,7 +424,7 @@ static void ReadSkinWeightInfo4(FArchive& Ar, FSkinWeightInfo& W, bool bExtraBon
 			Wt[i] = v;
 		}
 	}
-	for (int j = 0; j < NUM_INFLUENCES_UE4; j++)
+	for (int j = 0; j < MAX_TOTAL_INFLUENCES_UE4; j++)
 	{
 		if (j < NumInfluences && Wt[j] != 0)
 		{
@@ -1752,9 +1738,16 @@ struct FStaticLODModel4
 					// perform SerializeStreamedData on bulk array
 					Bulk.SerializeData(UObject::GLoadingObj);
 
-					FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
-					Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
-					Lod.SerializeStreamedData(Reader);
+					if (Bulk.BulkData != NULL)
+					{
+						FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
+						Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
+						Lod.SerializeStreamedData(Reader);
+					}
+					else
+					{
+						appPrintf("WARNING: SkeletalMesh LOD bulk data unavailable\n");
+					}
 
 					// FSkeletalMeshLODRenderData::SerializeAvailabilityInfo
 					/* ... SerializeMetaData() for all buffers
@@ -2145,6 +2138,14 @@ void USkeletalMesh4::ConvertMesh()
 
 		// allocate the vertices
 		Lod->AllocateVerts(VertexCount);
+		if (VertexCount > 0)
+		{
+			// Keep the original influence data (up to 8 per vertex) for UEFormat
+			// export; the canonical vertex data below is limited to 4 and is
+			// renormalized by CSkeletalMesh::FinalizeMesh().
+			Lod->RawInfluences = (CSkelMeshInfluence*)appMalloc(
+				sizeof(CSkelMeshInfluence) * VertexCount * MAX_MESH_INFLUENCES, 16);
+		}
 
 		int chunkIndex = -1;
 		int lastChunkVertex = -1;
@@ -2222,6 +2223,23 @@ void USkeletalMesh4::ConvertMesh()
 			}
 			D->Position = CVT(V->Pos);
 			UnpackNormals(V->Normal, *D);
+			if (Lod->RawInfluences)
+			{
+				CSkelMeshInfluence* Raw = Lod->RawInfluences + (size_t)Vert * MAX_MESH_INFLUENCES;
+				for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+				{
+					if (j < GNumSkelInfluences && V->Infs.BoneWeight[j] != 0)
+					{
+						Raw[j].Bone = (*BoneMap)[V->Infs.BoneIndex[j]];
+						Raw[j].Weight = V->Infs.BoneWeight[j];
+					}
+					else
+					{
+						Raw[j].Bone = -1;
+						Raw[j].Weight = 0;
+					}
+				}
+			}
 			if (Lod->VertexColors)
 			{
 				//todo: check if this will work with "source" models - FSoftVertex4 has Color field
@@ -2313,6 +2331,9 @@ void USkeletalMesh4::ConvertMesh()
 UStaticMesh4::UStaticMesh4()
 :	ConvertedMesh(NULL)
 ,	bUseHighPrecisionTangentBasis(false)
+#if WUTHERING_WAVES
+,	bUseStandaloneBodySetup(false)
+#endif
 {}
 
 UStaticMesh4::~UStaticMesh4()
@@ -2359,6 +2380,52 @@ struct FDistanceFieldVolumeData
 	}
 };
 
+#if WUTHERING_WAVES
+struct FSparseDistanceFieldMip
+{
+	FIntVector	IndirectionDimensions;
+	int32		NumDistanceFieldBricks;
+	FVector		VolumeToVirtualUVScale;
+	FVector		VolumeToVirtualUVAdd;
+	FVector2D	DistanceFieldToVolumeScaleBias;
+	uint32		BulkOffset;
+	uint32		BulkSize;
+
+	friend FArchive& operator<<(FArchive& Ar, FSparseDistanceFieldMip& M)
+	{
+		return Ar << M.IndirectionDimensions << M.NumDistanceFieldBricks
+				  << M.VolumeToVirtualUVScale << M.VolumeToVirtualUVAdd
+				  << M.DistanceFieldToVolumeScaleBias
+				  << M.BulkOffset << M.BulkSize;
+	}
+};
+
+struct FDistanceFieldVolumeData5
+{
+	FBox					LocalSpaceMeshBounds;
+	bool					bMostlyTwoSided;
+	FSparseDistanceFieldMip	Mips[3];
+	TArray<byte>			AlwaysLoadedMip;
+	FByteBulkData			StreamableMips;
+
+	friend FArchive& operator<<(FArchive& Ar, FDistanceFieldVolumeData5& V)
+	{
+		guard(FDistanceFieldVolumeData5<<);
+		Ar << V.LocalSpaceMeshBounds;
+		Ar << V.bMostlyTwoSided;
+		for (int i = 0; i < 3; i++)
+		{
+			Ar << V.Mips[i];
+		}
+		Ar << V.AlwaysLoadedMip;
+		V.StreamableMips.Skip(Ar);
+		return Ar;
+		unguard;
+	}
+};
+#endif // WUTHERING_WAVES
+
+
 
 struct FStaticMeshSection4
 {
@@ -2383,6 +2450,12 @@ struct FStaticMeshSection4
 		{
 			Ar << S.bForceOpaque;
 		}
+#if WUTHERING_WAVES
+		if (Ar.Game == GAME_WutheringWaves)
+		{
+			SkipFixedArray(Ar, sizeof(int32));
+		}
+#endif
 		if (Ar.Game >= GAME_UE4(26))
 		{
 			Ar << S.bVisibleInRayTracing; //todo: check: StaticMesh always had a custom version for that
@@ -2591,9 +2664,16 @@ struct FStaticMeshLODModel4
 					// perform SerializeBuffers on bulk array
 					Bulk.SerializeData(UObject::GLoadingObj);
 
-					FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
-					Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
-					SerializeBuffers(Reader, Lod);
+					if (Bulk.BulkData != NULL)
+					{
+						FMemReader Reader(Bulk.BulkData, Bulk.ElementCount); // ElementCount is the same as data size, for byte bulk data
+						Reader.SetupFrom(*UObject::GLoadingObj->GetPackageArchive());
+						SerializeBuffers(Reader, Lod);
+					}
+					else
+					{
+						appPrintf("WARNING: StaticMesh LOD bulk data unavailable\n");
+					}
 				}
 
 				// FStaticMeshLODResources::SerializeAvailabilityInfo()
@@ -2954,7 +3034,16 @@ void UStaticMesh4::Serialize(FArchive &Ar)
 	Ar << bCooked;
 	DBG_STAT("Serializing %s StaticMesh\n", bCooked ? "cooked" : "source");
 
-	Ar << BodySetup;
+#if WUTHERING_WAVES
+	if (Ar.Game == GAME_WutheringWaves && bUseStandaloneBodySetup)
+	{
+		// In Wuthering Waves, BodySetup is stored in external StandaloneBodySetup package and not serialized inline.
+	}
+	else
+#endif
+	{
+		Ar << BodySetup;
+	}
 
 #if TEKKEN7 || HIT || GEARS4
 	if (Ar.Game == GAME_Tekken7 || Ar.Game == GAME_HIT || Ar.Game == GAME_Gears4) goto no_nav_collision;
@@ -3130,6 +3219,14 @@ no_nav_collision:
 						Ar << HasDistanceDataField;
 						if (HasDistanceDataField)
 						{
+#if WUTHERING_WAVES
+							if (Ar.Game == GAME_WutheringWaves)
+							{
+								FDistanceFieldVolumeData5 VolumeData;
+								Ar << VolumeData;
+							}
+							else
+#endif
 							if (Ar.Game >= GAME_UE5_BASE)
 							{
 								SkipDistanceFieldVolumeData5(Ar);
@@ -3330,10 +3427,9 @@ void UStaticMesh4::ConvertMesh()
 		int NumTexCoords = SrcLod.VertexBuffer.NumTexCoords;
 		int NumVerts     = SrcLod.PositionVertexBuffer.Verts.Num();
 
-		if (NumVerts == 0 && NumTexCoords == 0 && lodIndex < Lods.Num()-1)
+		if (NumVerts == 0)
 		{
-			// UE4.20+, see CDSF_MinLodData
-			appPrintf("Lod #%d is stripped, skipping ...\n", lodIndex);
+			appPrintf("Lod #%d has no vertices, skipping ...\n", lodIndex);
 			continue;
 		}
 
@@ -3386,7 +3482,15 @@ void UStaticMesh4::ConvertMesh()
 
 		// indices
 		Lod->Indices.Initialize(&SrcLod.IndexBuffer.Indices16, &SrcLod.IndexBuffer.Indices32);
-		if (Lod->Indices.Num() == 0) appError("This StaticMesh doesn't have an index buffer");
+		if (Lod->Indices.Num() == 0)
+		{
+			appPrintf("Lod #%d has no index buffer, skipping ...\n", lodIndex);
+			// NOTE: Lod was allocated with placement new inside Mesh->Lods. RemoveAt()
+			// destroys and removes it; deleting it here would destroy it twice and
+			// pass an interior pointer to the allocator.
+			Mesh->Lods.RemoveAt(Mesh->Lods.Num() - 1);
+			continue;
+		}
 
 		unguardf("lod=%d", lodIndex);
 	}
@@ -3458,7 +3562,7 @@ void UStaticMesh4::ConvertSourceModels()
 
 		const FStaticMeshSourceModel& SrcModel = SourceModels[LODIndex];
 		const FByteBulkData& Bulk = SrcModel.BulkData;
-		if (Bulk.ElementCount == 0) continue;	// this SourceModel has generated LOD, not imported one
+		if (Bulk.ElementCount == 0 || Bulk.BulkData == NULL) continue;	// this SourceModel has generated LOD or bulk data unavailable
 
 		CStaticMeshLod *Lod = new (Mesh->Lods) CStaticMeshLod;
 

@@ -2,10 +2,14 @@
 
 #ifdef _WIN32
 
-#if WIN32_USE_SEH
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN			// exclude rarely-used services from windown headers
+#endif
+#ifndef _WIN32_WINDOWS
 #define _WIN32_WINDOWS 0x0500		// for IsDebuggerPresent()
+#endif
 #include <windows.h>
+#if WIN32_USE_SEH
 #include <float.h>					// for _clearfp()
 #endif // WIN32_USE_SEH
 
@@ -269,8 +273,8 @@ static void ShowSEHFrame(VC_EXCEPTION_REGISTRATION * pVCExcRec)
 	for (int i = 0; i <= pVCExcRec->trylevel; i++, pScopeTableEntry++)
 	{
 		char filter[256], handler[256];
-		strcpy(filter, appSymbolName((address_t)pScopeTableEntry->lpfnFilter));
-		strcpy(handler, appSymbolName((address_t)pScopeTableEntry->lpfnHandler));
+		appStrncpyz(filter, appSymbolName((address_t)pScopeTableEntry->lpfnFilter), ARRAY_COUNT(filter));
+		appStrncpyz(handler, appSymbolName((address_t)pScopeTableEntry->lpfnHandler), ARRAY_COUNT(handler));
 		printf("    scopetable[%i] PrevTryLevel: %08X  filter: %s  __except: %s\n", i, pScopeTableEntry->previousTryLevel, filter, handler);
 	}
 }
@@ -356,6 +360,10 @@ void UnwindEbpFrame(const address_t *data)
 }
 #endif // UNWIND_EBP_FRAMES
 
+NORETURN void appRaiseSwError()
+{
+	RaiseException(0xE0000001, 0, 0, NULL);
+}
 
 long win32ExceptFilter(struct _EXCEPTION_POINTERS *info)
 {
@@ -363,6 +371,9 @@ long win32ExceptFilter(struct _EXCEPTION_POINTERS *info)
 	static bool skipAllHandlers = false;
 	if (skipAllHandlers) return EXCEPTION_CONTINUE_SEARCH;	// drop to outermost handler
 #endif
+
+	if (GError.IsSwError || (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == 0xE0000001))
+		return EXCEPTION_EXECUTE_HANDLER;
 
 	static int dumped = false;
 	if (dumped) return EXCEPTION_EXECUTE_HANDLER;			// error will be handled only once
@@ -484,6 +495,13 @@ static void AbortHandler(int signal)
 
 void appInitPlatform()
 {
+	// Restrict ordinary LoadLibrary() searches to the application directory and
+	// System32. Without this, a DLL in the current working directory could be
+	// loaded when the viewer is started from an untrusted game folder.
+#if defined(LOAD_LIBRARY_SEARCH_APPLICATION_DIR) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+#endif
+	appInitDPIAwareness();
 #if VSTUDIO_INTEGRATION
 	// Win32 UI code doesn't allow us to use SEH, and any assert() will call abort() from CxxThrowException().
 	// To catch such exceptions, hook abort() function.
@@ -491,6 +509,189 @@ void appInitPlatform()
 #endif // VSTUDIO_INTEGRATION
 	// Increase standard 512 open file limit for games with many IoStore containers.
 	_setmaxstdio(2048);
+}
+
+/*-----------------------------------------------------------------------------
+	DLL loading relative to the executable directory (T38)
+-----------------------------------------------------------------------------*/
+
+bool appGetExecutablePath(char* OutPath, int MaxSize)
+{
+	if (!OutPath || MaxSize <= 0) return false;
+	OutPath[0] = 0;
+	DWORD len = GetModuleFileNameA(NULL, OutPath, (DWORD)MaxSize);
+	if (len == 0 || len >= (DWORD)MaxSize)
+	{
+		OutPath[0] = 0;
+		return false;
+	}
+	return true;
+}
+
+bool appGetExecutableDir(char* OutDir, int MaxSize)
+{
+	char path[APP_PATH_MAX * 2];
+	if (!appGetExecutablePath(path, ARRAY_COUNT(path)))
+	{
+		if (OutDir && MaxSize > 0) OutDir[0] = 0;
+		return false;
+	}
+	char* s = strrchr(path, '\\');
+	if (!s) s = strrchr(path, '/');
+	if (!s)
+	{
+		if (OutDir && MaxSize > 0) OutDir[0] = 0;
+		return false;
+	}
+	*s = 0;
+	appStrncpyz(OutDir, path, MaxSize);
+	return OutDir[0] != 0;
+}
+
+bool appBuildExecutableRelativePath(const char* RelativePath, char* OutPath, int MaxSize)
+{
+	if (!OutPath || MaxSize <= 0) return false;
+	OutPath[0] = 0;
+	if (!appIsSafeRelativePath(RelativePath)) return false;
+
+	char dir[APP_PATH_MAX];
+	char joined[APP_PATH_MAX * 2];
+	if (!appGetExecutableDir(dir, ARRAY_COUNT(dir))) return false;
+	int len = appSprintf(joined, ARRAY_COUNT(joined), "%s/%s", dir, RelativePath);
+	if (len < 0 || len >= (int)ARRAY_COUNT(joined)) return false;
+	return appNormalizePath(joined, OutPath, MaxSize);
+}
+
+// Windows path comparisons are case-insensitive. appPathIsContained() is
+// case-sensitive because it operates on archive-controlled names, so use a
+// dedicated check for module paths.
+static bool ModulePathIsInDir(const char* Path, const char* Dir)
+{
+	char normPath[APP_PATH_MAX];
+	char normDir[APP_PATH_MAX];
+	if (!appNormalizePath(Path, normPath, ARRAY_COUNT(normPath))) return false;
+	if (!appNormalizePath(Dir, normDir, ARRAY_COUNT(normDir))) return false;
+
+	int dirLen = (int)strlen(normDir);
+	if (!_stricmp(normDir, normPath)) return true;
+	if (dirLen == 0) return false;
+	if (normDir[dirLen - 1] == '/')
+		return !_strnicmp(normDir, normPath, dirLen);
+	if ((int)strlen(normPath) <= dirLen || normPath[dirLen] != '/') return false;
+	return !_strnicmp(normDir, normPath, dirLen);
+}
+
+bool appIsModuleInExecutableDir(void* Module)
+{
+	char modulePath[APP_PATH_MAX * 2];
+	char exeDir[APP_PATH_MAX];
+	DWORD len = GetModuleFileNameA((HMODULE)Module, modulePath, ARRAY_COUNT(modulePath));
+	if (len == 0 || len >= (DWORD)ARRAY_COUNT(modulePath)) return false;
+	if (!appGetExecutableDir(exeDir, ARRAY_COUNT(exeDir))) return false;
+	return ModulePathIsInDir(modulePath, exeDir);
+}
+
+void* appLoadLibraryFromExecutableDir(const char* RelativePath)
+{
+	char path[APP_PATH_MAX];
+	if (!appBuildExecutableRelativePath(RelativePath, path, ARRAY_COUNT(path)))
+		return NULL;
+
+	HMODULE module = LoadLibraryA(path);
+	if (!module) return NULL;
+	if (!appIsModuleInExecutableDir(module))
+	{
+		// A module could have been redirected (for example by a shim). Do not
+		// use it: the caller expects code from this distribution.
+		FreeLibrary(module);
+		SetLastError(ERROR_INVALID_DLL);
+		return NULL;
+	}
+	return module;
+}
+
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+
+void appOpenURL(const char* url)
+{
+	if (!url || !url[0]) return;
+	ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+}
+
+void appInitDPIAwareness()
+{
+	typedef BOOL (WINAPI *SetProcessDpiAwarenessContextProc)(HANDLE);
+	typedef HRESULT (WINAPI *SetProcessDpiAwarenessProc)(int);
+	typedef BOOL (WINAPI *SetProcessDPIAwareProc)(void);
+
+	HMODULE hUser32 = GetModuleHandleA("user32.dll");
+	if (hUser32)
+	{
+		SetProcessDpiAwarenessContextProc setContext =
+			(SetProcessDpiAwarenessContextProc)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+		if (setContext && setContext((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */))
+			return;
+	}
+	HMODULE hShcore = LoadLibraryA("shcore.dll");
+	if (hShcore)
+	{
+		SetProcessDpiAwarenessProc setAwareness =
+			(SetProcessDpiAwarenessProc)GetProcAddress(hShcore, "SetProcessDpiAwareness");
+		if (setAwareness && SUCCEEDED(setAwareness(2 /* PROCESS_PER_MONITOR_DPI_AWARE */)))
+		{
+			FreeLibrary(hShcore);
+			return;
+		}
+		FreeLibrary(hShcore);
+	}
+	if (hUser32)
+	{
+		SetProcessDPIAwareProc setAware =
+			(SetProcessDPIAwareProc)GetProcAddress(hUser32, "SetProcessDPIAware");
+		if (setAware)
+			setAware();
+	}
+}
+
+float appGetWindowDpiScale(void* hWnd)
+{
+	HWND wnd = (HWND)hWnd;
+	if (!wnd)
+	{
+		HDC hdc = GetDC(NULL);
+		if (hdc)
+		{
+			int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+			ReleaseDC(NULL, hdc);
+			if (dpi > 0) return (float)dpi / 96.0f;
+		}
+		return 1.0f;
+	}
+
+	typedef UINT (WINAPI *GetDpiForWindowProc)(HWND);
+	HMODULE hUser32 = GetModuleHandleA("user32.dll");
+	if (hUser32)
+	{
+		GetDpiForWindowProc getDpi = (GetDpiForWindowProc)GetProcAddress(hUser32, "GetDpiForWindow");
+		if (getDpi)
+		{
+			UINT dpi = getDpi(wnd);
+			if (dpi > 0) return (float)dpi / 96.0f;
+		}
+	}
+
+	HDC hdc = GetDC(wnd);
+	if (hdc)
+	{
+		int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+		ReleaseDC(wnd, hdc);
+		if (dpi > 0) return (float)dpi / 96.0f;
+	}
+
+	return 1.0f;
 }
 
 void appCopyTextToClipboard(const char* text)

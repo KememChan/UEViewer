@@ -6,6 +6,7 @@ struct CRegisterFileInfo
 	const char* Filename;
 	const char* Path;		//todo: probably using `FolderIndex`, so 'Path' could be removed?
 	int64 Size;
+	int64 FileTime;		// last-write time, 0 when unavailable (e.g. VFS entry)
 	uint8 Flags;			// CGameFileInfo::GFI_...
 	int IndexInArchive;
 	int FolderIndex;
@@ -14,6 +15,7 @@ struct CRegisterFileInfo
 	: Filename(NULL)
 	, Path(NULL)
 	, Size(0)
+	, FileTime(0)
 	, Flags(CGameFileInfo::GFI_None)
 	, IndexInArchive(-1)
 	, FolderIndex(0)
@@ -31,6 +33,9 @@ public:
 	virtual bool AttachReader(FArchive* reader, FString& error) = 0;
 	// Open a file from VFS.
 	virtual FArchive* CreateReader(int index) = 0;
+
+	// Diagnostic name of this VFS (pak filename), or NULL.
+	virtual const char* GetVfsName() const { return NULL; }
 
 	// Reserve space for 'count' files
 	void Reserve(int count);
