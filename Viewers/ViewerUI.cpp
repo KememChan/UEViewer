@@ -37,6 +37,7 @@ static bool bShowAnimPanel = true;
 static bool bExpandAnimTable = false;
 static float inspectorWidth = 330.0f;
 static bool bShowFPSHUD = true;
+static int activeInspectorTab = 0; // 0=View, 1=Mesh, 2=Shading, 3=Materials, 4=Stats, 5=Weapons
 
 // Filter state for animations
 static char searchAnimFilter[128] = "";
@@ -249,6 +250,124 @@ void SetFPSCounterVisible(bool bVisible)
 	bShowFPSHUD = bVisible;
 }
 
+bool IsInspectorVisible()
+{
+	return bShowInspector;
+}
+
+void SetInspectorVisible(bool bVisible)
+{
+	bShowInspector = bVisible;
+}
+
+int GetActiveInspectorTab()
+{
+	return activeInspectorTab;
+}
+
+void SetActiveInspectorTab(int tab)
+{
+	if (tab >= 0 && tab <= 5) activeInspectorTab = tab;
+}
+
+bool IsAnimPanelVisible()
+{
+	return bShowAnimPanel;
+}
+
+void SetAnimPanelVisible(bool bVisible)
+{
+	bShowAnimPanel = bVisible;
+}
+
+bool IsAnimTableExpanded()
+{
+	return bExpandAnimTable;
+}
+
+void SetAnimTableExpanded(bool bVisible)
+{
+	bExpandAnimTable = bVisible;
+}
+
+const char* GetAnimSearchFilter()
+{
+	return searchAnimFilter;
+}
+
+void SetAnimSearchFilter(const char* text)
+{
+	appStrncpyz(searchAnimFilter, text ? text : "", sizeof(searchAnimFilter));
+}
+
+int GetAnimFilterType()
+{
+	return animFilterType;
+}
+
+void SetAnimFilterType(int type)
+{
+	if (type >= 0 && type <= 2) animFilterType = type;
+}
+
+bool GetAnimLoop()
+{
+	return bAnimLoop;
+}
+
+void SetAnimLoop(bool bLoop)
+{
+	bAnimLoop = bLoop;
+}
+
+float GetAnimSpeed()
+{
+	return animSpeed;
+}
+
+void SetAnimSpeed(float speed)
+{
+	if (speed <= 0.0f) return;
+	animSpeed = speed;
+	if (GCurrentViewer)
+	{
+		CSkelMeshViewer* skelViewer = GCurrentViewer->AsSkelMeshViewer();
+		if (skelViewer) skelViewer->SetAnimSpeed(speed);
+	}
+}
+
+bool IsAnimPlaying()
+{
+	if (GCurrentViewer)
+	{
+		CSkelMeshViewer* skelViewer = GCurrentViewer->AsSkelMeshViewer();
+		if (skelViewer && skelViewer->GetSkelInst())
+			return skelViewer->GetSkelInst()->GetAnimRate(0) != 0.0f;
+	}
+	return bAnimPlaying;
+}
+
+void PlayAnimation(bool bLoop, float speed)
+{
+	bAnimLoop = bLoop;
+	if (speed > 0.0f) animSpeed = speed;
+	if (!GCurrentViewer) return;
+	CSkelMeshViewer* skelViewer = GCurrentViewer->AsSkelMeshViewer();
+	if (!skelViewer) return;
+	skelViewer->PlayCurrentAnim(bAnimLoop, animSpeed);
+	bAnimPlaying = true;
+}
+
+void PauseAnimation()
+{
+	if (GCurrentViewer)
+	{
+		CSkelMeshViewer* skelViewer = GCurrentViewer->AsSkelMeshViewer();
+		if (skelViewer) skelViewer->PauseCurrentAnim();
+	}
+	bAnimPlaying = false;
+}
+
 bool WantCaptureMouse()
 {
 	if (!bInitialized || !bShowUI) return false;
@@ -265,8 +384,6 @@ bool WantCaptureKeyboard()
 // ----------------------------------------------------------------------------
 // UI Rendering Sections
 // ----------------------------------------------------------------------------
-
-static int activeInspectorTab = 0; // 0=View, 1=Mesh, 2=Shading, 3=Materials, 4=Stats
 
 static void DrawInspectorPanel(CObjectViewer* viewer)
 {

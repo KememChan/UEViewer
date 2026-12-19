@@ -73,6 +73,81 @@ static void ExportViewedModel(CObjectViewer* viewer, EViewedExportFormat Format)
 	UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s", Obj->Name);
 }
 
+bool ExportViewedModelAuto(CObjectViewer* viewer, const char* format, const char* outDir, FString& errorOut)
+{
+	if (!viewer || !viewer->Object)
+	{
+		errorOut = "No viewed model to export";
+		return false;
+	}
+	UObject* Obj = const_cast<UObject*>(viewer->Object);
+	CSkeletalMesh* SkelMesh = CUmodelApp::GetSkelMeshFromObject(Obj);
+	CStaticMesh* StatMesh = CUmodelApp::GetStatMeshFromObject(Obj);
+	if (!SkelMesh && !StatMesh)
+	{
+		errorOut = "The viewed object is not a supported mesh";
+		return false;
+	}
+	if (!format || !format[0])
+	{
+		errorOut = "Missing export format";
+		return false;
+	}
+	EViewedExportFormat Fmt;
+	if (!stricmp(format, "psk")) Fmt = VEF_PSK;
+	else if (!stricmp(format, "md5")) Fmt = VEF_MD5;
+	else if (!stricmp(format, "gltf")) Fmt = VEF_GLTF;
+	else if (!stricmp(format, "uemodel")) Fmt = VEF_UEMODEL;
+	else
+	{
+		errorOut = "Unsupported export format";
+		return false;
+	}
+	if (Fmt == VEF_MD5 && !SkelMesh)
+	{
+		errorOut = "MD5 export supports skeletal meshes only";
+		return false;
+	}
+	if (outDir && outDir[0])
+	{
+		GSettings.Export.SetPath(outDir);
+		GSettings.Export.Apply();
+	}
+	EExportMeshFormat MeshFmt = EExportMeshFormat::psk;
+	if (Fmt == VEF_MD5) MeshFmt = EExportMeshFormat::md5;
+	else if (Fmt == VEF_GLTF) MeshFmt = EExportMeshFormat::gltf;
+	else if (Fmt == VEF_UEMODEL) MeshFmt = EExportMeshFormat::uemodel;
+	GSettings.Export.SkeletalMeshFormat = MeshFmt;
+	GSettings.Export.StaticMeshFormat = MeshFmt;
+	GSettings.Export.Apply();
+	TRY {
+		BeginExport();
+		switch (Fmt)
+		{
+		case VEF_PSK:
+			if (SkelMesh) ExportPsk(SkelMesh); else ExportStaticMesh(StatMesh);
+			break;
+		case VEF_MD5:
+			ExportMd5Mesh(SkelMesh);
+			break;
+		case VEF_GLTF:
+			if (SkelMesh) ExportSkeletalMeshGLTF(SkelMesh); else ExportStaticMeshGLTF(StatMesh);
+			break;
+		case VEF_UEMODEL:
+			if (SkelMesh) ExportSkeletalMeshUEModel(SkelMesh); else ExportStaticMeshUEModel(StatMesh);
+			break;
+		}
+		EndExport(true);
+	} CATCH {
+		EndExport(false);
+		GError.Reset();
+		errorOut = "Model export failed; see the log";
+		return false;
+	}
+	UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s", Obj->Name);
+	return true;
+}
+
 void DrawMainMenuBar(CObjectViewer* viewer)
 {
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 7.0f));

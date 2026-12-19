@@ -102,6 +102,8 @@ void SetViewOffset(const CVec3 &offset);
 void SetViewBounds(const CVec3 &offset, float scale);
 void ResetView();
 void SetCameraAngles(float yaw, float pitch, float roll = 0.0f);
+void GetCameraRotation(float& yaw, float& pitch, float& roll);
+CVec3 GetCameraTarget();
 float GetCameraFOV();
 void SetCameraFOV(float fov);
 float GetCameraDistance();

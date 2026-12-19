@@ -31,6 +31,26 @@ namespace ViewerUI
 	void StopPlayback();
 	void ScrubAnim(float deltaFrames);
 	void CycleAnim(int delta);
+
+	bool IsInspectorVisible();
+	void SetInspectorVisible(bool bVisible);
+	int GetActiveInspectorTab();
+	void SetActiveInspectorTab(int tab);
+	bool IsAnimPanelVisible();
+	void SetAnimPanelVisible(bool bVisible);
+	bool IsAnimTableExpanded();
+	void SetAnimTableExpanded(bool bVisible);
+	const char* GetAnimSearchFilter();
+	void SetAnimSearchFilter(const char* text);
+	int GetAnimFilterType();
+	void SetAnimFilterType(int type);
+	bool GetAnimLoop();
+	void SetAnimLoop(bool bLoop);
+	float GetAnimSpeed();
+	void SetAnimSpeed(float speed);
+	bool IsAnimPlaying();
+	void PlayAnimation(bool bLoop, float speed);
+	void PauseAnimation();
 }
 
 #endif // RENDERING

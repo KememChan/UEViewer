@@ -252,6 +252,18 @@ void SetCameraAngles(float yaw, float pitch, float roll)
 	RecomputeViewOrigin(objOrigin);
 }
 
+void GetCameraRotation(float& yaw, float& pitch, float& roll)
+{
+	yaw = viewAngles[YAW];
+	pitch = viewAngles[PITCH];
+	roll = viewAngles[ROLL];
+}
+
+CVec3 GetCameraTarget()
+{
+	return rotOrigin;
+}
+
 void SetDistScale(float scale)
 {
 	distScale = scale;

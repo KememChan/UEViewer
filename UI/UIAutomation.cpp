@@ -35,7 +35,17 @@
 #include "UIStartup.h"
 #include "UIPackageBrowser.h"
 #include "UIModals.h"
+#include "UIMenuBar.h"
 #include "GameDatabase.h"
+#include "UmodelTool/UmodelApp.h"
+#include "UnObject.h"
+#include "Viewers/ViewerUI.h"
+#include "Viewers/ObjectViewer.h"
+#include "MeshInstance/MeshInstance.h"
+#include "Mesh/SkeletalMesh.h"
+#include "Mesh/StaticMesh.h"
+#include "UnrealPackage/PackageUtils.h"
+#include "UnrealPackage/UnPackage.h"
 
 namespace UIAutomation
 {
@@ -1430,6 +1440,704 @@ static void HandlePackageBrowserOp(const std::shared_ptr<AutomationRequest>& req
 	CompleteError(req, "unknown package_browser action: " + action);
 }
 
+static std::string JsonFloat(float v)
+{
+	if (!(v == v) || v > 1e30f || v < -1e30f) return "0";
+	char buf[64];
+	snprintf(buf, sizeof(buf), "%.6g", (double)v);
+	return std::string(buf);
+}
+
+static int GetSkelLodCount(CSkelMeshViewer* skel)
+{
+	if (!skel || !skel->GetMesh()) return 0;
+	return skel->GetMesh()->Lods.Num();
+}
+
+static int GetStatLodCount(CStatMeshViewer* stat)
+{
+	if (!stat || !stat->GetStaticMesh()) return 0;
+	return stat->GetStaticMesh()->Lods.Num();
+}
+
+static int GetMeshLodIndex(CMeshViewer* mesh)
+{
+	if (!mesh) return 0;
+	if (CSkelMeshViewer* skel = mesh->AsSkelMeshViewer())
+	{
+		CSkelMeshInstance* inst = skel->GetSkelInst();
+		return inst ? inst->LodIndex : 0;
+	}
+	if (CStatMeshViewer* stat = mesh->AsStatMeshViewer())
+	{
+		CStatMeshInstance* inst = static_cast<CStatMeshInstance*>(stat->Inst);
+		return inst ? inst->LodNum : 0;
+	}
+	return 0;
+}
+
+static int GetMeshUvIndex(CMeshViewer* mesh)
+{
+	if (!mesh) return 0;
+	if (CSkelMeshViewer* skel = mesh->AsSkelMeshViewer())
+	{
+		CSkelMeshInstance* inst = skel->GetSkelInst();
+		return inst ? inst->UVIndex : 0;
+	}
+	if (CStatMeshViewer* stat = mesh->AsStatMeshViewer())
+	{
+		CStatMeshInstance* inst = static_cast<CStatMeshInstance*>(stat->Inst);
+		return inst ? inst->UVIndex : 0;
+	}
+	return 0;
+}
+
+static int GetMeshUvCount(CMeshViewer* mesh, int lodIndex)
+{
+	if (!mesh) return 0;
+	if (CSkelMeshViewer* skel = mesh->AsSkelMeshViewer())
+	{
+		CSkeletalMesh* m = skel->GetMesh();
+		if (!m || lodIndex < 0 || lodIndex >= m->Lods.Num()) return 0;
+		return m->Lods[lodIndex].NumTexCoords;
+	}
+	if (CStatMeshViewer* stat = mesh->AsStatMeshViewer())
+	{
+		CStaticMesh* m = stat->GetStaticMesh();
+		if (!m || lodIndex < 0 || lodIndex >= m->Lods.Num()) return 0;
+		return m->Lods[lodIndex].NumTexCoords;
+	}
+	return 0;
+}
+
+static bool SetMeshLodIndex(CMeshViewer* mesh, int index)
+{
+	if (!mesh) return false;
+	if (CSkelMeshViewer* skel = mesh->AsSkelMeshViewer())
+	{
+		int count = GetSkelLodCount(skel);
+		if (count <= 0 || index < 0 || index >= count) return false;
+		CSkelMeshInstance* inst = skel->GetSkelInst();
+		if (!inst) return false;
+		inst->LodIndex = index;
+		if (GetMeshUvCount(mesh, index) <= inst->UVIndex) inst->UVIndex = 0;
+		return true;
+	}
+	if (CStatMeshViewer* stat = mesh->AsStatMeshViewer())
+	{
+		int count = GetStatLodCount(stat);
+		if (count <= 0 || index < 0 || index >= count) return false;
+		CStatMeshInstance* inst = static_cast<CStatMeshInstance*>(stat->Inst);
+		if (!inst) return false;
+		inst->LodNum = index;
+		if (GetMeshUvCount(mesh, index) <= inst->UVIndex) inst->UVIndex = 0;
+		return true;
+	}
+	return false;
+}
+
+static bool SetMeshUvIndex(CMeshViewer* mesh, int index)
+{
+	if (!mesh) return false;
+	int lod = GetMeshLodIndex(mesh);
+	int count = GetMeshUvCount(mesh, lod);
+	if (count <= 0 || index < 0 || index >= count) return false;
+	if (CSkelMeshViewer* skel = mesh->AsSkelMeshViewer())
+	{
+		CSkelMeshInstance* inst = skel->GetSkelInst();
+		if (!inst) return false;
+		inst->UVIndex = index;
+		return true;
+	}
+	if (CStatMeshViewer* stat = mesh->AsStatMeshViewer())
+	{
+		CStatMeshInstance* inst = static_cast<CStatMeshInstance*>(stat->Inst);
+		if (!inst) return false;
+		inst->UVIndex = index;
+		return true;
+	}
+	return false;
+}
+
+static std::string BuildViewerJson()
+{
+	CObjectViewer* viewer = GApplication.Viewer;
+	if (!viewer) return "null";
+	CSkelMeshViewer* skel = viewer->AsSkelMeshViewer();
+	CStatMeshViewer* stat = viewer->AsStatMeshViewer();
+	CMaterialViewer* mat = viewer->AsMaterialViewer();
+	CMeshViewer* mesh = viewer->AsMeshViewer();
+	const char* kind = "object";
+	if (mat) kind = "material";
+	else if (skel) kind = "skel";
+	else if (stat) kind = "static";
+	else if (mesh) kind = "vert";
+
+	std::string objName, objClass;
+	const UObject* obj = viewer->Object;
+	if (obj)
+	{
+		if (obj->Name) objName = obj->Name;
+		const char* cls = obj->GetClassName();
+		if (cls) objClass = cls;
+	}
+
+	int lodCount = 0, lodIndex = 0, uvCount = 0, uvIndex = 0;
+	if (skel) { lodCount = GetSkelLodCount(skel); lodIndex = GetMeshLodIndex(mesh); }
+	else if (stat) { lodCount = GetStatLodCount(stat); lodIndex = GetMeshLodIndex(mesh); }
+	uvCount = GetMeshUvCount(mesh, lodIndex);
+	uvIndex = GetMeshUvIndex(mesh);
+
+	bool wireframe = false, showNormals = false, showInfluences = false, vertexColors = false, materialIds = false;
+	if (mesh)
+	{
+		wireframe = mesh->Wireframe;
+		showNormals = (mesh->DrawFlags & DF_SHOW_NORMALS) != 0;
+		showInfluences = (mesh->DrawFlags & DF_SHOW_INFLUENCES) != 0;
+		if (mesh->Inst)
+		{
+			vertexColors = mesh->Inst->bVertexColors;
+			materialIds = CMeshInstance::bColorMaterials;
+		}
+	}
+
+	float yaw = 0, pitch = 0, roll = 0;
+	GetCameraRotation(yaw, pitch, roll);
+	float camDist = GetCameraDistance();
+	float camFov = GetCameraFOV();
+	CVec3 camTarget = GetCameraTarget();
+
+	std::string out = "{";
+	out += "\"object_name\":" + JsonString(objName) + ",";
+	out += "\"object_class\":" + JsonString(objClass) + ",";
+	out += "\"viewer_kind\":" + JsonString(kind) + ",";
+	out += "\"packages\":[";
+	int pkgCount = GFullyLoadedPackages.Num();
+	if (pkgCount > 50) pkgCount = 50;
+	for (int i = 0; i < pkgCount; i++)
+	{
+		if (i) out += ",";
+		if (GFullyLoadedPackages[i]) out += JsonString(*GFullyLoadedPackages[i]->GetFilename());
+		else out += "\"\"";
+	}
+	out += "],";
+	out += "\"lod_count\":" + std::to_string(lodCount) + ",";
+	out += "\"lod_index\":" + std::to_string(lodIndex) + ",";
+	out += "\"uv_count\":" + std::to_string(uvCount) + ",";
+	out += "\"uv_index\":" + std::to_string(uvIndex) + ",";
+	out += "\"wireframe\":" + JsonBool(wireframe) + ",";
+	out += "\"show_normals\":" + JsonBool(showNormals) + ",";
+	out += "\"show_influences\":" + JsonBool(showInfluences) + ",";
+	out += "\"vertex_colors\":" + JsonBool(vertexColors) + ",";
+	out += "\"material_ids\":" + JsonBool(materialIds) + ",";
+	out += "\"layout_mode\":" + std::to_string(CMeshViewer::LayoutMode) + ",";
+	out += "\"model_spacing\":" + JsonFloat(CMeshViewer::ModelSpacing) + ",";
+	out += "\"appended_mesh_count\":" + std::to_string(CMeshViewer::GetAppendedMeshCount()) + ",";
+	out += "\"skeleton\":{";
+	out += "\"show_skel\":" + std::to_string(skel ? skel->ShowSkel : 0);
+	out += ",\"show_labels\":" + JsonBool(skel ? skel->ShowLabels : false);
+	out += ",\"show_attach\":" + JsonBool(skel ? skel->ShowAttach : false);
+	out += "},";
+	out += "\"animation\":";
+	if (skel)
+	{
+		const CAnimSet* animSet = skel->GetActiveAnimSet();
+		CSkelMeshInstance* inst = skel->GetSkelInst();
+		int count = animSet ? animSet->Sequences.Num() : 0;
+		int selected = skel->AnimIndex;
+		const CAnimSequence* cur = inst ? inst->GetAnim(0) : NULL;
+		std::string setName;
+		if (animSet && animSet->OriginalAnim && animSet->OriginalAnim->Name) setName = animSet->OriginalAnim->Name;
+		std::string selName;
+		if (animSet && selected >= 0 && selected < count && animSet->Sequences[selected]) selName = *animSet->Sequences[selected]->Name;
+		out += "{";
+		out += "\"anim_set_name\":" + JsonString(setName) + ",";
+		out += "\"count\":" + std::to_string(count) + ",";
+		out += "\"names\":[";
+		int nameCount = count > 200 ? 200 : count;
+		for (int i = 0; i < nameCount; i++)
+		{
+			if (i) out += ",";
+			const CAnimSequence* seq = animSet->Sequences[i];
+			out += JsonString(seq ? *seq->Name : "");
+		}
+		out += "],";
+		out += "\"selected_index\":" + std::to_string(selected) + ",";
+		out += "\"selected_name\":" + JsonString(selName) + ",";
+		out += "\"frame\":" + JsonFloat(inst ? inst->GetAnimFrame(0) : 0.0f) + ",";
+		out += "\"num_frames\":" + std::to_string(cur ? cur->NumFrames : 0) + ",";
+		out += "\"rate\":" + JsonFloat(cur ? cur->Rate : 0.0f) + ",";
+		out += "\"playing\":" + JsonBool(inst ? inst->GetAnimRate(0) != 0.0f : false) + ",";
+		out += "\"loop\":" + JsonBool(ViewerUI::GetAnimLoop()) + ",";
+		out += "\"speed\":" + JsonFloat(ViewerUI::GetAnimSpeed());
+		out += "}";
+	}
+	else
+	{
+		out += "null";
+	}
+	out += ",";
+	out += "\"camera\":{";
+	out += "\"yaw\":" + JsonFloat(yaw) + ",";
+	out += "\"pitch\":" + JsonFloat(pitch) + ",";
+	out += "\"roll\":" + JsonFloat(roll) + ",";
+	out += "\"distance\":" + JsonFloat(camDist) + ",";
+	out += "\"fov\":" + JsonFloat(camFov) + ",";
+	out += "\"mode\":" + std::to_string(GCameraMode) + ",";
+	out += "\"target_x\":" + JsonFloat(camTarget.X) + ",";
+	out += "\"target_y\":" + JsonFloat(camTarget.Y) + ",";
+	out += "\"target_z\":" + JsonFloat(camTarget.Z);
+	out += "},";
+	out += "\"lighting\":{";
+	out += "\"mode\":" + std::to_string(GLightingMode) + ",";
+	out += "\"intensity\":" + JsonFloat(GLightIntensity) + ",";
+	out += "\"yaw\":" + JsonFloat(GLightYaw) + ",";
+	out += "\"pitch\":" + JsonFloat(GLightPitch);
+	out += "},";
+	out += "\"ui\":{";
+	out += "\"visible\":" + JsonBool(ViewerUI::IsVisible()) + ",";
+	out += "\"inspector_visible\":" + JsonBool(ViewerUI::IsInspectorVisible()) + ",";
+	out += "\"inspector_tab\":" + std::to_string(ViewerUI::GetActiveInspectorTab()) + ",";
+	out += "\"anim_panel_visible\":" + JsonBool(ViewerUI::IsAnimPanelVisible()) + ",";
+	out += "\"anim_table_expanded\":" + JsonBool(ViewerUI::IsAnimTableExpanded()) + ",";
+	out += "\"anim_filter\":" + JsonString(ViewerUI::GetAnimSearchFilter()) + ",";
+	out += "\"anim_filter_type\":" + std::to_string(ViewerUI::GetAnimFilterType()) + ",";
+	out += "\"fps_hud_visible\":" + JsonBool(ViewerUI::IsFPSCounterVisible());
+	out += "}";
+	out += "}";
+	return out;
+}
+
+static void HandleViewerOp(const std::shared_ptr<AutomationRequest>& req)
+{
+	const std::map<std::string, std::string>& params = req->params;
+	std::string action;
+	if (!GetParamString(params, "action", action) || action.empty())
+	{
+		CompleteError(req, "viewer requires action");
+		return;
+	}
+	auto requireFloat = [&](const char* key, float& out) -> bool
+	{
+		if (!GetParamFloat(params, key, out)) { CompleteError(req, std::string("viewer: missing/invalid numeric field ") + key); return false; }
+		return true;
+	};
+	auto optionalFloat = [&](const char* key, float& out, bool& present) -> bool
+	{
+		present = params.find(key) != params.end();
+		if (!present) return true;
+		if (!GetParamFloat(params, key, out)) { CompleteError(req, std::string("viewer: invalid numeric field ") + key); return false; }
+		return true;
+	};
+	auto requireBool = [&](const char* key, bool& out) -> bool
+	{
+		auto it = params.find(key);
+		if (it == params.end()) { CompleteError(req, std::string("viewer: missing boolean field ") + key); return false; }
+		if (!ParseBoolValue(it->second, out)) { CompleteError(req, std::string("viewer: invalid boolean field ") + key); return false; }
+		return true;
+	};
+	auto parseMode01 = [&](const char* key, const char* name0, const char* name1, int& out) -> bool
+	{
+		auto it = params.find(key);
+		if (it == params.end()) { CompleteError(req, std::string("viewer: missing field ") + key); return false; }
+		std::string v = LowerTrim(it->second);
+		if (v == name0 || v == "0") { out = 0; return true; }
+		if (v == name1 || v == "1") { out = 1; return true; }
+		CompleteError(req, std::string("viewer: invalid value for ") + key);
+		return false;
+	};
+	CObjectViewer* viewer = GApplication.Viewer;
+	CMeshViewer* meshViewer = viewer ? viewer->AsMeshViewer() : NULL;
+	CSkelMeshViewer* skelViewer = viewer ? viewer->AsSkelMeshViewer() : NULL;
+
+	if (action == "next_model" || action == "prev_model")
+	{
+		if (!viewer) { CompleteError(req, "viewer: no model viewer is open"); return; }
+		TRY {
+			GApplication.CycleModel(action == "next_model" ? 1 : -1);
+		} CATCH {
+			GError.Reset();
+			CompleteError(req, "viewer: model cycling failed");
+			return;
+		}
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_set")
+	{
+		float yaw, pitch, roll, dist;
+		bool hasYaw, hasPitch, hasRoll, hasDist;
+		if (!optionalFloat("yaw", yaw, hasYaw)) return;
+		if (!optionalFloat("pitch", pitch, hasPitch)) return;
+		if (!optionalFloat("roll", roll, hasRoll)) return;
+		if (!optionalFloat("distance", dist, hasDist)) return;
+		if (!hasYaw && !hasPitch && !hasRoll && !hasDist)
+		{
+			CompleteError(req, "viewer: camera_set requires at least one of yaw, pitch, roll, distance");
+			return;
+		}
+		float cy, cp, cr;
+		GetCameraRotation(cy, cp, cr);
+		SetCameraAngles(hasYaw ? yaw : cy, hasPitch ? pitch : cp, hasRoll ? roll : cr);
+		if (hasDist) SetCameraDistance(dist);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_orbit")
+	{
+		float yd, pd;
+		if (!requireFloat("yaw_delta", yd) || !requireFloat("pitch_delta", pd)) return;
+		MoveCamera(yd, pd, 0, 0, 0);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_zoom")
+	{
+		float delta;
+		if (!requireFloat("delta", delta)) return;
+		MoveCamera(0, 0, delta, 0, 0);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_pan")
+	{
+		float dx, dy;
+		if (!requireFloat("dx", dx) || !requireFloat("dy", dy)) return;
+		MoveCamera(0, 0, 0, dx, dy);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_focus")
+	{
+		FocusCameraOnPoint(GApplication.GetTrackedObjectOrigin());
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_reset")
+	{
+		ResetView();
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_set_mode")
+	{
+		int mode = 0;
+		if (!parseMode01("mode", "free", "orbit", mode)) return;
+		SetCameraMode(mode);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "camera_set_fov")
+	{
+		float fov;
+		if (!requireFloat("fov", fov)) return;
+		if (fov < 10.0f || fov > 120.0f) { CompleteError(req, "viewer: fov out of range (10..120)"); return; }
+		SetCameraFOV(fov);
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "light_set")
+	{
+		bool any = false;
+		auto mit = params.find("mode");
+		if (mit != params.end())
+		{
+			std::string v = LowerTrim(mit->second);
+			if (v == "unlit" || v == "0") GLightingMode = LIGHTING_UNLIT;
+			else if (v == "studio" || v == "1") GLightingMode = LIGHTING_STUDIO;
+			else if (v == "sunlight" || v == "2") GLightingMode = LIGHTING_SUNLIGHT;
+			else if (v == "headlamp" || v == "3") GLightingMode = LIGHTING_HEADLAMP;
+			else { CompleteError(req, "viewer: invalid lighting mode"); return; }
+			any = true;
+		}
+		float val; bool present;
+		if (!optionalFloat("intensity", val, present)) return;
+		if (present) { GLightIntensity = val < 0 ? 0 : (val > 3 ? 3 : val); any = true; }
+		if (!optionalFloat("yaw", val, present)) return;
+		if (present) { GLightYaw = val; any = true; }
+		if (!optionalFloat("pitch", val, present)) return;
+		if (present) { GLightPitch = val < -85 ? -85 : (val > 85 ? 85 : val); any = true; }
+		if (!any) { CompleteError(req, "viewer: light_set requires at least one of mode, intensity, yaw, pitch"); return; }
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "light_reset")
+	{
+		GLightingMode = LIGHTING_UNLIT;
+		GLightIntensity = 1.0f;
+		GLightYaw = 45.0f;
+		GLightPitch = 35.0f;
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "set_wireframe" || action == "toggle_wireframe" || action == "toggle_normals" ||
+		action == "toggle_vertex_colors" || action == "toggle_material_ids" || action == "toggle_bone_labels" ||
+		action == "toggle_sockets" || action == "cycle_skeleton" || action == "set_skeleton" ||
+		action == "toggle_influences" || action == "cycle_lod" || action == "set_lod" ||
+		action == "cycle_uv" || action == "set_uv" || action == "set_mesh_layout")
+	{
+		if (!meshViewer) { CompleteError(req, "viewer: no mesh viewer is open"); return; }
+		if (action == "set_wireframe")
+		{
+			bool v; if (!requireBool("value", v)) return;
+			meshViewer->Wireframe = v;
+		}
+		else if (action == "toggle_wireframe") meshViewer->Wireframe = !meshViewer->Wireframe;
+		else if (action == "toggle_normals") meshViewer->DrawFlags ^= DF_SHOW_NORMALS;
+		else if (action == "toggle_vertex_colors")
+		{
+			if (!meshViewer->Inst) { CompleteError(req, "viewer: no mesh instance"); return; }
+			meshViewer->Inst->bVertexColors = !meshViewer->Inst->bVertexColors;
+		}
+		else if (action == "toggle_material_ids")
+		{
+			if (!meshViewer->Inst) { CompleteError(req, "viewer: no mesh instance"); return; }
+			meshViewer->Inst->bColorMaterials = !meshViewer->Inst->bColorMaterials;
+		}
+		else if (action == "toggle_bone_labels")
+		{
+			if (!skelViewer) { CompleteError(req, "viewer: no skeletal mesh viewer"); return; }
+			skelViewer->ShowLabels = !skelViewer->ShowLabels;
+		}
+		else if (action == "toggle_sockets")
+		{
+			if (!skelViewer) { CompleteError(req, "viewer: no skeletal mesh viewer"); return; }
+			skelViewer->ShowAttach = !skelViewer->ShowAttach;
+		}
+		else if (action == "cycle_skeleton")
+		{
+			if (!skelViewer) { CompleteError(req, "viewer: no skeletal mesh viewer"); return; }
+			skelViewer->ShowSkel = (skelViewer->ShowSkel + 1) % 3;
+		}
+		else if (action == "set_skeleton")
+		{
+			if (!skelViewer) { CompleteError(req, "viewer: no skeletal mesh viewer"); return; }
+			auto it = params.find("mode");
+			if (it == params.end()) { CompleteError(req, "viewer: missing field mode"); return; }
+			std::string v = LowerTrim(it->second);
+			int mode = -1;
+			if (v == "mesh" || v == "0") mode = 0;
+			else if (v == "mesh_skel" || v == "1") mode = 1;
+			else if (v == "skel" || v == "2") mode = 2;
+			else { CompleteError(req, "viewer: invalid skeleton mode"); return; }
+			skelViewer->ShowSkel = mode;
+		}
+		else if (action == "toggle_influences") meshViewer->DrawFlags ^= DF_SHOW_INFLUENCES;
+		else if (action == "cycle_lod")
+		{
+			int count = skelViewer ? GetSkelLodCount(skelViewer) : (meshViewer->AsStatMeshViewer() ? GetStatLodCount(meshViewer->AsStatMeshViewer()) : 0);
+			if (count <= 0) { CompleteError(req, "viewer: no LODs available"); return; }
+			int next = (GetMeshLodIndex(meshViewer) + 1) % count;
+			SetMeshLodIndex(meshViewer, next);
+		}
+		else if (action == "set_lod")
+		{
+			int index;
+			if (!GetParamIntChecked(params, "index", index)) { CompleteError(req, "viewer: missing/invalid index"); return; }
+			if (!SetMeshLodIndex(meshViewer, index)) { CompleteError(req, "viewer: LOD index out of range"); return; }
+		}
+		else if (action == "cycle_uv")
+		{
+			int lod = GetMeshLodIndex(meshViewer);
+			int count = GetMeshUvCount(meshViewer, lod);
+			if (count <= 0) { CompleteError(req, "viewer: no UV channels available"); return; }
+			int next = (GetMeshUvIndex(meshViewer) + 1) % count;
+			SetMeshUvIndex(meshViewer, next);
+		}
+		else if (action == "set_uv")
+		{
+			int index;
+			if (!GetParamIntChecked(params, "index", index)) { CompleteError(req, "viewer: missing/invalid index"); return; }
+			if (!SetMeshUvIndex(meshViewer, index)) { CompleteError(req, "viewer: UV index out of range"); return; }
+		}
+		else if (action == "set_mesh_layout")
+		{
+			int mode = 0;
+			if (!parseMode01("mode", "multipart", "side_by_side", mode)) return;
+			float spacing = 0; bool hasSpacing;
+			if (!optionalFloat("spacing", spacing, hasSpacing)) return;
+			CMeshViewer::LayoutMode = mode;
+			if (hasSpacing) { if (spacing < 20) spacing = 20; if (spacing > 500) spacing = 500; CMeshViewer::ModelSpacing = spacing; }
+			CMeshViewer::UpdateAppendedMeshTransforms();
+		}
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "anim_select" || action == "anim_play" || action == "anim_pause" || action == "anim_toggle" ||
+		action == "anim_set_frame" || action == "anim_step" || action == "anim_set_speed" || action == "anim_set_loop" ||
+		action == "anim_cycle" || action == "anim_export")
+	{
+		if (!skelViewer) { CompleteError(req, "viewer: no skeletal mesh viewer"); return; }
+		const CAnimSet* animSet = skelViewer->GetActiveAnimSet();
+		CSkelMeshInstance* inst = skelViewer->GetSkelInst();
+		int animCount = animSet ? animSet->Sequences.Num() : 0;
+		if (action == "anim_select")
+		{
+			int index = -1;
+			auto iit = params.find("index");
+			auto nit = params.find("name");
+			if (iit == params.end() && nit == params.end())
+			{
+				CompleteError(req, "viewer: anim_select requires index or name");
+				return;
+			}
+			if (iit != params.end())
+			{
+				if (!GetParamIntChecked(params, "index", index)) { CompleteError(req, "viewer: invalid index"); return; }
+			}
+			else
+			{
+				if (!animSet) { CompleteError(req, "viewer: no animations loaded"); return; }
+				for (int i = 0; i < animCount; i++)
+				{
+					const CAnimSequence* seq = animSet->Sequences[i];
+					if (seq && !stricmp(*seq->Name, nit->second.c_str())) { index = i; break; }
+				}
+			}
+			if (index < 0 || index >= animCount || !animSet)
+			{
+				CompleteError(req, "viewer: animation not found");
+				return;
+			}
+			skelViewer->SelectAnim(index);
+			if (ViewerUI::IsAnimPlaying()) skelViewer->PlayCurrentAnim(ViewerUI::GetAnimLoop(), ViewerUI::GetAnimSpeed());
+			CompleteOk(req, std::string("{\"ok\":true,\"index\":") + std::to_string(index) + "}");
+			return;
+		}
+		if (action == "anim_play")
+		{
+			bool loop = ViewerUI::GetAnimLoop();
+			float speed = ViewerUI::GetAnimSpeed();
+			auto lit = params.find("loop");
+			if (lit != params.end() && !ParseBoolValue(lit->second, loop)) { CompleteError(req, "viewer: invalid loop"); return; }
+			bool hasSpeed;
+			if (!optionalFloat("speed", speed, hasSpeed)) return;
+			if (hasSpeed && speed <= 0) { CompleteError(req, "viewer: invalid speed"); return; }
+			if (animCount <= 0) { CompleteError(req, "viewer: no animations loaded"); return; }
+			if (skelViewer->AnimIndex < 0) skelViewer->SelectAnim(0);
+			ViewerUI::PlayAnimation(loop, speed);
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_pause") { ViewerUI::PauseAnimation(); CompleteOk(req, "{\"ok\":true}"); return; }
+		if (action == "anim_toggle")
+		{
+			if (ViewerUI::IsAnimPlaying()) ViewerUI::PauseAnimation();
+			else ViewerUI::PlayAnimation(ViewerUI::GetAnimLoop(), ViewerUI::GetAnimSpeed());
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_set_frame")
+		{
+			float frame;
+			if (!requireFloat("frame", frame)) return;
+			const CAnimSequence* seq = inst ? inst->GetAnim(0) : NULL;
+			float maxFrame = (seq && seq->NumFrames > 0) ? (float)(seq->NumFrames - 1) : 0.0f;
+			if (frame < 0) frame = 0;
+			if (frame > maxFrame) frame = maxFrame;
+			ViewerUI::StopPlayback();
+			skelViewer->SetAnimFrame(frame);
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_step")
+		{
+			float delta;
+			if (!requireFloat("delta", delta)) return;
+			ViewerUI::ScrubAnim(delta);
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_set_speed")
+		{
+			float speed;
+			if (!requireFloat("speed", speed)) return;
+			if (speed <= 0) { CompleteError(req, "viewer: speed must be > 0"); return; }
+			ViewerUI::SetAnimSpeed(speed);
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_set_loop")
+		{
+			bool v; if (!requireBool("value", v)) return;
+			ViewerUI::SetAnimLoop(v);
+			if (ViewerUI::IsAnimPlaying()) skelViewer->PlayCurrentAnim(v, ViewerUI::GetAnimSpeed());
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_cycle")
+		{
+			float delta;
+			if (!requireFloat("delta", delta)) return;
+			ViewerUI::CycleAnim((int)delta);
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+		if (action == "anim_export")
+		{
+			int index;
+			if (!GetParamIntChecked(params, "index", index)) { CompleteError(req, "viewer: missing/invalid index"); return; }
+			if (index < 0 || index >= animCount) { CompleteError(req, "viewer: animation index out of range"); return; }
+			TRY { skelViewer->ExportAnimation(index); } CATCH { GError.Reset(); CompleteError(req, "viewer: animation export failed"); return; }
+			CompleteOk(req, "{\"ok\":true}");
+			return;
+		}
+	}
+	if (action == "viewer_ui_set_visible" || action == "inspector_set_visible" || action == "inspector_set_tab" ||
+		action == "anim_panel_set_visible" || action == "anim_panel_set_expanded" || action == "anim_filter_set" ||
+		action == "anim_filter_type_set" || action == "fps_hud_set")
+	{
+		if (action == "viewer_ui_set_visible") { bool v; if (!requireBool("value", v)) return; ViewerUI::SetVisible(v); }
+		else if (action == "inspector_set_visible") { bool v; if (!requireBool("value", v)) return; ViewerUI::SetInspectorVisible(v); }
+		else if (action == "anim_panel_set_visible") { bool v; if (!requireBool("value", v)) return; ViewerUI::SetAnimPanelVisible(v); }
+		else if (action == "anim_panel_set_expanded") { bool v; if (!requireBool("value", v)) return; ViewerUI::SetAnimTableExpanded(v); }
+		else if (action == "fps_hud_set") { bool v; if (!requireBool("value", v)) return; ViewerUI::SetFPSCounterVisible(v); }
+		else if (action == "inspector_set_tab")
+		{
+			auto it = params.find("tab");
+			if (it == params.end()) { CompleteError(req, "viewer: missing field tab"); return; }
+			std::string v = LowerTrim(it->second);
+			int tab = -1;
+			if (v == "view" || v == "0") tab = 0;
+			else if (v == "mesh" || v == "1") tab = 1;
+			else if (v == "shading" || v == "2") tab = 2;
+			else if (v == "materials" || v == "3") tab = 3;
+			else if (v == "stats" || v == "4") tab = 4;
+			else if (v == "weapons" || v == "5") tab = 5;
+			else { CompleteError(req, "viewer: invalid inspector tab"); return; }
+			ViewerUI::SetActiveInspectorTab(tab);
+		}
+		else if (action == "anim_filter_set")
+		{
+			auto it = params.find("text");
+			if (it == params.end()) { CompleteError(req, "viewer: missing field text"); return; }
+			ViewerUI::SetAnimSearchFilter(it->second.c_str());
+		}
+		else if (action == "anim_filter_type_set")
+		{
+			int type;
+			if (!GetParamIntChecked(params, "type", type) || type < 0 || type > 2) { CompleteError(req, "viewer: invalid filter type"); return; }
+			ViewerUI::SetAnimFilterType(type);
+		}
+		CompleteOk(req, "{\"ok\":true}");
+		return;
+	}
+	if (action == "export")
+	{
+		if (!viewer) { CompleteError(req, "viewer: no model viewer is open"); return; }
+		std::string format, outDir;
+		if (!GetParamString(params, "format", format) || format.empty()) { CompleteError(req, "viewer: export requires format"); return; }
+		GetParamString(params, "out_dir", outDir);
+		FString err;
+		bool ok = UIMenuBar::ExportViewedModelAuto(viewer, format.c_str(), outDir.empty() ? NULL : outDir.c_str(), err);
+		if (!ok) { CompleteError(req, *err ? *err : "export failed"); return; }
+		std::string objName = (viewer->Object && viewer->Object->Name) ? viewer->Object->Name : "";
+		CompleteOk(req, "{\"exported\":true,\"format\":" + JsonString(format) + ",\"object\":" + JsonString(objName) + "}");
+		return;
+	}
+	CompleteError(req, "unknown viewer action: " + action);
+}
+
 static std::string BuildStateJson()
 {
 	std::string mode = gScreens.empty() ? "idle" : gScreens.back();
@@ -1492,6 +2200,7 @@ static std::string BuildStateJson()
 	out += "},";
 	out += "\"startup\":" + BuildStartupJson(UIStartupDialog::GetActive()) + ",";
 	out += "\"package_browser\":" + BuildPackageBrowserJson(UIPackageDialog::GetActive()) + ",";
+	out += "\"viewer\":" + BuildViewerJson() + ",";
 	out += "\"modals\":{";
 	out += "\"about\":" + JsonBool(UIModals::IsAboutOpen());
 	out += ",\"error\":" + JsonBool(UIModals::IsErrorOpen());
@@ -1525,6 +2234,7 @@ static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 	if (req->op == "open_package_browser") { HandleOpenPackageBrowserRequest(req); return; }
 	if (req->op == "startup") { HandleStartupOp(req); return; }
 	if (req->op == "package_browser") { HandlePackageBrowserOp(req); return; }
+	if (req->op == "viewer") { HandleViewerOp(req); return; }
 	if (req->op == "state")
 	{
 		CompleteOk(req, BuildStateJson());
