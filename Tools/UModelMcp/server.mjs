@@ -373,6 +373,363 @@ async function handleScreenshot(args) {
   };
 }
 
+function fail(message) {
+  throw new Error(message);
+}
+
+function checkAllowed(args, allowed, toolName) {
+  const extra = Object.keys(args).filter((key) => key !== 'action' && !allowed.includes(key));
+  if (extra.length) fail(`Unknown field(s) for ${toolName}: ${extra.join(', ')}`);
+}
+
+function numberArg(args, key, { required = false, integer = false, min = -Infinity, max = Infinity } = {}) {
+  const value = args[key];
+  if (value === undefined) {
+    if (required) fail(`Missing required number field: ${key}`);
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) fail(`Field ${key} must be a finite number`);
+  if (integer && !Number.isInteger(value)) fail(`Field ${key} must be an integer`);
+  if (value < min || value > max) fail(`Field ${key} out of range (${min}..${max})`);
+  return value;
+}
+
+function stringArg(args, key, { required = false, nonEmpty = false, enumValues = null } = {}) {
+  const value = args[key];
+  if (value === undefined) {
+    if (required) fail(`Missing required string field: ${key}`);
+    return undefined;
+  }
+  if (typeof value !== 'string') fail(`Field ${key} must be a string`);
+  if (nonEmpty && value.length === 0) fail(`Field ${key} must not be empty`);
+  if (enumValues && !enumValues.includes(value)) fail(`Field ${key} must be one of: ${enumValues.join(', ')}`);
+  return value;
+}
+
+function boolArg(args, key, { required = false } = {}) {
+  const value = args[key];
+  if (value === undefined) {
+    if (required) fail(`Missing required boolean field: ${key}`);
+    return undefined;
+  }
+  if (typeof value !== 'boolean') fail(`Field ${key} must be a boolean`);
+  return value ? '1' : '0';
+}
+
+function modsArg(args, key) {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    fail(`Field ${key} must be an array of strings`);
+  }
+  return value.join(',');
+}
+
+const BUTTONS = ['left', 'right', 'middle'];
+const FORMATS = ['psk', 'md5', 'gltf', 'uemodel'];
+const TEXTURE_FORMATS = ['tga', 'tga_uncomp', 'png'];
+const INSPECTOR_TABS = ['view', 'mesh', 'shading', 'materials', 'stats', 'weapons'];
+
+function stringOrNumberArg(args, key, { required = false } = {}) {
+  const value = args[key];
+  if (value === undefined) {
+    if (required) fail(`Missing required field: ${key}`);
+    return undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) fail(`Field ${key} must be a finite number or string`);
+    return String(value);
+  }
+  if (typeof value === 'string') return value;
+  fail(`Field ${key} must be a string or number`);
+}
+
+function enumOrIntArg(args, key, names, min, max, { required = false } = {}) {
+  const value = args[key];
+  if (value === undefined) {
+    if (required) fail(`Missing required field: ${key}`);
+    return undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < min || value > max) fail(`Field ${key} integer out of range (${min}..${max})`);
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    if (!names.includes(value)) fail(`Field ${key} must be one of: ${names.join(', ')}`);
+    return value;
+  }
+  fail(`Field ${key} must be a string or integer`);
+}
+
+async function callRpc(op, params, options) {
+  const { client } = requireClient();
+  return await client.rpc(op, params, options);
+}
+
+function fieldSpec(kind, options = {}) {
+  return { kind, ...options };
+}
+
+function validateFields(args, fields, toolName) {
+  const allowed = Object.keys(fields);
+  checkAllowed(args, allowed, toolName);
+  const params = {};
+  for (const [key, spec] of Object.entries(fields)) {
+    const opts = { required: Boolean(spec.required), integer: Boolean(spec.integer), min: spec.min, max: spec.max, nonEmpty: Boolean(spec.nonEmpty), enumValues: spec.enumValues };
+    let value;
+    switch (spec.kind) {
+      case 'number': value = numberArg(args, key, opts); break;
+      case 'string': value = stringArg(args, key, opts); break;
+      case 'bool': value = boolArg(args, key, opts); break;
+      case 'mods': value = modsArg(args, key); break;
+      case 'stringOrNumber': value = stringOrNumberArg(args, key, opts); break;
+      case 'enumOrInt': value = enumOrIntArg(args, key, spec.names, spec.min, spec.max, opts); break;
+      default: fail(`Internal error: unknown field kind ${spec.kind}`);
+    }
+    if (value !== undefined) params[key] = value;
+  }
+  return params;
+}
+
+async function handleMouseMove(args) {
+  const params = validateFields(args, {
+    x: fieldSpec('number', { required: true }),
+    y: fieldSpec('number', { required: true }),
+  }, 'mouse_move');
+  return jsonText(await callRpc('mouse_move', params));
+}
+
+async function handleClick(args) {
+  const params = validateFields(args, {
+    x: fieldSpec('number', { required: true }),
+    y: fieldSpec('number', { required: true }),
+    button: fieldSpec('string', { enumValues: BUTTONS }),
+    clicks: fieldSpec('number', { integer: true, min: 1, max: 3 }),
+    mods: fieldSpec('mods'),
+  }, 'click');
+  params.button = params.button ?? 'left';
+  params.clicks = params.clicks ?? 1;
+  return jsonText(await callRpc('click', params));
+}
+
+async function handleDrag(args) {
+  const params = validateFields(args, {
+    x1: fieldSpec('number', { required: true }),
+    y1: fieldSpec('number', { required: true }),
+    x2: fieldSpec('number', { required: true }),
+    y2: fieldSpec('number', { required: true }),
+    button: fieldSpec('string', { enumValues: BUTTONS }),
+    steps: fieldSpec('number', { integer: true, min: 1, max: 200 }),
+    mods: fieldSpec('mods'),
+  }, 'drag');
+  params.button = params.button ?? 'left';
+  params.steps = params.steps ?? 8;
+  return jsonText(await callRpc('drag', params));
+}
+
+async function handleScroll(args) {
+  const params = validateFields(args, {
+    x: fieldSpec('number', { required: true }),
+    y: fieldSpec('number', { required: true }),
+    dy: fieldSpec('number', { required: true }),
+    dx: fieldSpec('number'),
+  }, 'scroll');
+  params.dx = params.dx ?? 0;
+  return jsonText(await callRpc('scroll', params));
+}
+
+async function handleTypeText(args) {
+  const params = validateFields(args, {
+    text: fieldSpec('string', { required: true }),
+  }, 'type_text');
+  return jsonText(await callRpc('type_text', params));
+}
+
+async function handleKey(args) {
+  const params = validateFields(args, {
+    combo: fieldSpec('string', { required: true, nonEmpty: true }),
+  }, 'key');
+  return jsonText(await callRpc('key', params));
+}
+
+async function handleAppKey(args) {
+  const params = validateFields(args, {
+    combo: fieldSpec('string', { required: true, nonEmpty: true }),
+  }, 'app_key');
+  return jsonText(await callRpc('app_key', params));
+}
+
+const STARTUP_FLAG_FIELDS = ['override', 'skeletal', 'animation', 'static', 'vert', 'texture', 'morph', 'lightmap', 'sound', 'scaleform', 'facefx'];
+
+async function handleStartup(args) {
+  const action = stringArg(args, 'action', { required: true, enumValues: ['set', 'confirm', 'cancel'] });
+  if (action !== 'set') {
+    checkAllowed(args, [], 'startup');
+    return jsonText(await callRpc('startup', { action }));
+  }
+  const fields = {
+    path: fieldSpec('string'),
+    game_tag: fieldSpec('string', { nonEmpty: true }),
+    aes_url: fieldSpec('string'),
+    platform: fieldSpec('stringOrNumber'),
+    compression: fieldSpec('stringOrNumber'),
+  };
+  for (const flag of STARTUP_FLAG_FIELDS) fields[flag] = fieldSpec('bool');
+  const params = validateFields(args, fields, 'startup');
+  params.action = action;
+  return jsonText(await callRpc('startup', params));
+}
+
+const PACKAGE_BROWSER_FIELDS = {
+  open_browser: { append: fieldSpec('bool') },
+  open: {},
+  append: {},
+  export: {},
+  cancel: {},
+  set_filter: { text: fieldSpec('string', { required: true }) },
+  set_folder_filter: { text: fieldSpec('string', { required: true }) },
+  select_folder: { path: fieldSpec('string', { required: true }) },
+  select_package: { name: fieldSpec('string', { required: true, nonEmpty: true }) },
+  add_selection: { name: fieldSpec('string', { required: true, nonEmpty: true }) },
+  clear_selection: {},
+  select_all: {},
+  set_flat_view: { value: fieldSpec('bool', { required: true }) },
+  set_include_subfolders: { value: fieldSpec('bool', { required: true }) },
+  set_sort: { column: fieldSpec('number', { required: true, integer: true, min: 0, max: 5 }), ascending: fieldSpec('bool', { required: true }) },
+  scan: { force: fieldSpec('bool') },
+  cancel_scan: {},
+};
+
+async function handlePackageBrowser(args) {
+  const action = stringArg(args, 'action', { required: true, enumValues: Object.keys(PACKAGE_BROWSER_FIELDS) });
+  const fields = PACKAGE_BROWSER_FIELDS[action];
+  if (action === 'open_browser') {
+    const params = validateFields(args, fields, 'package_browser');
+    return jsonText(await callRpc('open_package_browser', params));
+  }
+  const params = validateFields(args, fields, 'package_browser');
+  params.action = action;
+  return jsonText(await callRpc('package_browser', params));
+}
+
+const VIEWER_ACTIONS = {
+  next_model: {},
+  prev_model: {},
+  camera_set: { yaw: fieldSpec('number'), pitch: fieldSpec('number'), roll: fieldSpec('number'), distance: fieldSpec('number') },
+  camera_orbit: { yaw_delta: fieldSpec('number', { required: true }), pitch_delta: fieldSpec('number', { required: true }) },
+  camera_zoom: { delta: fieldSpec('number', { required: true }) },
+  camera_pan: { dx: fieldSpec('number', { required: true }), dy: fieldSpec('number', { required: true }) },
+  camera_focus: {},
+  camera_reset: {},
+  camera_set_mode: { mode: fieldSpec('enumOrInt', { required: true, names: ['free', 'orbit'], min: 0, max: 1 }) },
+  camera_set_fov: { fov: fieldSpec('number', { required: true, min: 10, max: 120 }) },
+  light_set: { mode: fieldSpec('enumOrInt', { names: ['unlit', 'studio', 'sunlight', 'headlamp'], min: 0, max: 3 }), intensity: fieldSpec('number', { min: 0, max: 3 }), yaw: fieldSpec('number', { min: 0, max: 360 }), pitch: fieldSpec('number', { min: -85, max: 85 }) },
+  light_reset: {},
+  set_wireframe: { value: fieldSpec('bool', { required: true }) },
+  toggle_wireframe: {},
+  toggle_normals: {},
+  toggle_vertex_colors: {},
+  toggle_material_ids: {},
+  toggle_bone_labels: {},
+  toggle_sockets: {},
+  cycle_skeleton: {},
+  set_skeleton: { mode: fieldSpec('enumOrInt', { required: true, names: ['mesh', 'mesh_skel', 'skel'], min: 0, max: 2 }) },
+  toggle_influences: {},
+  cycle_lod: {},
+  set_lod: { index: fieldSpec('number', { required: true, integer: true, min: 0 }) },
+  cycle_uv: {},
+  set_uv: { index: fieldSpec('number', { required: true, integer: true, min: 0 }) },
+  set_mesh_layout: { mode: fieldSpec('enumOrInt', { required: true, names: ['multipart', 'side_by_side'], min: 0, max: 1 }), spacing: fieldSpec('number', { min: 20, max: 500 }) },
+  anim_select: { index: fieldSpec('number', { integer: true, min: 0 }), name: fieldSpec('string', { nonEmpty: true }) },
+  anim_play: { loop: fieldSpec('bool'), speed: fieldSpec('number', { min: 0.01, max: 10 }) },
+  anim_pause: {},
+  anim_toggle: {},
+  anim_set_frame: { frame: fieldSpec('number', { required: true, min: 0 }) },
+  anim_step: { delta: fieldSpec('number', { required: true }) },
+  anim_set_speed: { speed: fieldSpec('number', { required: true, min: 0.01, max: 10 }) },
+  anim_set_loop: { value: fieldSpec('bool', { required: true }) },
+  anim_cycle: { delta: fieldSpec('number', { required: true }) },
+  anim_export: { index: fieldSpec('number', { required: true, integer: true, min: 0 }) },
+  viewer_ui_set_visible: { value: fieldSpec('bool', { required: true }) },
+  inspector_set_visible: { value: fieldSpec('bool', { required: true }) },
+  inspector_set_tab: { tab: fieldSpec('enumOrInt', { required: true, names: INSPECTOR_TABS, min: 0, max: 5 }) },
+  anim_panel_set_visible: { value: fieldSpec('bool', { required: true }) },
+  anim_panel_set_expanded: { value: fieldSpec('bool', { required: true }) },
+  anim_filter_set: { text: fieldSpec('string', { required: true }) },
+  anim_filter_type_set: { type: fieldSpec('number', { required: true, integer: true, min: 0, max: 2 }) },
+  fps_hud_set: { value: fieldSpec('bool', { required: true }) },
+  export: { format: fieldSpec('string', { required: true, enumValues: FORMATS }), out_dir: fieldSpec('string') },
+};
+
+async function handleViewer(args) {
+  const action = stringArg(args, 'action', { required: true, enumValues: Object.keys(VIEWER_ACTIONS) });
+  const fields = VIEWER_ACTIONS[action];
+  const params = validateFields(args, fields, 'viewer');
+  params.action = action;
+  if (action === 'camera_set' && Object.keys(params).length === 1) {
+    fail('viewer camera_set requires at least one of yaw, pitch, roll, distance');
+  }
+  if (action === 'light_set' && Object.keys(params).length === 1) {
+    fail('viewer light_set requires at least one of mode, intensity, yaw, pitch');
+  }
+  if (action === 'anim_select' && params.index === undefined && params.name === undefined) {
+    fail('viewer anim_select requires index or name');
+  }
+  const options = action === 'export' ? { timeoutMs: 180000 } : undefined;
+  return jsonText(await callRpc('viewer', params, options));
+}
+
+const SETTINGS_FIELDS = {
+  export_path: fieldSpec('string'),
+  dds: fieldSpec('bool'),
+  skel_format: fieldSpec('enumOrInt', { names: FORMATS, min: 0, max: 3 }),
+  static_format: fieldSpec('enumOrInt', { names: FORMATS, min: 0, max: 3 }),
+  texture_format: fieldSpec('enumOrInt', { names: TEXTURE_FORMATS, min: 0, max: 2 }),
+  mesh_lods: fieldSpec('bool'),
+  uncooked: fieldSpec('bool'),
+  groups: fieldSpec('bool'),
+  no_overwrite: fieldSpec('bool'),
+  materials: fieldSpec('bool'),
+  mesh_only: fieldSpec('bool'),
+  compress_uemodel: fieldSpec('bool'),
+  save_path: fieldSpec('string'),
+  keep_structure: fieldSpec('bool'),
+};
+
+async function handleSettings(args) {
+  const action = stringArg(args, 'action', { required: true, enumValues: ['open', 'set', 'confirm', 'cancel'] });
+  if (action === 'open') {
+    checkAllowed(args, [], 'settings');
+    return jsonText(await callRpc('open_settings', {}));
+  }
+  if (action === 'set') {
+    const params = validateFields(args, SETTINGS_FIELDS, 'settings');
+    params.action = action;
+    return jsonText(await callRpc('settings', params));
+  }
+  checkAllowed(args, [], 'settings');
+  return jsonText(await callRpc('settings', { action }));
+}
+
+function extraToolDefs() {
+  const num = (description) => ({ type: 'number', description });
+  const str = (description) => ({ type: 'string', description });
+  const bool = (description) => ({ type: 'boolean', description });
+  return [
+    { name: 'mouse_move', description: 'Move the synthetic ImGui pointer (never moves the real OS mouse).', inputSchema: { type: 'object', properties: { x: num('Window logical X'), y: num('Window logical Y') }, required: ['x', 'y'], additionalProperties: false } },
+    { name: 'click', description: 'Click an ImGui control using synthetic ImGui events; does not move the real mouse or focus the window.', inputSchema: { type: 'object', properties: { x: num('Logical X'), y: num('Logical Y'), button: { type: 'string', enum: BUTTONS }, clicks: { type: 'integer', minimum: 1, maximum: 3 }, mods: { type: 'array', items: { type: 'string' } } }, required: ['x', 'y'], additionalProperties: false } },
+    { name: 'drag', description: 'Drag the synthetic ImGui pointer across frames (no OS mouse capture).', inputSchema: { type: 'object', properties: { x1: num('Start X'), y1: num('Start Y'), x2: num('End X'), y2: num('End Y'), button: { type: 'string', enum: BUTTONS }, steps: { type: 'integer', minimum: 1, maximum: 200 }, mods: { type: 'array', items: { type: 'string' } } }, required: ['x1', 'y1', 'x2', 'y2'], additionalProperties: false } },
+    { name: 'scroll', description: 'Send a mouse wheel event at a logical position.', inputSchema: { type: 'object', properties: { x: num('Logical X'), y: num('Logical Y'), dy: num('Wheel delta Y'), dx: num('Wheel delta X') }, required: ['x', 'y', 'dy'], additionalProperties: false } },
+    { name: 'type_text', description: 'Type UTF-8 text into the focused ImGui text field.', inputSchema: { type: 'object', properties: { text: str('Text to type') }, required: ['text'], additionalProperties: false } },
+    { name: 'key', description: 'Send a synthetic ImGui key/combo such as enter, escape, tab, ctrl+a (does not use OS keyboard input).', inputSchema: { type: 'object', properties: { combo: str('Key combo') }, required: ['combo'], additionalProperties: false } },
+    { name: 'app_key', description: 'Invoke an application/viewer shortcut (e.g. w, n, f, r, ctrl+l) through the app key handler without OS input.', inputSchema: { type: 'object', properties: { combo: str('Shortcut combo') }, required: ['combo'], additionalProperties: false } },
+    { name: 'startup', description: 'Read/modify the Startup Options dialog (action set|confirm|cancel).', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['set', 'confirm', 'cancel'] }, path: str('Game installation path'), game_tag: str('Game tag (e.g. sp)'), aes_url: str('AES key JSON URL or local file'), override: bool('Override auto-detected game'), skeletal: bool('Use skeletal meshes'), animation: bool('Use animations'), static: bool('Use static meshes'), vert: bool('Use vertex meshes'), texture: bool('Use textures'), morph: bool('Use morph targets'), lightmap: bool('Use lightmap textures'), sound: bool('Use sound'), scaleform: bool('Use ScaleForm'), facefx: bool('Use FaceFX'), platform: { type: ['string', 'number'] }, compression: { type: ['string', 'number'] } }, required: ['action'], additionalProperties: false } },
+    { name: 'package_browser', description: 'Inspect or drive the Package Browser dialog (open_browser|open|append|export|cancel|set_filter|set_folder_filter|select_folder|select_package|add_selection|clear_selection|select_all|set_flat_view|set_include_subfolders|set_sort|scan|cancel_scan).', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: Object.keys(PACKAGE_BROWSER_FIELDS) }, append: bool('Append mode for open_browser'), text: str('Filter text'), path: str('Folder path'), name: str('Package name or path fragment'), value: bool('Boolean value'), column: { type: 'integer', minimum: 0, maximum: 5 }, ascending: bool('Sort ascending'), force: bool('Force rescan') }, required: ['action'], additionalProperties: false } },
+    { name: 'viewer', description: 'Drive the 3D viewer: model navigation, camera, lighting, display toggles, animations, ViewerUI panels and export (action enum).', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: Object.keys(VIEWER_ACTIONS) }, yaw: num('Yaw'), pitch: num('Pitch'), roll: num('Roll'), distance: num('Camera distance'), yaw_delta: num('Yaw delta'), pitch_delta: num('Pitch delta'), delta: num('Delta'), dx: num('Pan X'), dy: num('Pan Y'), mode: { type: ['string', 'number'] }, fov: num('Field of view'), intensity: num('Light intensity'), value: bool('Boolean value'), index: { type: 'integer', minimum: 0 }, name: str('Animation name'), loop: bool('Loop animation'), speed: num('Animation speed'), frame: num('Animation frame'), tab: { type: ['string', 'number'] }, text: str('Animation filter text'), type: { type: 'integer', minimum: 0, maximum: 2 }, format: { type: 'string', enum: FORMATS }, out_dir: str('Export directory'), spacing: num('Model spacing') }, required: ['action'], additionalProperties: false } },
+    { name: 'settings', description: 'Drive the Options dialog (open|set|confirm|cancel); supports export/save fields.', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['open', 'set', 'confirm', 'cancel'] }, export_path: str('Export directory'), dds: bool('Export DDS textures'), skel_format: { type: ['string', 'number'] }, static_format: { type: ['string', 'number'] }, texture_format: { type: ['string', 'number'] }, mesh_lods: bool('Export all LODs'), uncooked: bool('Save uncooked'), groups: bool('Save groups'), no_overwrite: bool('Do not overwrite files'), materials: bool('Export materials'), mesh_only: bool('Mesh only'), compress_uemodel: bool('Compress UEModel'), save_path: str('Save directory'), keep_structure: bool('Keep directory structure') }, required: ['action'], additionalProperties: false } },
+  ];
+}
+
 const handlers = {
   app_launch: handleAppLaunch,
   app_quit: handleAppQuit,
@@ -381,10 +738,21 @@ const handlers = {
   get_logs: handleGetLogs,
   clear_logs: handleClearLogs,
   screenshot: handleScreenshot,
+  mouse_move: handleMouseMove,
+  click: handleClick,
+  drag: handleDrag,
+  scroll: handleScroll,
+  type_text: handleTypeText,
+  key: handleKey,
+  app_key: handleAppKey,
+  startup: handleStartup,
+  package_browser: handlePackageBrowser,
+  viewer: handleViewer,
+  settings: handleSettings,
 };
 
 function toolDefsForList() {
-  return toolDefs().filter((def) => Object.prototype.hasOwnProperty.call(handlers, def.name));
+  return [...toolDefs(), ...extraToolDefs()].filter((def) => Object.prototype.hasOwnProperty.call(handlers, def.name));
 }
 
 function writeMessage(message) {

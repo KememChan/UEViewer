@@ -75,8 +75,10 @@ test('MCP server core tools, discovery launch reuse, errors and stdout hygiene',
   try {
     await session.start();
     const tools = await session.request('tools/list', {});
-    const names = tools.tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['app_launch', 'app_quit', 'clear_logs', 'get_logs', 'get_state', 'screenshot', 'wait_for']);
+    const names = tools.tools.map((t) => t.name);
+    for (const baseName of ['app_launch', 'app_quit', 'clear_logs', 'get_logs', 'get_state', 'screenshot', 'wait_for']) {
+      assert.ok(names.includes(baseName), 'tools/list includes ' + baseName);
+    }
 
     const state = await session.callTool('get_state', {});
     assert.equal(state.isError, undefined);
