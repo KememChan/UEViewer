@@ -1110,6 +1110,9 @@ void CApplication::Display()
 
 	// swap buffers
 	BeforeSwap();
+#if HAS_UI
+	UIAutomation::OnFrameRendered();
+#endif
 	SDL_GL_SwapWindow(sdlWindow);
 
 	} CATCH {

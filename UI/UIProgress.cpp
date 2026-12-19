@@ -138,6 +138,7 @@ void UIProgressDialog::DrawFrame()
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 	ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+	UIAutomation::OnFrameRendered();
 	SDL_GL_SwapWindow(window);
 }
 

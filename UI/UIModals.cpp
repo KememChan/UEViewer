@@ -311,6 +311,7 @@ void ShowErrorModal()
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+		UIAutomation::OnFrameRendered();
 		SDL_GL_SwapWindow(window);
 
 		if (GCurrentApp)
@@ -441,6 +442,7 @@ int ShowUE4Version(int verMin, int verMax)
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+		UIAutomation::OnFrameRendered();
 		SDL_GL_SwapWindow(window);
 	}
 
@@ -563,6 +565,7 @@ bool ShowUE4AesKey(TArray<FString>& Values)
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+		UIAutomation::OnFrameRendered();
 		SDL_GL_SwapWindow(window);
 	}
 

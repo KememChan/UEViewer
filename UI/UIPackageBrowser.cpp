@@ -725,8 +725,10 @@ UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 	glDisable(GL_SCISSOR_TEST);
 	glClearColor(0.05f, 0.05f, 0.05f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	UIAutomation::OnFrameRendered();
 	SDL_GL_SwapWindow(window);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	UIAutomation::OnFrameRendered();
 	SDL_GL_SwapWindow(window);
 
 	// Transfer multi-selection to SelectedPackages
@@ -904,6 +906,7 @@ void UIPackageDialog::DrawOneFrame(SDL_Window* window)
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 	ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+	UIAutomation::OnFrameRendered();
 	SDL_GL_SwapWindow(window);
 
 	if (GCurrentApp)

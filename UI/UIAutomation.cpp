@@ -12,6 +12,7 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #include <SDL2/SDL.h>
+#include <GL/gl.h>
 #include "imgui.h"
 #include <atomic>
 #include <chrono>
@@ -58,6 +59,9 @@ static std::string gDiscoveryFile;
 
 static std::mutex gQueueMutex;
 static std::deque<std::shared_ptr<AutomationRequest> > gQueue;
+
+// Screenshot request waiting for the next rendered frame (main thread only).
+static std::shared_ptr<AutomationRequest> gPendingScreenshot;
 
 static std::vector<std::string> gScreens;
 
@@ -112,6 +116,24 @@ static std::string JsonString(const std::string& s)
 static std::string JsonBool(bool v)
 {
 	return v ? "true" : "false";
+}
+
+static std::string Base64Encode(const unsigned char* data, size_t len)
+{
+	static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve(((len + 2) / 3) * 4);
+	for (size_t i = 0; i < len; i += 3)
+	{
+		unsigned int n = (unsigned int)data[i] << 16;
+		if (i + 1 < len) n |= (unsigned int)data[i + 1] << 8;
+		if (i + 2 < len) n |= (unsigned int)data[i + 2];
+		out += table[(n >> 18) & 63];
+		out += table[(n >> 12) & 63];
+		out += (i + 1 < len) ? table[(n >> 6) & 63] : '=';
+		out += (i + 2 < len) ? table[n & 63] : '=';
+	}
+	return out;
 }
 
 static std::string WideToUtf8(const wchar_t* w)
@@ -498,6 +520,20 @@ static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 	{
 		CompleteOk(req, HandleLogs(req->params));
 	}
+	else if (req->op == "screenshot")
+	{
+		SDL_Window* win = GCurrentApp ? GCurrentApp->GetWindow() : NULL;
+		if (!win)
+		{
+			CompleteError(req, "screenshot not captured: no SDL window");
+			return;
+		}
+		if (gPendingScreenshot)
+		{
+			CompleteError(gPendingScreenshot, "screenshot superseded by a newer request");
+		}
+		gPendingScreenshot = req;
+	}
 	else if (req->op == "quit")
 	{
 		CompleteOk(req, "{\"exiting\":true}");
@@ -631,7 +667,10 @@ static void HandleConnection(SOCKET client)
 		std::unique_lock<std::mutex> lock(req->mutex);
 		if (!req->cv.wait_for(lock, std::chrono::seconds(15), [&req]() { return req->done; }))
 		{
-			SendHttpResponse(client, "504 Gateway Timeout", ErrorBody("request timed out waiting for main thread"));
+			std::string tmsg = (req->op == "screenshot")
+				? "screenshot not captured: timed out waiting for a rendered frame (window minimized/hidden or app busy)"
+				: "request timed out waiting for main thread";
+			SendHttpResponse(client, "504 Gateway Timeout", ErrorBody(tmsg));
 			return;
 		}
 		response = req->response;
@@ -767,6 +806,36 @@ void BeforeImGuiFrame()
 
 void OnFrameRendered()
 {
+	if (!gPendingScreenshot) return;
+	std::shared_ptr<AutomationRequest> req = gPendingScreenshot;
+	gPendingScreenshot.reset();
+	SDL_Window* win = GCurrentApp ? GCurrentApp->GetWindow() : NULL;
+	if (!win)
+	{
+		CompleteError(req, "screenshot not captured: no SDL window");
+		return;
+	}
+	int w = 0, h = 0;
+	SDL_GetWindowSize(win, &w, &h);
+	if (w <= 0 || h <= 0)
+	{
+		CompleteError(req, "screenshot not captured: zero-sized window");
+		return;
+	}
+	std::vector<unsigned char> pixels((size_t)w * (size_t)h * 4);
+	glFinish();
+	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+	GLenum err = glGetError();
+	if (err != GL_NO_ERROR)
+	{
+		char msg[64];
+		snprintf(msg, sizeof(msg), "screenshot not captured: glReadPixels error 0x%x", (unsigned int)err);
+		CompleteError(req, msg);
+		return;
+	}
+	std::string result = "{\"width\":" + std::to_string(w) + ",\"height\":" + std::to_string(h)
+		+ ",\"format\":\"rgba\",\"pixels_base64\":\"" + Base64Encode(pixels.data(), pixels.size()) + "\"}";
+	CompleteOk(req, result);
 }
 
 void PushScreen(const char* name)
