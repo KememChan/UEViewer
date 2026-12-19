@@ -812,6 +812,7 @@ UIPackageDialog::EResult UIPackageDialog::Show(bool inAppendMode)
 		{
 			do
 			{
+				UIAutomation::OnRealInputEvent(&evt);
 				ImGui_ImplSDL2_ProcessEvent(&evt);
 				if (evt.type == SDL_QUIT)
 				{

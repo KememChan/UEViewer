@@ -150,7 +150,7 @@ export class LogRing {
 }
 
 export class BridgeClient {
-  constructor({ port, token, host = '127.0.0.1', timeoutMs = 10000 }) {
+  constructor({ port, token, host = '127.0.0.1', timeoutMs = 20000 }) {
     this.port = port;
     this.token = token;
     this.host = host;
@@ -191,7 +191,7 @@ export class BridgeClient {
   }
 
   async screenshot() {
-    const result = await this.rpc('screenshot', {}, { timeoutMs: Math.max(this.timeoutMs, 15000) });
+    const result = await this.rpc('screenshot', {}, { timeoutMs: Math.max(this.timeoutMs, 20000) });
     if (!result || !Number.isInteger(result.width) || !Number.isInteger(result.height) || typeof result.pixels_base64 !== 'string') {
       throw new Error('screenshot response missing width/height/pixels_base64');
     }

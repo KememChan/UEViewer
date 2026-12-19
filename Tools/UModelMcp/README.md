@@ -39,7 +39,7 @@ OpenCode project config `opencode.json` registers the server as `ueviewer` (Open
 To register globally with the CLI (V2):
 
 ```sh
-opencode mcp add ueviever -- node Tools/UModelMcp/server.mjs
+opencode mcp add ueviewer -- node Tools/UModelMcp/server.mjs
 ```
 
 Env vars:
@@ -151,7 +151,8 @@ Actions and fields:
   `anim_panel_set_visible` (`value`), `anim_panel_set_expanded` (`value`),
   `anim_filter_set` (`text`), `anim_filter_type_set` (`type 0..2`), `fps_hud_set` (`value`).
 - Export: `export` (`format: psk|md5|gltf|uemodel`, `out_dir?`) — same route as File → Export
-  Viewed Model; `out_dir` becomes the current export path.
+  Viewed Model; `out_dir` becomes the current export path and `format` updates the in-memory
+  skeletal/static mesh format settings (visible in Options), not just this one export.
 
 State `viewer` includes object name/class, viewer kind, loaded packages, LOD/UV counts/indices,
 display flags, layout, `skeleton`, `animation` (set name, names, selected index/name, frame,

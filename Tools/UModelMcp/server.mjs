@@ -173,14 +173,28 @@ function toolDefs() {
 }
 
 async function handleAppLaunch(args) {
+  checkAllowed(args, ['exe_path', 'args', 'env', 'working_dir', 'force_new'], 'app_launch');
+  if (args.exe_path !== undefined && typeof args.exe_path !== 'string') fail('Field exe_path must be a string');
+  if (args.args !== undefined) {
+    if (!Array.isArray(args.args) || args.args.some((item) => typeof item !== 'string')) fail('Field args must be an array of strings');
+  }
+  if (args.env !== undefined) {
+    if (!args.env || typeof args.env !== 'object' || Array.isArray(args.env)) fail('Field env must be an object of strings');
+    for (const value of Object.values(args.env)) {
+      if (typeof value !== 'string') fail('Field env values must be strings');
+    }
+  }
+  if (args.working_dir !== undefined && typeof args.working_dir !== 'string') fail('Field working_dir must be a string');
+  if (args.force_new !== undefined && typeof args.force_new !== 'boolean') fail('Field force_new must be a boolean');
+
   const exe = resolveCurrentExe(args.exe_path || null);
   const discoveryFile = discoveryPath(exe);
+  const warnings = [];
   let discovery = liveDiscovery(exe);
   if (discovery) {
-    if (!args.force_new) {
-      const currentState = await tryState(discovery, 2000);
-      if (currentState) {
-        const warnings = [];
+    const currentState = await tryState(discovery, 6000);
+    if (currentState) {
+      if (!args.force_new) {
         if (args.args !== undefined && JSON.stringify(args.args) !== JSON.stringify(discovery.args)) {
           warnings.push(`Existing instance was launched with different args ${JSON.stringify(discovery.args)}; requested ${JSON.stringify(args.args)} were not applied`);
         }
@@ -192,27 +206,35 @@ async function handleAppLaunch(args) {
         }
         return jsonText({ reused: true, pid: discovery.pid, exe, args: discovery.args, warnings });
       }
-      throw new Error(`Existing UEViewer process pid ${discovery.pid} is alive but its automation endpoint is not responding; quit it or stop it manually`);
-    }
-    // force_new: quit the existing instance and wait for it to exit.
-    try {
-      await clientFor(discovery).rpc('quit', {}, { timeoutMs: 5000 });
-    } catch (error) {
-      throw new Error(`Failed to quit existing UEViewer instance pid ${discovery.pid}: ${error.message}`);
-    }
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      if (!fs.existsSync(discoveryFile) || !isPidAlive(discovery.pid)) break;
-      await sleep(100);
-    }
-    if (fs.existsSync(discoveryFile)) {
-      const still = readDiscovery(exe);
-      if (still && still.pid === discovery.pid && isPidAlive(discovery.pid)) {
-        throw new Error(`Existing UEViewer instance pid ${discovery.pid} did not exit within 5s`);
+      // force_new: ask the existing healthy instance to quit; if it does not,
+      // warn and launch anyway (last-started instance owns discovery).
+      let quitSent = false;
+      try {
+        await clientFor(discovery).rpc('quit', {}, { timeoutMs: 7000 });
+        quitSent = true;
+      } catch (error) {
+        warnings.push(`Failed to quit existing UEViewer instance pid ${discovery.pid} (${error.message}); launching a new instance anyway`);
       }
-    }
-    if (fs.existsSync(discoveryFile) && !isPidAlive((readDiscovery(exe) || {}).pid || 0)) {
-      try { fs.unlinkSync(discoveryFile); } catch {}
+      if (quitSent) {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (!fs.existsSync(discoveryFile) || !isPidAlive(discovery.pid)) break;
+          await sleep(100);
+        }
+        if (isPidAlive(discovery.pid)) {
+          const still = readDiscovery(exe);
+          if (still && still.pid === discovery.pid) {
+            warnings.push(`Existing UEViewer instance pid ${discovery.pid} did not exit within 5s; launching a new instance anyway`);
+          }
+        }
+        if (fs.existsSync(discoveryFile) && !isPidAlive((readDiscovery(exe) || {}).pid || 0)) {
+          try { fs.unlinkSync(discoveryFile); } catch {}
+        }
+      }
+    } else if (args.force_new) {
+      warnings.push(`Existing automation endpoint pid ${discovery.pid} did not respond; launching a new instance without quitting it`);
+    } else {
+      warnings.push(`Existing automation endpoint pid ${discovery.pid} did not respond; launching a new instance`);
     }
   }
 
@@ -260,14 +282,14 @@ async function handleAppLaunch(args) {
     const tail = state.processLogs.tail(50).join('\n');
     throw new Error(`Timed out waiting for UEViewer automation endpoint from pid ${child.pid}. Logs:\n${tail}`);
   }
-  return jsonText({ reused: false, pid: child.pid, exe, args: spawnArgs, warnings: [] });
+  return jsonText({ reused: false, pid: child.pid, exe, args: spawnArgs, warnings });
 }
-
-async function handleAppQuit() {
+async function handleAppQuit(args) {
+  checkAllowed(args, [], 'app_quit');
   const { discovery, client } = requireClient();
   const existingChild = state.child;
   const childWasSpawned = existingChild && existingChild.pid === discovery.pid ? existingChild : null;
-  await client.rpc('quit', {}, { timeoutMs: 5000 });
+  await client.rpc('quit', {}, { timeoutMs: 7000 });
   if (childWasSpawned) {
     const exited = await waitForProcessExit(childWasSpawned, 5000);
     if (!exited) {
@@ -280,17 +302,21 @@ async function handleAppQuit() {
 
 async function readStateResult() {
   const { client } = requireClient();
-  return await client.rpc('state', {}, { timeoutMs: 5000 });
+  return await client.rpc('state', {}, { timeoutMs: 7000 });
 }
 
-async function handleGetState() {
+async function handleGetState(args) {
+  checkAllowed(args, [], 'get_state');
   const result = await readStateResult();
   return jsonText(result);
 }
 
 async function handleWaitFor(args) {
-  const timeoutMs = Number.isFinite(args.timeout_ms) ? Math.max(0, args.timeout_ms) : 30000;
-  const intervalMs = Number.isFinite(args.interval_ms) ? Math.max(10, args.interval_ms) : 100;
+  checkAllowed(args, ['mode', 'viewer_object', 'timeout_ms', 'interval_ms'], 'wait_for');
+  if (args.mode !== undefined && typeof args.mode !== 'string') fail('Field mode must be a string');
+  if (args.viewer_object !== undefined && typeof args.viewer_object !== 'boolean') fail('Field viewer_object must be a boolean');
+  const timeoutMs = numberArg(args, 'timeout_ms', { min: 0 }) ?? 30000;
+  const intervalMs = Math.max(10, numberArg(args, 'interval_ms', { min: 0 }) ?? 100);
   const deadline = Date.now() + timeoutMs;
   let lastState = null;
   let lastError = null;
@@ -313,7 +339,10 @@ async function handleWaitFor(args) {
 }
 
 async function handleGetLogs(args) {
-  const tail = Number.isFinite(args.tail) ? Math.max(1, Math.floor(args.tail)) : 200;
+  checkAllowed(args, ['tail', 'clear'], 'get_logs');
+  if (args.tail !== undefined && (typeof args.tail !== 'number' || !Number.isFinite(args.tail) || args.tail < 1)) fail('Field tail must be a finite number >= 1');
+  if (args.clear !== undefined && typeof args.clear !== 'boolean') fail('Field clear must be a boolean');
+  const tail = args.tail !== undefined ? Math.max(1, Math.floor(args.tail)) : 200;
   const clear = Boolean(args.clear);
   let appError = null;
   let appLines = null;
@@ -321,7 +350,7 @@ async function handleGetLogs(args) {
     const { client } = requireClient();
     const params = { tail };
     if (clear) params.clear = '1';
-    const result = await client.rpc('logs', params, { timeoutMs: 5000 });
+    const result = await client.rpc('logs', params, { timeoutMs: 7000 });
     appLines = Array.isArray(result?.lines) ? result.lines : [];
     if (clear) state.processLogs.clear();
   } catch (error) {
@@ -341,11 +370,12 @@ async function handleGetLogs(args) {
   return parts.join('\n\n');
 }
 
-async function handleClearLogs() {
+async function handleClearLogs(args) {
+  checkAllowed(args, [], 'clear_logs');
   let appError = null;
   try {
     const { client } = requireClient();
-    await client.rpc('logs', { clear: '1' }, { timeoutMs: 5000 });
+    await client.rpc('logs', { clear: '1' }, { timeoutMs: 7000 });
   } catch (error) {
     appError = error;
   }
@@ -355,6 +385,8 @@ async function handleClearLogs() {
 }
 
 async function handleScreenshot(args) {
+  checkAllowed(args, ['save_path'], 'screenshot');
+  if (args.save_path !== undefined && typeof args.save_path !== 'string') fail('Field save_path must be a string');
   const { client } = requireClient();
   const { width, height, rgba } = await client.screenshot();
   const png = encodePng(width, height, rgba, { bottomUp: true });
@@ -675,7 +707,7 @@ async function handleViewer(args) {
   if (action === 'anim_select' && params.index === undefined && params.name === undefined) {
     fail('viewer anim_select requires index or name');
   }
-  const options = action === 'export' ? { timeoutMs: 180000 } : undefined;
+  const options = action === 'export' ? { timeoutMs: 310000 } : undefined;
   return jsonText(await callRpc('viewer', params, options));
 }
 
@@ -797,7 +829,12 @@ async function handleMessage(msg) {
   }
   if (method === 'tools/call') {
     const name = params?.name;
-    const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+    const rawArgs = params?.arguments === undefined || params?.arguments === null ? {} : params.arguments;
+    if (typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+      sendResult(id, errorResult(new Error('Tool arguments must be an object')));
+      return;
+    }
+    const toolArgs = rawArgs;
     const handler = Object.prototype.hasOwnProperty.call(handlers, name) ? handlers[name] : null;
     if (!handler) {
       sendResult(id, errorResult(new Error(`Unknown tool: ${name}`)));
@@ -815,6 +852,7 @@ async function handleMessage(msg) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let dispatch = Promise.resolve();
 rl.on('line', (line) => {
   if (!line.trim()) return;
   let msg;
@@ -824,7 +862,7 @@ rl.on('line', (line) => {
     sendError(null, -32700, 'Parse error');
     return;
   }
-  handleMessage(msg).catch((error) => {
+  dispatch = dispatch.then(() => handleMessage(msg)).catch((error) => {
     process.stderr.write(`Internal MCP error: ${error && error.stack ? error.stack : error}\n`);
     if (msg && msg.id !== undefined && msg.id !== null) {
       sendError(msg.id, -32603, 'Internal error');
@@ -832,6 +870,6 @@ rl.on('line', (line) => {
   });
 });
 rl.on('close', () => {
-  // Let the process exit naturally once stdin is closed; any spawned child remains independent.
-  process.exitCode = 0;
+  // Exit explicitly so a spawned app's stdio pipes cannot keep this server process alive.
+  process.exit(0);
 });

@@ -210,6 +210,7 @@ void ShowErrorModal()
 		{
 			do
 			{
+				UIAutomation::OnRealInputEvent(&evt);
 				ImGui_ImplSDL2_ProcessEvent(&evt);
 				if (evt.type == SDL_QUIT)
 				{
@@ -348,6 +349,7 @@ int ShowUE4Version(int verMin, int verMax)
 		{
 			do
 			{
+				UIAutomation::OnRealInputEvent(&evt);
 				ImGui_ImplSDL2_ProcessEvent(&evt);
 				if (evt.type == SDL_QUIT)
 				{
@@ -468,6 +470,7 @@ bool ShowUE4AesKey(TArray<FString>& Values)
 		{
 			do
 			{
+				UIAutomation::OnRealInputEvent(&evt);
 				ImGui_ImplSDL2_ProcessEvent(&evt);
 				if (evt.type == SDL_QUIT)
 				{

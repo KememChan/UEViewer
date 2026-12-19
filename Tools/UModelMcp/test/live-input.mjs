@@ -29,12 +29,14 @@ try {
   const s0 = await state(session);
   if (!(s0.imgui.display_width > 0 && s0.imgui.display_height > 0)) throw new Error('imgui display size missing: ' + JSON.stringify(s0.imgui));
   if (typeof s0.imgui.click_count !== 'number') throw new Error('imgui.click_count missing: ' + JSON.stringify(s0.imgui));
+  if (s0.imgui.pointer_active !== false) throw new Error('pointer_active should start false: ' + JSON.stringify(s0.imgui));
 
   toolText(await session.callTool('mouse_move', { x: 200, y: 200 }));
   const s1 = await state(session);
   if (Math.abs(s1.imgui.mouse_x - 200) > 1 || Math.abs(s1.imgui.mouse_y - 200) > 1) {
     throw new Error('mouse_move not reflected: ' + JSON.stringify(s1.imgui));
   }
+  if (s1.imgui.pointer_active !== true) throw new Error('pointer_active should be true after mouse_move: ' + JSON.stringify(s1.imgui));
 
   const clicksBefore = s1.imgui.click_count;
   toolText(await session.callTool('click', { x: 200, y: 200, button: 'left' }));

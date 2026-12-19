@@ -3,6 +3,8 @@
 
 #include "Core.h"
 
+union SDL_Event;
+
 namespace UIAutomation
 {
 	void Init();
@@ -10,6 +12,7 @@ namespace UIAutomation
 	void Pump();
 	void BeforeImGuiFrame();
 	void OnFrameRendered();
+	void OnRealInputEvent(const SDL_Event* evt);
 
 	void PushScreen(const char* name);
 	void PopScreen();

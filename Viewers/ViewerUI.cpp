@@ -18,6 +18,7 @@
 #include <SDL2/SDL.h>
 #include "UI/UITheme.h"
 #include "UI/UIManager.h"
+#include "UI/UIAutomation.h"
 #include "imgui.h"
 #include "UIManager.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -145,6 +146,7 @@ bool ProcessEvent(const SDL_Event* evt)
 		}
 	}
 
+	UIAutomation::OnRealInputEvent(evt);
 	ImGui_ImplSDL2_ProcessEvent(evt);
 
 	if (evt->type == SDL_MOUSEBUTTONUP && Viewport::MouseButtons != 0)

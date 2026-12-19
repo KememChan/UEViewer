@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import net from 'node:net';
+import http from 'node:http';
 import { McpSession } from './mcp-client.mjs';
 import { guardLocalConfig } from './local-config.mjs';
 import { isPidAlive } from '../bridge.mjs';
@@ -150,6 +152,127 @@ async function scenarioStaleDiscovery() {
   }
 }
 
+async function scenarioUnresponsiveDiscovery() {
+  console.log('--- scenario 4: live-pid unresponsive discovery launches new instance with warning ---');
+  let session = null;
+  try {
+    fs.writeFileSync(discoveryFile, JSON.stringify({ pid: process.pid, port: 1, token: 'stale-token', exe, args: [], started: 0 }));
+    session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+    await session.start();
+    const launch = JSON.parse(toolText(await session.callTool('app_launch', {})));
+    assertEqual(launch.reused, false, 'unresponsive discovery replaced by fresh launch');
+    if (launch.pid === process.pid) throw new Error('launch reused stale pid');
+    if (!Array.isArray(launch.warnings) || launch.warnings.length === 0) throw new Error('expected stale/unresponsive warning');
+    const state = JSON.parse(toolText(await session.callTool('get_state', {})));
+    assertEqual(state.app.pid, launch.pid, 'fresh state pid after stale launch');
+    assertEqual(state.app.mode, 'startup', 'fresh mode startup');
+    await session.callTool('app_quit', {});
+    await waitFor(() => !isPidAlive(launch.pid), 8000, 'unresponsive-scenario app exit');
+    console.log('PASS scenario 4');
+  } finally {
+    await cleanupApp(session);
+    if (session) await session.close();
+  }
+}
+
+async function scenarioForceNewUnresponsiveDiscovery() {
+  console.log('--- scenario 5: force_new with live-pid unresponsive discovery launches new instance ---');
+  let session = null;
+  try {
+    fs.writeFileSync(discoveryFile, JSON.stringify({ pid: process.pid, port: 1, token: 'stale-token', exe, args: [], started: 0 }));
+    session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+    await session.start();
+    const launch = JSON.parse(toolText(await session.callTool('app_launch', { force_new: true })));
+    assertEqual(launch.reused, false, 'force_new unresponsive launches fresh');
+    if (!Array.isArray(launch.warnings) || launch.warnings.length === 0) throw new Error('expected unresponsive force_new warning');
+    const state = JSON.parse(toolText(await session.callTool('get_state', {})));
+    assertEqual(state.app.pid, launch.pid, 'force_new fresh state pid');
+    await session.callTool('app_quit', {});
+    await waitFor(() => !isPidAlive(launch.pid), 8000, 'force-new-unresponsive app exit');
+    console.log('PASS scenario 5');
+  } finally {
+    await cleanupApp(session);
+    if (session) await session.close();
+  }
+}
+
+async function scenarioPartialConnectionDoesNotBlock() {
+  console.log('--- scenario 6: partial slow HTTP connection does not block state ---');
+  let session = null;
+  let raw = null;
+  try {
+    try { fs.unlinkSync(discoveryFile); } catch {}
+    session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+    await session.start();
+    const launch = JSON.parse(toolText(await session.callTool('app_launch', {})));
+    const d = readDiscoveryRaw();
+    if (!d || d.pid !== launch.pid) throw new Error('discovery missing after launch');
+    raw = net.createConnection({ host: '127.0.0.1', port: d.port });
+    await new Promise((resolve, reject) => {
+      raw.once('connect', resolve);
+      raw.once('error', reject);
+    });
+    raw.write('POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Umodel-Token: ' + d.token + '\r\n');
+    await sleep(150);
+    const started = Date.now();
+    const state = JSON.parse(toolText(await session.callTool('get_state', {}, 6000)));
+    const elapsed = Date.now() - started;
+    assertEqual(state.app.pid, launch.pid, 'state still served during partial connection');
+    if (elapsed > 4000) throw new Error('state was blocked by partial connection: ' + elapsed + 'ms');
+    try { raw.destroy(); } catch {}
+    raw = null;
+    await session.callTool('app_quit', {});
+    await waitFor(() => !isPidAlive(launch.pid), 8000, 'partial-connection app exit');
+    console.log('PASS scenario 6');
+  } finally {
+    if (raw) { try { raw.destroy(); } catch {} }
+    await cleanupApp(session);
+    if (session) await session.close();
+  }
+}
+
+async function scenarioForceNewQuitFailure() {
+  console.log('--- scenario 7: force_new proceeds with warning when quit RPC fails ---');
+  let session = null;
+  let fake = null;
+  try {
+    fake = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const op = new URLSearchParams(body).get('op');
+        if (op === 'state') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { app: { mode: 'startup', pid: process.pid }, viewer: null } }));
+        } else {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'simulated quit failure' }));
+        }
+      });
+    });
+    await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve));
+    const port = fake.address().port;
+    fs.writeFileSync(discoveryFile, JSON.stringify({ pid: process.pid, port, token: 'fake-token', exe, args: [], started: 0 }));
+    session = new McpSession({ env: { UMODEL_EXE: exe }, cwd: repoRoot });
+    await session.start();
+    const launch = JSON.parse(toolText(await session.callTool('app_launch', { force_new: true }, 30000)));
+    assertEqual(launch.reused, false, 'force_new quit failure launches fresh');
+    if (!Array.isArray(launch.warnings) || !launch.warnings.some((w) => /Failed to quit/.test(w))) {
+      throw new Error('expected quit failure warning: ' + JSON.stringify(launch.warnings));
+    }
+    const state = JSON.parse(toolText(await session.callTool('get_state', {})));
+    assertEqual(state.app.pid, launch.pid, 'force_new quit failure fresh state pid');
+    await session.callTool('app_quit', {});
+    await waitFor(() => !isPidAlive(launch.pid), 8000, 'force-new-quit-failure app exit');
+    console.log('PASS scenario 7');
+  } finally {
+    if (fake) { try { await new Promise((resolve) => fake.close(resolve)); } catch {} }
+    await cleanupApp(session);
+    if (session) await session.close();
+  }
+}
+
 function assertEqual(actual, expected, label) {
   if (actual !== expected) throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 }
@@ -158,6 +281,10 @@ try {
   await scenarioLaunchAttachLogsQuit();
   await scenarioAttachedLogsReuseForceNew();
   await scenarioStaleDiscovery();
+  await scenarioUnresponsiveDiscovery();
+  await scenarioForceNewUnresponsiveDiscovery();
+  await scenarioPartialConnectionDoesNotBlock();
+  await scenarioForceNewQuitFailure();
   console.log('LIVE STATE SMOKE PASS');
 } catch (error) {
   console.error('LIVE STATE SMOKE FAIL:', error && error.stack ? error.stack : error);

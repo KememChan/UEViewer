@@ -114,6 +114,7 @@ void UIProgressDialog::DrawFrame()
 	SDL_Event evt;
 	while (SDL_PollEvent(&evt))
 	{
+		UIAutomation::OnRealInputEvent(&evt);
 		ImGui_ImplSDL2_ProcessEvent(&evt);
 		if (evt.type == SDL_QUIT)
 		{

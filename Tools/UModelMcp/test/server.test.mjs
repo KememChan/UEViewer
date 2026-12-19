@@ -68,6 +68,25 @@ async function startFakeApp() {
   return { dir, exe, token, discoveryFile, server, calls, getLastLogClear: () => lastLogClear };
 }
 
+test('MCP server exits promptly when stdin closes', async () => {
+  const session = new McpSession({ cwd: os.tmpdir() });
+  await session.start();
+  const child = session.child;
+  try {
+    child.stdin.end();
+    const result = await Promise.race([
+      session.exitInfo,
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+    ]);
+    assert.notEqual(result, 'timeout', 'server should exit when stdin closes');
+    assert.equal(result.code, 0);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill(); } catch {}
+    }
+  }
+});
+
 test('MCP server core tools, discovery launch reuse, errors and stdout hygiene', async () => {
   const fake = await startFakeApp();
   const tempOut = path.join(fake.dir, 'screenshots', 'shot.png');

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,7 +62,24 @@ struct AutomationRequest
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool done = false;
+	std::atomic<bool> abandoned{false};
 	std::string response;
+};
+
+struct Connection
+{
+	SOCKET socket = INVALID_SOCKET;
+	std::thread thread;
+	std::atomic<bool> done{false};
+
+	~Connection()
+	{
+		if (socket != INVALID_SOCKET)
+		{
+			closesocket(socket);
+			socket = INVALID_SOCKET;
+		}
+	}
 };
 
 static bool gInitialized = false;
@@ -77,8 +95,47 @@ static std::string gDiscoveryFile;
 static std::mutex gQueueMutex;
 static std::deque<std::shared_ptr<AutomationRequest> > gQueue;
 
+static std::mutex gConnectionsMutex;
+static std::vector<std::shared_ptr<Connection> > gConnections;
+
+static std::mutex gActiveRequestsMutex;
+static std::vector<std::shared_ptr<AutomationRequest> > gActiveRequests;
+static std::atomic<bool> gShuttingDown(false);
+
+static int GetRequestTimeoutMs(const std::string& op, const std::map<std::string, std::string>& params)
+{
+	if (op == "viewer")
+	{
+		auto it = params.find("action");
+		if (it != params.end() && it->second == "export") return 300000;
+		return 15000;
+	}
+	if (op == "state" || op == "logs" || op == "quit") return 5000;
+	return 15000;
+}
+
 // Screenshot request waiting for the next rendered frame (main thread only).
 static std::shared_ptr<AutomationRequest> gPendingScreenshot;
+
+static void AbandonRequest(const std::shared_ptr<AutomationRequest>& req);
+
+struct ActiveRequestScope
+{
+	std::shared_ptr<AutomationRequest> req;
+	explicit ActiveRequestScope(const std::shared_ptr<AutomationRequest>& r) : req(r) {}
+	~ActiveRequestScope()
+	{
+		std::lock_guard<std::mutex> lock(gActiveRequestsMutex);
+		for (size_t i = 0; i < gActiveRequests.size(); i++)
+		{
+			if (gActiveRequests[i] == req)
+			{
+				gActiveRequests.erase(gActiveRequests.begin() + (ptrdiff_t)i);
+				break;
+			}
+		}
+	}
+};
 
 static std::vector<std::string> gScreens;
 
@@ -502,6 +559,7 @@ static bool GetParamFloat(const std::map<std::string, std::string>& params, cons
 	char* endPtr = NULL;
 	double v = strtod(it->second.c_str(), &endPtr);
 	if (endPtr == it->second.c_str() || (endPtr && *endPtr != 0)) return false;
+	if (!std::isfinite(v) || v > 1e30 || v < -1e30) return false;
 	out = (float)v;
 	return true;
 }
@@ -798,8 +856,8 @@ static bool HandleAppKeyRequest(const std::shared_ptr<AutomationRequest>& req)
 	}
 	unsigned key = base;
 	if (ctrl) key |= KEY_CTRL;
-	else if (shift) key |= KEY_SHIFT;
-	else if (alt) key |= KEY_ALT;
+	if (shift) key |= KEY_SHIFT;
+	if (alt) key |= KEY_ALT;
 	if (!GCurrentApp)
 	{
 		CompleteError(req, "app_key: application is not initialized");
@@ -2345,6 +2403,7 @@ static std::string BuildStateJson()
 	out += fbuf;
 	out += "\"mouse_down\":[" + JsonBool(mouseDown[0]) + "," + JsonBool(mouseDown[1]) + "," + JsonBool(mouseDown[2]) + "],";
 	out += "\"click_count\":" + std::to_string(gImguiClickCount) + ",";
+	out += "\"pointer_active\":" + JsonBool(gPointerActive) + ",";
 	out += "\"want_capture_mouse\":" + JsonBool(wantMouse) + ",";
 	out += "\"want_capture_keyboard\":" + JsonBool(wantKeyboard);
 	out += "},";
@@ -2367,6 +2426,7 @@ static std::string BuildStateJson()
 static void CompleteOk(const std::shared_ptr<AutomationRequest>& req, const std::string& resultJson)
 {
 	std::lock_guard<std::mutex> lock(req->mutex);
+	if (req->done || req->abandoned.load()) return;
 	req->response = "{\"ok\":true,\"result\":" + resultJson + "}";
 	req->done = true;
 	req->cv.notify_all();
@@ -2375,13 +2435,25 @@ static void CompleteOk(const std::shared_ptr<AutomationRequest>& req, const std:
 static void CompleteError(const std::shared_ptr<AutomationRequest>& req, const std::string& message)
 {
 	std::lock_guard<std::mutex> lock(req->mutex);
+	if (req->done || req->abandoned.load()) return;
 	req->response = ErrorBody(message);
+	req->done = true;
+	req->cv.notify_all();
+}
+
+static void AbandonRequest(const std::shared_ptr<AutomationRequest>& req)
+{
+	std::lock_guard<std::mutex> lock(req->mutex);
+	if (req->done) return;
+	req->abandoned.store(true);
+	req->response = ErrorBody("app shutting down");
 	req->done = true;
 	req->cv.notify_all();
 }
 
 static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 {
+	if (req->abandoned.load()) return;
 	if (HandleInputRequest(req)) return;
 	if (req->op == "open_package_browser") { HandleOpenPackageBrowserRequest(req); return; }
 	if (req->op == "startup") { HandleStartupOp(req); return; }
@@ -2407,7 +2479,11 @@ static void ProcessRequest(const std::shared_ptr<AutomationRequest>& req)
 		}
 		if (gPendingScreenshot)
 		{
-			CompleteError(gPendingScreenshot, "screenshot superseded by a newer request");
+			if (!gPendingScreenshot->abandoned.load())
+			{
+				CompleteError(gPendingScreenshot, "screenshot superseded by a newer request");
+			}
+			gPendingScreenshot.reset();
 		}
 		gPendingScreenshot = req;
 	}
@@ -2535,22 +2611,43 @@ static void HandleConnection(SOCKET client)
 	req->op = opIt->second;
 	req->params = params;
 	{
-		std::lock_guard<std::mutex> lock(gQueueMutex);
-		gQueue.push_back(req);
-	}
-
-	std::string response;
-	{
-		std::unique_lock<std::mutex> lock(req->mutex);
-		if (!req->cv.wait_for(lock, std::chrono::seconds(15), [&req]() { return req->done; }))
+		std::lock_guard<std::mutex> lock(gActiveRequestsMutex);
+		if (gShuttingDown.load())
 		{
-			std::string tmsg = (req->op == "screenshot")
-				? "screenshot not captured: timed out waiting for a rendered frame (window minimized/hidden or app busy)"
-				: "request timed out waiting for main thread";
-			SendHttpResponse(client, "504 Gateway Timeout", ErrorBody(tmsg));
+			SendHttpResponse(client, "503 Service Unavailable", ErrorBody("app shutting down"));
 			return;
 		}
-		response = req->response;
+		{
+			std::lock_guard<std::mutex> qlock(gQueueMutex);
+			gQueue.push_back(req);
+		}
+		gActiveRequests.push_back(req);
+	}
+	ActiveRequestScope activeScope(req);
+
+	std::string response;
+	std::string timeoutMessage;
+	bool timedOut = false;
+	{
+		std::unique_lock<std::mutex> lock(req->mutex);
+		int timeoutMs = GetRequestTimeoutMs(req->op, req->params);
+		if (!req->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&req]() { return req->done; }))
+		{
+			req->abandoned.store(true);
+			timedOut = true;
+			timeoutMessage = (req->op == "screenshot")
+				? "screenshot not captured: timed out waiting for a rendered frame (window minimized/hidden or app busy)"
+				: "request timed out waiting for main thread";
+		}
+		else
+		{
+			response = req->response;
+		}
+	}
+	if (timedOut)
+	{
+		SendHttpResponse(client, "504 Gateway Timeout", ErrorBody(timeoutMessage));
+		return;
 	}
 	SendHttpResponse(client, "200 OK", response);
 }
@@ -2559,6 +2656,27 @@ static void ServerThread()
 {
 	while (gRunning.load())
 	{
+		std::vector<std::shared_ptr<Connection> > finished;
+		{
+			std::lock_guard<std::mutex> lock(gConnectionsMutex);
+			for (size_t i = 0; i < gConnections.size(); )
+			{
+				if (gConnections[i]->done.load())
+				{
+					finished.push_back(gConnections[i]);
+					gConnections.erase(gConnections.begin() + (ptrdiff_t)i);
+				}
+				else
+				{
+					i++;
+				}
+			}
+		}
+		for (size_t i = 0; i < finished.size(); i++)
+		{
+			if (finished[i]->thread.joinable()) finished[i]->thread.join();
+		}
+
 		fd_set rfds;
 		FD_ZERO(&rfds);
 		FD_SET(gListenSocket, &rfds);
@@ -2572,8 +2690,16 @@ static void ServerThread()
 			SOCKET client = accept(gListenSocket, NULL, NULL);
 			if (client != INVALID_SOCKET)
 			{
-				HandleConnection(client);
-				closesocket(client);
+				std::shared_ptr<Connection> conn(new Connection());
+				conn->socket = client;
+				{
+					std::lock_guard<std::mutex> lock(gConnectionsMutex);
+					gConnections.push_back(conn);
+				}
+				conn->thread = std::thread([conn]() {
+					HandleConnection(conn->socket);
+					conn->done.store(true);
+				});
 			}
 		}
 		else if (sel < 0)
@@ -2634,9 +2760,14 @@ void Init()
 	gDiscoveryFile = DirName(gExePath) + "\\umodel-automation.json";
 	gToken = GenerateToken();
 	gPid = (unsigned long)GetCurrentProcessId();
-	WriteDiscovery();
+	gShuttingDown.store(false);
+	bool wroteDiscovery = WriteDiscovery();
 
 	GAppLogSink = &LogSink;
+	if (!wroteDiscovery)
+	{
+		appPrintf("UIAutomation: failed to write discovery file %s\n", gDiscoveryFile.c_str());
+	}
 	gRunning.store(true);
 	gServerThread = std::thread(ServerThread);
 	gInitialized = true;
@@ -2652,11 +2783,55 @@ void Shutdown()
 		closesocket(gListenSocket);
 		gListenSocket = INVALID_SOCKET;
 	}
+
+	std::vector<std::shared_ptr<AutomationRequest> > active;
+	{
+		std::lock_guard<std::mutex> lock(gActiveRequestsMutex);
+		gShuttingDown.store(true);
+		active.swap(gActiveRequests);
+	}
+	for (size_t i = 0; i < active.size(); i++) AbandonRequest(active[i]);
+	{
+		std::lock_guard<std::mutex> lock(gQueueMutex);
+		gQueue.clear();
+	}
+
+	std::vector<std::shared_ptr<Connection> > connections;
+	{
+		std::lock_guard<std::mutex> lock(gConnectionsMutex);
+		connections.swap(gConnections);
+	}
+	for (size_t i = 0; i < connections.size(); i++)
+	{
+		if (connections[i]->socket != INVALID_SOCKET) shutdown(connections[i]->socket, SD_BOTH);
+	}
+	for (size_t i = 0; i < connections.size(); i++)
+	{
+		if (connections[i]->thread.joinable()) connections[i]->thread.join();
+	}
+
+	gPendingScreenshot.reset();
+	gInputScripts.clear();
+	gPointerActive = false;
+	for (int i = 0; i < 3; i++) { gSynthButtons[i] = false; gButtonsSent[i] = false; }
+	for (int i = 0; i < 4; i++) { gSynthMods[i] = false; gModsSent[i] = false; }
+
 	if (GAppLogSink == &LogSink) GAppLogSink = NULL;
 	RemoveDiscoveryIfOwned();
 	WSACleanup();
 	gScreens.clear();
 	gInitialized = false;
+	gShuttingDown.store(false);
+}
+
+static void ProcessRequestSafely(const std::shared_ptr<AutomationRequest>& req)
+{
+	TRY {
+		ProcessRequest(req);
+	} CATCH {
+		GError.Reset();
+		CompleteError(req, "internal error while processing " + req->op);
+	}
 }
 
 void Pump()
@@ -2664,7 +2839,12 @@ void Pump()
 	if (!gInitialized) return;
 	static bool inPump = false;
 	if (inPump) return;
-	inPump = true;
+	struct PumpGuard
+	{
+		bool& flag;
+		explicit PumpGuard(bool& f) : flag(f) { flag = true; }
+		~PumpGuard() { flag = false; }
+	} pumpScope(inPump);
 	std::deque<std::shared_ptr<AutomationRequest> > local;
 	{
 		std::lock_guard<std::mutex> lock(gQueueMutex);
@@ -2672,15 +2852,22 @@ void Pump()
 	}
 	for (size_t i = 0; i < local.size(); i++)
 	{
-		ProcessRequest(local[i]);
+		if (local[i]->abandoned.load()) continue;
+		ProcessRequestSafely(local[i]);
 	}
-	inPump = false;
 }
 
 void BeforeImGuiFrame()
 {
 	if (!ImGui::GetCurrentContext()) return;
 	ImGuiIO& io = ImGui::GetIO();
+
+	while (!gInputScripts.empty() && gInputScripts.front().req && gInputScripts.front().req->abandoned.load())
+	{
+		gInputScripts.pop_front();
+		for (int i = 0; i < 3; i++) gSynthButtons[i] = false;
+		for (int i = 0; i < 4; i++) gSynthMods[i] = false;
+	}
 
 	InputStep* step = NULL;
 	if (!gInputScripts.empty() && !gInputScripts.front().finished)
@@ -2763,6 +2950,7 @@ void OnFrameRendered()
 	if (!gPendingScreenshot) return;
 	std::shared_ptr<AutomationRequest> req = gPendingScreenshot;
 	gPendingScreenshot.reset();
+	if (req->abandoned.load()) return;
 	SDL_Window* win = GCurrentApp ? GCurrentApp->GetWindow() : NULL;
 	if (!win)
 	{
@@ -2790,6 +2978,20 @@ void OnFrameRendered()
 	std::string result = "{\"width\":" + std::to_string(w) + ",\"height\":" + std::to_string(h)
 		+ ",\"format\":\"rgba\",\"pixels_base64\":\"" + Base64Encode(pixels.data(), pixels.size()) + "\"}";
 	CompleteOk(req, result);
+}
+
+void OnRealInputEvent(const SDL_Event* evt)
+{
+	if (!evt) return;
+	if (evt->type != SDL_MOUSEMOTION && evt->type != SDL_MOUSEBUTTONDOWN &&
+	    evt->type != SDL_MOUSEBUTTONUP && evt->type != SDL_MOUSEWHEEL)
+	{
+		return;
+	}
+	if (!gInputScripts.empty()) return;
+	gPointerActive = false;
+	for (int i = 0; i < 3; i++) gSynthButtons[i] = false;
+	for (int i = 0; i < 4; i++) gSynthMods[i] = false;
 }
 
 void PushScreen(const char* name)
@@ -2823,6 +3025,7 @@ void Shutdown() {}
 void Pump() {}
 void BeforeImGuiFrame() {}
 void OnFrameRendered() {}
+void OnRealInputEvent(const SDL_Event*) {}
 void PushScreen(const char*) {}
 void PopScreen() {}
 ScreenScope::ScreenScope(const char*) {}

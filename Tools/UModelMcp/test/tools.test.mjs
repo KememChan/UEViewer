@@ -153,6 +153,15 @@ test('MCP tools list exposes input and semantic tool families', async () => {
       ['startup', { action: 'set', bogus: true }],
       ['settings', { action: 'set', bogus: 1 }],
       ['settings', { action: 'confirm', bogus: 1 }],
+      ['app_launch', { args: '-foo' }],
+      ['app_launch', { force_new: 'yes' }],
+      ['app_launch', { env: { A: 1 } }],
+      ['get_logs', { tail: '10' }],
+      ['wait_for', { mode: 5 }],
+      ['wait_for', { viewer_object: 'yes' }],
+      ['screenshot', { save_path: 5 }],
+      ['get_state', { extra: 1 }],
+      ['clear_logs', { extra: 1 }],
     ]) {
       const res = await session.callTool(name, args);
       assert.equal(res.isError, true, `${name} ${JSON.stringify(args)} should be an error`);
