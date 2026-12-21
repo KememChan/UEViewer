@@ -9,6 +9,7 @@
 #include "MeshInstance/MeshInstance.h"
 #include "UmodelTool/UmodelApp.h"
 #include "Exporters/Exporters.h"
+#include "Viewers/CombinedSceneExport.h"
 #include "GlWindow.h"
 #include "imgui.h"
 
@@ -22,6 +23,51 @@ enum EViewedExportFormat
 	VEF_GLTF,
 	VEF_UEMODEL,
 };
+
+enum ECombinedExportResult
+{
+	CER_None,
+	CER_Ok,
+	CER_Error,
+};
+
+static ECombinedExportResult TryExportCombinedModel(CObjectViewer* viewer, EViewedExportFormat Format, FString& errorOut)
+{
+	if (Format != VEF_PSK && Format != VEF_UEMODEL)
+		return CER_None;
+
+	FCombinedExportScene scene;
+	if (!BuildCombinedExportScene(viewer, GExportLods, scene))
+	{
+		if (!scene.Error.IsEmpty())
+		{
+			errorOut = scene.Error;
+			return CER_Error;
+		}
+		return CER_None;
+	}
+
+	TRY {
+		BeginExport();
+		if (scene.Kind == FCombinedExportScene::SKELETAL)
+		{
+			if (Format == VEF_PSK) ExportPsk(scene.SkelMesh);
+			else ExportSkeletalMeshUEModel(scene.SkelMesh);
+		}
+		else
+		{
+			if (Format == VEF_PSK) ExportStaticMesh(scene.StatMesh);
+			else ExportStaticMeshUEModel(scene.StatMesh);
+		}
+		EndExport(true);
+	} CATCH {
+		EndExport(false);
+		GError.Reset();
+		errorOut = "Model export failed; see the log";
+		return CER_Error;
+	}
+	return CER_Ok;
+}
 
 static void ExportViewedModel(CObjectViewer* viewer, EViewedExportFormat Format)
 {
@@ -42,6 +88,19 @@ static void ExportViewedModel(CObjectViewer* viewer, EViewedExportFormat Format)
 	if (Format == VEF_MD5 && !SkelMesh)
 	{
 		UITheme::PushToast("MD5 export supports skeletal meshes only", UITheme::TOAST_WARNING);
+		return;
+	}
+
+	FString CombinedErr;
+	ECombinedExportResult CombinedResult = TryExportCombinedModel(viewer, Format, CombinedErr);
+	if (CombinedResult == CER_Ok)
+	{
+		UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s", Obj->Name);
+		return;
+	}
+	if (CombinedResult == CER_Error)
+	{
+		UITheme::PushToastFormatted(UITheme::TOAST_ERROR, 3.5f, "%s", *CombinedErr);
 		return;
 	}
 
@@ -120,6 +179,20 @@ bool ExportViewedModelAuto(CObjectViewer* viewer, const char* format, const char
 	GSettings.Export.SkeletalMeshFormat = MeshFmt;
 	GSettings.Export.StaticMeshFormat = MeshFmt;
 	GSettings.Export.Apply();
+
+	FString CombinedErr;
+	ECombinedExportResult CombinedResult = TryExportCombinedModel(viewer, Fmt, CombinedErr);
+	if (CombinedResult == CER_Ok)
+	{
+		UITheme::PushToastFormatted(UITheme::TOAST_SUCCESS, 3.5f, "Exported %s", Obj->Name);
+		return true;
+	}
+	if (CombinedResult == CER_Error)
+	{
+		errorOut = CombinedErr;
+		return false;
+	}
+
 	TRY {
 		BeginExport();
 		switch (Fmt)

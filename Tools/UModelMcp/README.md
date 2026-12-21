@@ -152,7 +152,11 @@ Actions and fields:
   `anim_filter_set` (`text`), `anim_filter_type_set` (`type 0..2`), `fps_hud_set` (`value`).
 - Export: `export` (`format: psk|md5|gltf|uemodel`, `out_dir?`) — same route as File → Export
   Viewed Model; `out_dir` becomes the current export path and `format` updates the in-memory
-  skeletal/static mesh format settings (visible in Options), not just this one export.
+  skeletal/static mesh format settings (visible in Options), not just this one export. For `psk`
+  and `uemodel`, if models are appended in the viewer, the export combines the base and appended
+  scene models into one base-named model file (shared-skeleton parts keep their rig, attached
+  props are rigid-bound, materials/textures are written beside it); with no appended models the
+  single-model behavior is unchanged, and `md5`/`gltf` remain base-only.
 
 State `viewer` includes object name/class, viewer kind, loaded packages, LOD/UV counts/indices,
 display flags, layout, `skeleton`, `animation` (set name, names, selected index/name, frame,
