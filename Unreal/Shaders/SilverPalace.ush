@@ -64,6 +64,18 @@ uniform sampler2D spMatcapTex;
 #if SP_HAS_FACE
 uniform sampler2D spFaceLineTex;
 #endif
+#if SP_HAS_REACTOR_CENTRAL
+uniform sampler2D spReactorCentralTex;
+#endif
+#if SP_HAS_REACTOR_REFRACTION
+uniform sampler2D spReactorRefractionTex;
+#endif
+#if SP_HAS_REACTOR_FLOW_COLOR
+uniform sampler2D spReactorFlowColorTex;
+#endif
+#if SP_HAS_REACTOR_FLOW_MASK
+uniform sampler2D spReactorFlowMaskTex;
+#endif
 
 uniform int lightingMode;
 uniform float lightIntensity;
@@ -106,6 +118,12 @@ uniform vec4 spMatcapParams;
 uniform vec4 spRimShadow;
 uniform vec4 spFaceParams;
 uniform vec4 spEmissiveColor;
+uniform vec4 spReactorBaseColor;
+uniform vec4 spReactorEdgeColor;
+uniform vec4 spReactorCenterColor;
+uniform vec4 spReactorFlowTint;
+uniform vec4 spReactorCentralTile;
+uniform vec4 spReactorParams;
 
 void VertexShaderMain()
 {
@@ -127,6 +145,41 @@ void VertexShaderMain()
 void PixelShaderMain()
 {
 	vec2 uv = gl_TexCoord[0].st;
+#if SP_MASTER_REACTOR
+	// Self-illuminated energy/flowlight material (GeneralReactor).
+	vec2 reactorUV = uv;
+	vec2 reactorTile = spReactorCentralTile.xy;
+	if (reactorTile.x <= 0.0) reactorTile.x = 1.0;
+	if (reactorTile.y <= 0.0) reactorTile.y = 1.0;
+	reactorUV = uv * reactorTile + spReactorCentralTile.zw;
+#if SP_HAS_REACTOR_REFRACTION
+	vec2 reactorNoiseUV = uv * 2.0 + vec2(spTime * 0.03, -spTime * 0.02);
+	vec3 reactorNoise = texture2D(spReactorRefractionTex, reactorNoiseUV).rgb;
+	reactorUV += (reactorNoise.rg - 0.5) * spReactorParams.y * 0.08;
+#endif
+	vec3 reactorColor = spReactorBaseColor.rgb;
+#if SP_HAS_REACTOR_CENTRAL
+	vec3 reactorCentral = texture2D(spReactorCentralTex, reactorUV).rgb;
+	float reactorLum = dot(reactorCentral, vec3(0.333333));
+	float reactorMix = smoothstep(0.02, 0.65, reactorLum);
+	vec3 reactorTint = mix(spReactorEdgeColor.rgb, spReactorCenterColor.rgb, reactorMix);
+	reactorColor += reactorCentral * reactorTint * spReactorParams.x;
+#else
+	reactorColor += spReactorCenterColor.rgb * spReactorParams.x * 0.2;
+#endif
+#if SP_HAS_REACTOR_FLOW_COLOR
+	vec2 reactorFlowUV = uv * vec2(2.0, 2.0) + vec2(spTime * 0.06, -spTime * 0.04);
+	vec3 reactorFlowSample = texture2D(spReactorFlowColorTex, reactorFlowUV).rgb;
+	float reactorFlowMask = 1.0;
+#if SP_HAS_REACTOR_FLOW_MASK
+	vec3 reactorMaskSample = texture2D(spReactorFlowMaskTex, uv + vec2(0.0, spTime * 0.05)).rgb;
+	reactorFlowMask = max(reactorMaskSample.r, max(reactorMaskSample.g, reactorMaskSample.b));
+#endif
+	reactorColor += reactorFlowSample * spReactorFlowTint.rgb * reactorFlowMask * spReactorParams.z;
+#endif
+	gl_FragColor = vec4(reactorColor * max(lightIntensity, 0.0), 1.0);
+	return;
+#endif
 #if SP_HAS_BASE
 	vec4 baseSample = texture2D(spBaseTex, uv);
 	vec3 baseColor = baseSample.rgb;
@@ -270,16 +323,19 @@ void PixelShaderMain()
 	vec3 F0 = mix(vec3(0.04 * specScale), baseColor, metallic);
 	vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
 	vec3 specBRDF = D * G * F / max(4.0 * NdotL * NdotV, 0.001);
+	vec3 diffuseColor = baseColor * (1.0 - metallic);
 
 	vec3 ambientLight = iblAmbient * ao;
 	vec3 diffuseLight = ambientLight + keyColor * (NdotL + 0.18) + fillColor * NdotLFill * 0.55 + rimColor * NdotLRim * 0.45;
-	vec3 color = baseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
-	color *= mix(1.0, 1.0 - metallic * 0.75, 0.6);
-	color += specBRDF * keyColor * NdotL * 1.15;
+	vec3 color = diffuseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
+	color += specBRDF * keyColor * NdotL * 1.25;
 	vec3 halfFill = normalize(nFillDir + nEye);
 	float NdotHFill = max(dot(normal, halfFill), 0.0);
 	color += F * pow(NdotHFill, mix(8.0, 96.0, 1.0 - roughness)) * fillColor * 0.35;
-	color += baseColor * metallic * iblAmbient * 1.4 * (0.45 + 0.55 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 3.0));
+	// Metallic albedo acts as F0 reflection; keep environment reflections
+	// bounded so bright silver-arm textures do not blow out to blue-white.
+	float envFresnel = 0.5 + 0.9 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 3.0);
+	color += F0 * iblAmbient * envFresnel * mix(1.0, ao, 0.6);
 	color += toonEmission;
 
 	// Anisotropic / hair highlights.
@@ -389,8 +445,12 @@ void PixelShaderMain()
 	color += spGlitterColor.rgb * gBase + vec3(1.0, 0.95, 0.85) * gHigh;
 #endif
 
-	// Emissive fallback color.
+	// Constant emissive tint fallback only when the material has no emissive
+	// mask. Masked materials (e.g. Equip01_A with a near-black 1x1 E texture)
+	// must not receive their Emissive Color vector across the entire surface.
+#if !SP_HAS_FIREMASK
 	color += spEmissiveColor.rgb * spEmissiveColor.a;
+#endif
 
 	gl_FragColor = vec4(color, alpha);
 }

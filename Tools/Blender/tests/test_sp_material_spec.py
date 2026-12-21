@@ -27,6 +27,9 @@ class TestNormalizationAndClassification(unittest.TestCase):
         self.assertEqual(sp.classify_master_name("MIT_Skin_EmissiveFire"), "skin")
         self.assertEqual(sp.classify_master_name("M_NewHair"), "new_hair")
         self.assertEqual(sp.classify_master_name("MIT_Face"), "face")
+        self.assertEqual(sp.classify_master_name("M_NewReactor"), "reactor")
+        self.assertEqual(sp.classify_master_name("MIT_GeneralReactor_FlowLight"), "reactor")
+        self.assertEqual(sp.classify_master_name("MIT_GeneralReactor"), "reactor")
         self.assertEqual(sp.classify_master_name("M_EyeMatcap"), "eye_matcap")
         self.assertEqual(sp.classify_master_name("MIT_EyeLenses"), "eye_lens")
         self.assertEqual(sp.classify_master_name("M_IrisRing"), "iris_ring")
@@ -62,6 +65,10 @@ class TestNormalizationAndClassification(unittest.TestCase):
             ("Face Line", "T_NPC_C_FaceLine_002", "face_line"),
             ("?Mobile?DropMatcap", "T_Matcap_57", "matcap"),
             ("Flowmap", "T_Flow", "flow_map"),
+            ("Central Tex", "T_gravity", "reactor_central_tex"),
+            ("Refraction Map", "T_Noise_2", "reactor_refraction_map"),
+            ("FlowLight_ColorTex", "T_FX_Noise_402", "reactor_flow_color"),
+            ("FlowLight_Mask", "T_FX_Reactor_FlowLight_01", "reactor_flow_mask"),
             ("firetex", "T_FX_FireAll", "emissive_fire_mask"),
             ("noise", "T_FX_Fire2_0_Noise", "distortion_map"),
             ("UnknownParam", "T_Unknown", "none"),
@@ -81,6 +88,8 @@ class TestNormalizationAndClassification(unittest.TestCase):
         self.assertIsNone(sp.is_silver_palace_signature([], ["BaseMap"]))
         self.assertEqual(sp.is_silver_palace_signature([], ["BaseMap", "MRA Map"]), "generic")
         self.assertEqual(sp.is_silver_palace_signature(["M_CharacterPBR"], []), "character_pbr")
+        self.assertEqual(sp.is_silver_palace_signature(["M_NewReactor"], []), "reactor")
+        self.assertEqual(sp.is_silver_palace_signature(["MIT_GeneralReactor_FlowLight"], []), "reactor")
         self.assertIsNone(sp.is_silver_palace_signature(["M_OtherGameMaterial"], ["Foo", "Bar"]))
         self.assertEqual(sp.is_silver_palace_signature([], ["Lighting Blend Mask", "Wet Mask"]), "generic")
         # Ordinary UE BaseColor/Diffuse + Normal pairs are not SP-distinctive.
@@ -536,8 +545,9 @@ BasePropertyOverrides =
             "glitter_mask": "G",
         })
         r = sp.build_sp_feature_recipe(body)
-        for key in ("pbr", "mra", "fresnel", "fire", "wet", "aniso", "glitter", "hair", "eye", "face", "crystal"):
+        for key in ("pbr", "mra", "fresnel", "fire", "wet", "aniso", "glitter", "hair", "eye", "face", "crystal", "reactor"):
             self.assertIn(key, r)
+        self.assertFalse(r["reactor"])
         self.assertTrue(r["pbr"] and r["mra"] and r["fresnel"] and r["fire"] and r["wet"] and r["aniso"] and r["glitter"])
         self.assertFalse(r["hair"] or r["eye"] or r["face"] or r["crystal"])
         hair = make("new_hair", {"base_map": "D", "hair_gradient": "H", "matcap": "M"})
@@ -553,6 +563,15 @@ BasePropertyOverrides =
         face = make("face", {"base_map": "D", "lighting_blend_mask": "LB"})
         rf = sp.build_sp_feature_recipe(face)
         self.assertTrue(rf["face"] and rf["fresnel"])
+        reactor = make("reactor", {
+            "reactor_central_tex": "T_gravity",
+            "reactor_refraction_map": "T_Noise_2",
+            "reactor_flow_color": "T_FX_Noise_402",
+            "reactor_flow_mask": "T_FX_Reactor_FlowLight_01",
+        })
+        rr = sp.build_sp_feature_recipe(reactor)
+        self.assertTrue(rr["pbr"] and rr["reactor"])
+        self.assertFalse(rr["fresnel"] or rr["hair"] or rr["eye"])
         self.assertIn("tuning", r)
         self.assertIn("specular_scale", r["tuning"])
 

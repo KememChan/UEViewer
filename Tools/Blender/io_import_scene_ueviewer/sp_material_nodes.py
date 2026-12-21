@@ -27,6 +27,8 @@ _COLOR_ROLES = {
     sp.ROLE_FACE_LINE,
     sp.ROLE_MATCAP,
     sp.ROLE_HAIR_GRADIENT,
+    sp.ROLE_REACTOR_CENTRAL_TEX,
+    sp.ROLE_REACTOR_FLOW_COLOR,
 }
 
 _ALL_ROLES = (
@@ -49,6 +51,10 @@ _ALL_ROLES = (
     sp.ROLE_HAIR_SHADOW_NOISE,
     sp.ROLE_FACE_LINE,
     sp.ROLE_MATCAP,
+    sp.ROLE_REACTOR_CENTRAL_TEX,
+    sp.ROLE_REACTOR_REFRACTION_MAP,
+    sp.ROLE_REACTOR_FLOW_COLOR,
+    sp.ROLE_REACTOR_FLOW_MASK,
 )
 
 
@@ -401,17 +407,22 @@ def _build_toon(nt, spec, base_socket, state):
     toon_mul = _mix_color(nt, 0.35, toon_tint, mid_col, blend_type="MIX", name="SP_ToonMul", loc=(-480, 220))
     base_socket = _mix_color(nt, factor, base_socket, toon_mul, blend_type="MULTIPLY", name="SP_ToonBase", loc=(-250, 300))
 
-    # Fresnel rim contribution (fed to emission blend later).
-    fres_light = _rgba(spec.get_vector("Fresnel In Light Color", (0.6, 0.31, 0.2, 1.0)))
-    fres_shade = _rgba(spec.get_vector("Fresnel In Shade Color", (0.5, 0.12, 0.09, 1.0)))
-    fres_strength = spec.get_scalar("Fresnel Light Strength", 0.55)
-    fres_col = _mix_color(nt, lit_factor, fres_shade, fres_light, blend_type="MIX", name="SP_FresnelColor", loc=(-700, -330))
-    fres_fac = _math(
-        nt, "MULTIPLY", facing, max(0.0, float(fres_strength)) * 0.25,
-        clamp=True, name="SP_FresnelStrength", loc=(-700, -520),
-    )
-    fres_rim = _mix_color(nt, fres_fac, (0.0, 0.0, 0.0, 1.0), fres_col, blend_type="MIX", name="SP_FresnelRim", loc=(-450, -360))
-    state["emission_sockets"].append(fres_rim)
+    # Fresnel rim contribution (fed to emission blend later). Only add it when
+    # the material actually defines Fresnel colors; do not inject warm defaults
+    # into materials that never enable the Fresnel feature.
+    fres_light_val = spec.get_vector("Fresnel In Light Color")
+    fres_shade_val = spec.get_vector("Fresnel In Shade Color")
+    if fres_light_val is not None or fres_shade_val is not None:
+        fres_light = _rgba(fres_light_val, (0.0, 0.0, 0.0, 1.0))
+        fres_shade = _rgba(fres_shade_val, (0.0, 0.0, 0.0, 1.0))
+        fres_strength = spec.get_scalar("Fresnel Light Strength", 0.55)
+        fres_col = _mix_color(nt, lit_factor, fres_shade, fres_light, blend_type="MIX", name="SP_FresnelColor", loc=(-700, -330))
+        fres_fac = _math(
+            nt, "MULTIPLY", facing, max(0.0, float(fres_strength)) * 0.25,
+            clamp=True, name="SP_FresnelStrength", loc=(-700, -520),
+        )
+        fres_rim = _mix_color(nt, fres_fac, (0.0, 0.0, 0.0, 1.0), fres_col, blend_type="MIX", name="SP_FresnelRim", loc=(-450, -360))
+        state["emission_sockets"].append(fres_rim)
     return base_socket
 
 
@@ -628,6 +639,98 @@ def _build_glitter(nt, spec, state):
     return _mix_color(nt, factor, (0.0, 0.0, 0.0, 1.0), color, blend_type="MIX", name="SP_GlitterEmission", loc=(150, -1850))
 
 
+def _build_reactor(nt, spec, state):
+    """Build GeneralReactor/FlowLight self-illuminated energy emission."""
+    tex = state["textures"]
+    uv = state["uv_socket"]
+    time_socket = state["time_socket"]
+    base_color = _rgba(spec.get_vector("Base Color", (0.0, 0.0, 0.0, 1.0)), (0.0, 0.0, 0.0, 1.0))
+    edge_color = _rgba(spec.get_vector("Edge Color Tint", (0.0, 0.0, 0.0, 1.0)), (0.0, 0.0, 0.0, 1.0))
+    center_color = _rgba(spec.get_vector("Center Color Tint", (0.37, 0.33, 1.0, 1.0)), (0.37, 0.33, 1.0, 1.0))
+    flow_tint_val = spec.get_vector("FlowLightColor")
+    flow_tint = _rgba(flow_tint_val, center_color) if flow_tint_val is not None else center_color
+    intensity = max(0.0, float(spec.get_scalar("Central Tex Total Intensity", 3.0)))
+    flow_intensity = max(intensity * 0.5, 0.5)
+
+    result = _rgba(base_color)
+    central_node = tex.get(sp.ROLE_REACTOR_CENTRAL_TEX)
+    if central_node is not None:
+        tile = _rgba(spec.get_vector("Central Tex Tilling and Offset", (0.0, 0.0, 0.5, 0.5)), (0.0, 0.0, 0.5, 0.5))
+        tx = tile[0] if tile[0] > 0.0 else 1.0
+        ty = tile[1] if tile[1] > 0.0 else 1.0
+        if uv is not None:
+            try:
+                mapping = _add_scroll_mapping(
+                    nt, "SP_ReactorCentralMapping", uv,
+                    (tx, ty), (tile[2], tile[3]), (0.0, 0.0), time_socket,
+                    loc=(-1300, -1100),
+                )
+                nt.links.new(mapping, central_node.inputs["Vector"])
+            except Exception:
+                pass
+        lum = _rgb_to_bw(nt, central_node.outputs["Color"], name="SP_ReactorCentralLum", loc=(-1000, -1200))
+        mixfac = _math(nt, "MULTIPLY", lum, 2.0, clamp=True, name="SP_ReactorCenterFactor", loc=(-800, -1200))
+        tint = _mix_color(nt, mixfac, edge_color, center_color, blend_type="MIX", name="SP_ReactorTint", loc=(-800, -1000))
+        central_tinted = _mix_color(
+            nt, 1.0, central_node.outputs["Color"], tint, blend_type="MULTIPLY",
+            name="SP_ReactorCentralTinted", loc=(-600, -1100),
+        )
+        scale = _rgba((intensity, intensity, intensity, 1.0), (1.0, 1.0, 1.0, 1.0))
+        central_glow = _mix_color(
+            nt, 1.0, central_tinted, scale, blend_type="MULTIPLY",
+            name="SP_ReactorCentralGlow", loc=(-400, -1100),
+        )
+        result = _mix_color(
+            nt, 1.0, result, central_glow, blend_type="ADD",
+            name="SP_ReactorBaseGlow", loc=(-200, -1000),
+        )
+
+    flow_node = tex.get(sp.ROLE_REACTOR_FLOW_COLOR)
+    if flow_node is not None:
+        if uv is not None:
+            try:
+                flow_mapping = _add_scroll_mapping(
+                    nt, "SP_ReactorFlowMapping", uv,
+                    (2.0, 2.0), (0.0, 0.0), (0.06, -0.04), time_socket,
+                    loc=(-1300, -1250),
+                )
+                nt.links.new(flow_mapping, flow_node.inputs["Vector"])
+            except Exception:
+                pass
+        flow_col = _mix_color(
+            nt, 1.0, flow_node.outputs["Color"], _rgba(flow_tint, center_color),
+            blend_type="MULTIPLY", name="SP_ReactorFlowTint", loc=(-600, -1250),
+        )
+        flow_mask = 1.0
+        mask_node = tex.get(sp.ROLE_REACTOR_FLOW_MASK)
+        if mask_node is not None:
+            if uv is not None:
+                try:
+                    mask_mapping = _add_scroll_mapping(
+                        nt, "SP_ReactorFlowMaskMapping", uv,
+                        (1.0, 1.0), (0.0, 0.0), (0.0, 0.05), time_socket,
+                        loc=(-1300, -1400),
+                    )
+                    nt.links.new(mask_mapping, mask_node.inputs["Vector"])
+                except Exception:
+                    pass
+            flow_mask = _rgb_to_bw(nt, mask_node.outputs["Color"], name="SP_ReactorFlowMaskBW", loc=(-1000, -1400))
+        flow_masked = _mix_color(
+            nt, 1.0, flow_col, flow_mask, blend_type="MULTIPLY",
+            name="SP_ReactorFlowMasked", loc=(-400, -1250),
+        )
+        flow_scale = _rgba((flow_intensity, flow_intensity, flow_intensity, 1.0), (1.0, 1.0, 1.0, 1.0))
+        flow_glow = _mix_color(
+            nt, 1.0, flow_masked, flow_scale, blend_type="MULTIPLY",
+            name="SP_ReactorFlowGlow", loc=(-200, -1250),
+        )
+        result = _mix_color(
+            nt, 1.0, result, flow_glow, blend_type="ADD",
+            name="SP_ReactorGlow", loc=(0, -1100),
+        )
+    return result
+
+
 def _build_matcap(nt, spec, base_socket, state):
     tex = state["textures"]
     matcap_node = tex.get(sp.ROLE_MATCAP)
@@ -832,7 +935,7 @@ def build_silverpalace_material(material, spec, search_dirs, options):
     base_node = tex.get(sp.ROLE_BASE_MAP)
     if base_node is not None:
         base_socket = base_node.outputs["Color"]
-    elif spec.master == sp.MASTER_HAIR_FIRE:
+    elif spec.master in (sp.MASTER_HAIR_FIRE, sp.MASTER_REACTOR):
         base_socket = (0.0, 0.0, 0.0, 1.0)
     else:
         base_socket = (0.8, 0.8, 0.8, 1.0)
@@ -940,6 +1043,12 @@ def build_silverpalace_material(material, spec, search_dirs, options):
         _set_or_link(nt, base_color_sock, base_socket)
     if rough_sock is not None:
         _set_or_link(nt, rough_sock, rough_socket)
+
+    # Reactor/FlowLight emission.
+    if recipe.get("reactor"):
+        reactor_emit = _build_reactor(nt, spec, state)
+        if reactor_emit is not None:
+            state["emission_sockets"].append(reactor_emit)
 
     # Fire and glitter emission.
     if recipe.get("fire"):

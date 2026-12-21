@@ -13,6 +13,7 @@ enum class ESPMasterKind
 {
 	Unknown = 0,
 	Generic,
+	Reactor,
 	CharacterPBR,
 	Skin,
 	NewHair,
@@ -50,6 +51,10 @@ enum class ESPTextureRole
 	FlowMap,
 	LavaNoise,
 	RainDrop,
+	ReactorCentralTex,
+	ReactorRefractionMap,
+	ReactorFlowColor,
+	ReactorFlowMask,
 	Count,
 };
 

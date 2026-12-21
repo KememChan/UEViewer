@@ -144,6 +144,8 @@ bool SPClassifyMasterName(const char* AncestorName, ESPMasterKind& OutKind)
 		{ "irisring", ESPMasterKind::IrisRing },
 		{ "eye", ESPMasterKind::Eye },
 		{ "newhair", ESPMasterKind::NewHair },
+		{ "newreactor", ESPMasterKind::Reactor },
+		{ "generalreactor", ESPMasterKind::Reactor },
 		{ "characterpbr", ESPMasterKind::CharacterPBR },
 		{ "skin", ESPMasterKind::Skin },
 		{ "face", ESPMasterKind::Face },
@@ -179,6 +181,13 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	if (HAS(p, "crown light") || HAS(p, "crownlight")) return ESPTextureRole::CrownLight;
 	if (HAS(p, "face line") || HAS(p, "faceline")) return ESPTextureRole::FaceLine;
 	if (HAS(p, "matcap")) return ESPTextureRole::Matcap;
+	if (HAS(p, "central tex") || HAS(p, "centraltex") || HAS(p, "central texture") || HAS(p, "centraltexture")) return ESPTextureRole::ReactorCentralTex;
+	if (HAS(p, "refraction map") || HAS(p, "refractionmap")) return ESPTextureRole::ReactorRefractionMap;
+	if (HAS(p, "flowlight") || HAS(p, "flow light"))
+	{
+		if (HAS(p, "mask")) return ESPTextureRole::ReactorFlowMask;
+		if (HAS(p, "color") || HAS(p, "colour")) return ESPTextureRole::ReactorFlowColor;
+	}
 	if (HAS(p, "flowmap") || HAS(p, "flow map")) return ESPTextureRole::FlowMap;
 	if (HAS(p, "distortion") || HAS(p, "lava")) return ESPTextureRole::DistortionMap;
 	if (HAS(p, "drips") || HAS(p, "drip")) return ESPTextureRole::DripsTex;
@@ -195,6 +204,9 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	// Texture-name fallback when parameter names are generic/empty.
 	if (HAS(t, "fireall") || HAS(t, "fire_all")) return ESPTextureRole::EmissiveFireMask;
 	if (HAS(t, "fire") && HAS(t, "noise")) return ESPTextureRole::DistortionMap;
+	if (HAS(t, "gravity")) return ESPTextureRole::ReactorCentralTex;
+	if (HAS(t, "reactor") && HAS(t, "flowlight")) return ESPTextureRole::ReactorFlowMask;
+	if (HAS(t, "fx_noise_402") || HAS(t, "fx_noise_511")) return ESPTextureRole::ReactorFlowColor;
 	if (HAS(t, "hairgradient")) return ESPTextureRole::HairGradient;
 	if (HAS(t, "hairmask")) return ESPTextureRole::HairMask;
 	if (HAS(t, "crownlight")) return ESPTextureRole::CrownLight;
@@ -321,6 +333,7 @@ const char* SPMasterKindName(ESPMasterKind Kind)
 	switch (Kind)
 	{
 	case ESPMasterKind::Generic: return "generic";
+	case ESPMasterKind::Reactor: return "reactor";
 	case ESPMasterKind::CharacterPBR: return "character_pbr";
 	case ESPMasterKind::Skin: return "skin";
 	case ESPMasterKind::NewHair: return "new_hair";
@@ -361,6 +374,10 @@ const char* SPTextureRoleName(ESPTextureRole Role)
 	case ESPTextureRole::FlowMap: return "flow_map";
 	case ESPTextureRole::LavaNoise: return "lava_noise";
 	case ESPTextureRole::RainDrop: return "rain_drop";
+	case ESPTextureRole::ReactorCentralTex: return "reactor_central_tex";
+	case ESPTextureRole::ReactorRefractionMap: return "reactor_refraction_map";
+	case ESPTextureRole::ReactorFlowColor: return "reactor_flow_color";
+	case ESPTextureRole::ReactorFlowMask: return "reactor_flow_mask";
 	default: return "none";
 	}
 }

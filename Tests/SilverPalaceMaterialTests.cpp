@@ -24,6 +24,13 @@ static void TestSPSpecNormalizationAndRoles()
 	CHECK(Kind == ESPMasterKind::NewHair);
 	CHECK(SPClassifyMasterName("MIT_Face", Kind));
 	CHECK(Kind == ESPMasterKind::Face);
+	CHECK(SPClassifyMasterName("M_NewReactor", Kind));
+	CHECK(Kind == ESPMasterKind::Reactor);
+	CHECK(SPClassifyMasterName("MIT_GeneralReactor_FlowLight", Kind));
+	CHECK(Kind == ESPMasterKind::Reactor);
+	CHECK(SPClassifyMasterName("MIT_GeneralReactor", Kind));
+	CHECK(Kind == ESPMasterKind::Reactor);
+	CHECK_STR(SPMasterKindName(ESPMasterKind::Reactor), "reactor");
 	CHECK(SPClassifyMasterName("M_EyeMatcap", Kind));
 	CHECK(Kind == ESPMasterKind::EyeMatcap);
 	CHECK(SPClassifyMasterName("MIT_EyeLenses", Kind));
@@ -67,6 +74,15 @@ static void TestSPSpecNormalizationAndRoles()
 	CHECK(SPClassifyTextureRole("Face Line", "T_NPC_C_FaceLine_002") == ESPTextureRole::FaceLine);
 	CHECK(SPClassifyTextureRole("?Mobile?DropMatcap", "T_Matcap_57") == ESPTextureRole::Matcap);
 	CHECK(SPClassifyTextureRole("Flowmap", "T_Flow") == ESPTextureRole::FlowMap);
+	CHECK(SPClassifyTextureRole("Central Tex", "T_gravity") == ESPTextureRole::ReactorCentralTex);
+	CHECK(SPClassifyTextureRole("Refraction Map", "T_Noise_2") == ESPTextureRole::ReactorRefractionMap);
+	CHECK(SPClassifyTextureRole("FlowLight_ColorTex", "T_FX_Noise_402") == ESPTextureRole::ReactorFlowColor);
+	CHECK(SPClassifyTextureRole("FlowLight_Mask", "T_FX_Reactor_FlowLight_01") == ESPTextureRole::ReactorFlowMask);
+	CHECK_STR(SPTextureRoleName(ESPTextureRole::ReactorCentralTex), "reactor_central_tex");
+	CHECK_STR(SPTextureRoleName(ESPTextureRole::ReactorRefractionMap), "reactor_refraction_map");
+	CHECK_STR(SPTextureRoleName(ESPTextureRole::ReactorFlowColor), "reactor_flow_color");
+	CHECK_STR(SPTextureRoleName(ESPTextureRole::ReactorFlowMask), "reactor_flow_mask");
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Reactor, ESPTextureRole::ReactorCentralTex));
 	CHECK(SPClassifyTextureRole("UnknownParam", "T_Unknown") == ESPTextureRole::None);
 	CHECK(SPClassifyTextureRole("BaseMap_Backface", "T_Back_D") == ESPTextureRole::None);
 	CHECK(SPClassifyTextureRole("MRA Map_Backface", "T_Back_MRA") == ESPTextureRole::None);
@@ -328,6 +344,34 @@ static void TestSPResolverChainActivationAndPrecedence()
 	delete Leaf;
 	delete Mid;
 	delete Root;
+
+	// GeneralReactor/FlowLight materials (e.g. Munin Body01_C) must resolve as
+	// structured SP materials instead of falling through to legacy heuristics.
+	SPResetMaterialCache();
+	UMaterial3* ReactorRoot = SPTestNewRoot("M_NewReactor");
+	ReactorRoot->BlendMode = BLEND_Masked;
+	UMaterialInstanceConstant* ReactorMid = SPTestNewMI("MIT_GeneralReactor_FlowLight", ReactorRoot);
+	UMaterialInstanceConstant* ReactorLeaf = SPTestNewMI("MI_Munin_Reactor_Test", ReactorMid);
+	SPTestAddTextureParam(ReactorLeaf, "Central Tex");
+	SPTestAddTextureParam(ReactorLeaf, "Refraction Map");
+	SPTestAddTextureParam(ReactorLeaf, "FlowLight_ColorTex");
+	SPTestAddTextureParam(ReactorLeaf, "FlowLight_Mask");
+	SPTestAddVectorParam(ReactorLeaf, "Center Color Tint", 0.37f, 0.33f, 1.0f, 1.0f);
+	const FSPMaterialSpec* ReactorSpec = SPResolveMaterial(ReactorLeaf);
+	CHECK(ReactorSpec != NULL);
+	if (ReactorSpec)
+	{
+		CHECK(ReactorSpec->MasterKind == ESPMasterKind::Reactor);
+		CHECK(ReactorSpec->FindBinding(ESPTextureRole::ReactorCentralTex) != NULL);
+		CHECK(ReactorSpec->FindBinding(ESPTextureRole::ReactorRefractionMap) != NULL);
+		CHECK(ReactorSpec->FindBinding(ESPTextureRole::ReactorFlowColor) != NULL);
+		CHECK(ReactorSpec->FindBinding(ESPTextureRole::ReactorFlowMask) != NULL);
+		CHECK(ReactorSpec->bIsMasked);
+	}
+	SPResetMaterialCache();
+	delete ReactorLeaf;
+	delete ReactorMid;
+	delete ReactorRoot;
 }
 #endif
 

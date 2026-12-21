@@ -15,6 +15,7 @@ from collections import OrderedDict
 # Master kinds (mirror Unreal/UnrealMaterial/SilverPalaceMaterialSpec.h).
 MASTER_UNKNOWN = "unknown"
 MASTER_GENERIC = "generic"
+MASTER_REACTOR = "reactor"
 MASTER_CHARACTER_PBR = "character_pbr"
 MASTER_SKIN = "skin"
 MASTER_NEW_HAIR = "new_hair"
@@ -28,6 +29,7 @@ MASTER_HAIR_FIRE = "hair_fire"
 
 MASTER_NAMES = (
     MASTER_GENERIC,
+    MASTER_REACTOR,
     MASTER_CHARACTER_PBR,
     MASTER_SKIN,
     MASTER_NEW_HAIR,
@@ -67,6 +69,10 @@ ROLE_MATCAP = "matcap"
 ROLE_FLOW_MAP = "flow_map"
 ROLE_LAVA_NOISE = "lava_noise"
 ROLE_RAIN_DROP = "rain_drop"
+ROLE_REACTOR_CENTRAL_TEX = "reactor_central_tex"
+ROLE_REACTOR_REFRACTION_MAP = "reactor_refraction_map"
+ROLE_REACTOR_FLOW_COLOR = "reactor_flow_color"
+ROLE_REACTOR_FLOW_MASK = "reactor_flow_mask"
 
 TEXTURE_ROLES = (
     ROLE_NONE,
@@ -92,6 +98,10 @@ TEXTURE_ROLES = (
     ROLE_FLOW_MAP,
     ROLE_LAVA_NOISE,
     ROLE_RAIN_DROP,
+    ROLE_REACTOR_CENTRAL_TEX,
+    ROLE_REACTOR_REFRACTION_MAP,
+    ROLE_REACTOR_FLOW_COLOR,
+    ROLE_REACTOR_FLOW_MASK,
 )
 ROLE_NAMES = tuple(r for r in TEXTURE_ROLES if r != ROLE_NONE)
 ROLES = TEXTURE_ROLES
@@ -155,6 +165,8 @@ _MASTER_RULES = (
     ("irisring", MASTER_IRIS_RING),
     ("eye", MASTER_EYE),
     ("newhair", MASTER_NEW_HAIR),
+    ("newreactor", MASTER_REACTOR),
+    ("generalreactor", MASTER_REACTOR),
     ("characterpbr", MASTER_CHARACTER_PBR),
     ("skin", MASTER_SKIN),
     ("face", MASTER_FACE),
@@ -256,6 +268,15 @@ def classify_texture_role(param_name, texture_name=None):
         return ROLE_FACE_LINE
     if "matcap" in p:
         return ROLE_MATCAP
+    if "central tex" in p or "centraltex" in p or "central texture" in p or "centraltexture" in p:
+        return ROLE_REACTOR_CENTRAL_TEX
+    if "refraction map" in p or "refractionmap" in p:
+        return ROLE_REACTOR_REFRACTION_MAP
+    if "flowlight" in p or "flow light" in p:
+        if "mask" in p:
+            return ROLE_REACTOR_FLOW_MASK
+        if "color" in p or "colour" in p:
+            return ROLE_REACTOR_FLOW_COLOR
     if "flowmap" in p or "flow map" in p:
         return ROLE_FLOW_MAP
     if "distortion" in p or "lava" in p:
@@ -295,6 +316,12 @@ def classify_texture_role(param_name, texture_name=None):
         return ROLE_BASE_MAP
 
     # Texture-name fallback when parameter names are generic/empty.
+    if "gravity" in t:
+        return ROLE_REACTOR_CENTRAL_TEX
+    if "reactor" in t and "flowlight" in t:
+        return ROLE_REACTOR_FLOW_MASK
+    if "fx_noise_402" in t or "fx_noise_511" in t:
+        return ROLE_REACTOR_FLOW_COLOR
     if "fireall" in t or "fire_all" in t:
         return ROLE_EMISSIVE_FIRE_MASK
     if "fire" in t and "noise" in t:
@@ -374,6 +401,8 @@ def is_root_reference_role_allowed(master, role):
         )
     if master == MASTER_HAIR_FIRE:
         return role in (ROLE_DISTORTION_MAP, ROLE_EMISSIVE_FIRE_MASK)
+    if master == MASTER_REACTOR:
+        return False
     return False
 
 
@@ -1098,7 +1127,7 @@ def build_sp_feature_recipe(spec):
         return {
             "pbr": False, "mra": False, "fresnel": False, "fire": False,
             "wet": False, "aniso": False, "glitter": False, "hair": False,
-            "eye": False, "face": False, "crystal": False,
+            "eye": False, "face": False, "crystal": False, "reactor": False,
             "tuning": {
                 "specular_scale": 1.0, "roughness_offset": 0.0,
                 "emissive_multiplier": 1.0, "invert_normal_y": True,
@@ -1123,6 +1152,7 @@ def build_sp_feature_recipe(spec):
     eye = master in (MASTER_EYE, MASTER_EYE_MATCAP, MASTER_EYE_LENS, MASTER_IRIS_RING)
     face = master == MASTER_FACE or ROLE_FACE_LINE in roles
     crystal = master == MASTER_CRYSTAL_SHOES
+    reactor = master == MASTER_REACTOR
     pbr = bool(spec.is_recognized() and master != MASTER_UNKNOWN)
     if spec.is_masked or spec.blend_mode == "masked":
         default_blend = "CLIP"
@@ -1142,6 +1172,7 @@ def build_sp_feature_recipe(spec):
         "eye": eye,
         "face": face,
         "crystal": crystal,
+        "reactor": reactor,
         "toon": fresnel,
         "roles": dict(spec.roles),
         "tuning": {

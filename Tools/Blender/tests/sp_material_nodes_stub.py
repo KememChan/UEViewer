@@ -332,6 +332,7 @@ with tempfile.TemporaryDirectory() as td:
     ok = spn.build_silverpalace_material(mat, spec, [td], options)
     assert ok, "build failed"
     node_names = {n.name for n in mat.node_tree.nodes}
+    assert "SP_FresnelRim" not in node_names, "missing Fresnel vectors must not add rim emission"
     for expected in ["SP_Output", "SP_Principled", "SP_Tuning", "SP_Time", "SP_Tex_base_map",
                      "SP_Tex_mra_map", "SP_NormalConverter", "SP_NormalMap", "SP_LBO", "SP_MRASeparate",
                      "SP_WetMaskBW", "SP_FireMapping", "SP_GlitterMaskBW", "SP_MatcapMix", "SP_FaceLineBW"]:
@@ -397,4 +398,27 @@ with tempfile.TemporaryDirectory() as td:
     assert not mat_eye.get("ueviewer_sp_has_alpha", False)
     bsdf_eye = next(n for n in mat_eye.node_tree.nodes if n.name == "SP_Principled")
     assert not bsdf_eye.inputs.get("Alpha").is_linked
+    # GeneralReactor / FlowLight builds emissive graph instead of legacy material.
+    for n in ("T_Gravity", "T_Noise", "T_FlowNoise", "T_FlowMask"):
+        Path(td, n + ".png").write_bytes(b"png")
+    mat_reactor = FakeMaterial("MI_Reactor")
+    spec_reactor = sp.SPMaterialSpec(
+        name="MI_Reactor", master="reactor", blend_mode="masked", is_masked=True,
+        textures={"Central Tex": "T_Gravity", "Refraction Map": "T_Noise",
+                  "FlowLight_ColorTex": "T_FlowNoise", "FlowLight_Mask": "T_FlowMask"},
+        roles={"reactor_central_tex": "T_Gravity", "reactor_refraction_map": "T_Noise",
+               "reactor_flow_color": "T_FlowNoise", "reactor_flow_mask": "T_FlowMask"},
+        scalars={"Central Tex Total Intensity": 3.0, "Refraction Strength": 1.0},
+        vectors={"Center Color Tint": (0.37, 0.33, 1.0, 1.0),
+                 "Edge Color Tint": (0.0, 0.0, 0.0, 1.0),
+                 "Central Tex Tilling and Offset": (0.0, 0.0, 0.5, 0.5)},
+        ancestors=["M_NewReactor", "MIT_GeneralReactor_FlowLight", "MI_Reactor"],
+    )
+    assert spn.build_silverpalace_material(mat_reactor, spec_reactor, [td], options)
+    reactor_nodes = {n.name for n in mat_reactor.node_tree.nodes}
+    for expected in ("SP_ReactorCentralLum", "SP_ReactorTint", "SP_ReactorCentralGlow",
+                     "SP_ReactorFlowTint", "SP_ReactorFlowMaskBW", "SP_ReactorGlow"):
+        assert expected in reactor_nodes, "missing reactor node " + expected
+    assert "SP_FresnelRim" not in reactor_nodes
+    assert mat_reactor["ueviewer_sp_master"] == "reactor"
     print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))

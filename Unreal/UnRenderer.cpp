@@ -884,12 +884,23 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 		ESPTextureRole::JitterNormal, ESPTextureRole::HairShadowNoise,
 		ESPTextureRole::LightingBlendMask, ESPTextureRole::AnisotropyMask,
 	};
+	static const ESPTextureRole ReactorRoles[] =
+	{
+		ESPTextureRole::ReactorCentralTex, ESPTextureRole::ReactorRefractionMap,
+		ESPTextureRole::ReactorFlowColor, ESPTextureRole::ReactorFlowMask,
+		ESPTextureRole::BaseMap, ESPTextureRole::NormalMap, ESPTextureRole::MraMap,
+	};
 	const ESPTextureRole* RoleOrder = DefaultRoles;
 	int RoleCount = ARRAY_COUNT(DefaultRoles);
 	if (Spec->MasterKind == ESPMasterKind::NewHair || Spec->MasterKind == ESPMasterKind::HairFire)
 	{
 		RoleOrder = HairRoles;
 		RoleCount = ARRAY_COUNT(HairRoles);
+	}
+	else if (Spec->MasterKind == ESPMasterKind::Reactor)
+	{
+		RoleOrder = ReactorRoles;
+		RoleCount = ARRAY_COUNT(ReactorRoles);
 	}
 	else if (Spec->MasterKind == ESPMasterKind::Face || Spec->MasterKind == ESPMasterKind::Eye ||
 		Spec->MasterKind == ESPMasterKind::EyeMatcap || Spec->MasterKind == ESPMasterKind::EyeLens ||
@@ -923,6 +934,10 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	bool HasHairShadow = SP_UNIT(HairShadowNoise) >= 0;
 	bool HasMatcap = SP_UNIT(Matcap) >= 0;
 	bool HasFace = SP_UNIT(FaceLine) >= 0;
+	bool HasReactorCentral = SP_UNIT(ReactorCentralTex) >= 0;
+	bool HasReactorRefraction = SP_UNIT(ReactorRefractionMap) >= 0;
+	bool HasReactorFlowColor = SP_UNIT(ReactorFlowColor) >= 0;
+	bool HasReactorFlowMask = SP_UNIT(ReactorFlowMask) >= 0;
 #undef SP_UNIT
 
 	bool HasWetAny = HasWetMask || HasDrips || HasRain;
@@ -953,6 +968,10 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	SPBindRoleTexture(Plan, Spec, ESPTextureRole::HairShadowNoise, SPFB_White);
 	SPBindRoleTexture(Plan, Spec, ESPTextureRole::Matcap, SPFB_Black);
 	SPBindRoleTexture(Plan, Spec, ESPTextureRole::FaceLine, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::ReactorCentralTex, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::ReactorRefractionMap, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::ReactorFlowColor, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::ReactorFlowMask, SPFB_Black);
 	glActiveTexture(GL_TEXTURE0);
 
 	if (!shader.IsValid())
@@ -962,6 +981,7 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 		switch (Spec->MasterKind)
 		{
 		case ESPMasterKind::Generic: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_GENERIC"); break;
+		case ESPMasterKind::Reactor: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_REACTOR"); break;
 		case ESPMasterKind::CharacterPBR: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_CHARACTER_PBR"); break;
 		case ESPMasterKind::Skin: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_SKIN"); break;
 		case ESPMasterKind::NewHair: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_NEW_HAIR"); break;
@@ -999,6 +1019,10 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 		SP_DEFINE(HasHairShadow, "SP_HAS_HAIRSHADOW");
 		SP_DEFINE(HasMatcap, "SP_HAS_MATCAP");
 		SP_DEFINE(HasFace, "SP_HAS_FACE");
+		SP_DEFINE(HasReactorCentral, "SP_HAS_REACTOR_CENTRAL");
+		SP_DEFINE(HasReactorRefraction, "SP_HAS_REACTOR_REFRACTION");
+		SP_DEFINE(HasReactorFlowColor, "SP_HAS_REACTOR_FLOW_COLOR");
+		SP_DEFINE(HasReactorFlowMask, "SP_HAS_REACTOR_FLOW_MASK");
 		SP_DEFINE(Spec->bTwoSided, "SP_TWO_SIDED");
 #undef SP_DEFINE
 		if (!GL_TryMakeShader(shader, SilverPalace_ush, defines))
@@ -1038,6 +1062,10 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	SP_SET_SAMPLER(HairShadowNoise, "spHairShadowTex");
 	SP_SET_SAMPLER(Matcap, "spMatcapTex");
 	SP_SET_SAMPLER(FaceLine, "spFaceLineTex");
+	SP_SET_SAMPLER(ReactorCentralTex, "spReactorCentralTex");
+	SP_SET_SAMPLER(ReactorRefractionMap, "spReactorRefractionTex");
+	SP_SET_SAMPLER(ReactorFlowColor, "spReactorFlowColorTex");
+	SP_SET_SAMPLER(ReactorFlowMask, "spReactorFlowMaskTex");
 #undef SP_SET_SAMPLER
 
 	float Metallic = 0.0f;
@@ -1051,14 +1079,16 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 
 	shader.SetUniform("spColorOffsetLight", SPVec4(SPGetVector(Spec, "Color Offset in Light", 1.0f, 1.0f, 1.0f, 1.0f)));
 	shader.SetUniform("spColorOffsetShade", SPVec4(SPGetVector(Spec, "Color Offset in Shade", 1.0f, 1.0f, 1.0f, 1.0f)));
-	shader.SetUniform("spDividingLineColor", SPVec4(SPGetVector(Spec, "DividingLine Color", 0.7f, 0.5f, 0.4f, 1.0f)));
+	// Absent toon/Fresnel vectors mean the feature is disabled. Do not inject
+	// warm fallback colors into materials (e.g. Munin) that never define them.
+	shader.SetUniform("spDividingLineColor", SPVec4(SPGetVector(Spec, "DividingLine Color", 0.0f, 0.0f, 0.0f, 1.0f)));
 	shader.SetUniform("spDividingParams", SPVec4(
 		SPGetScalar(Spec, "DividingLine Offset", 0.5f),
 		SPGetScalar(Spec, "DividingLine Width Hard", 0.265f),
 		SPGetScalar(Spec, "DividingLine Light Offset", 0.65f),
 		SPGetScalar(Spec, "DividingLine Shade Offset", 0.4f)));
-	shader.SetUniform("spFresnelLightColor", SPVec4(SPGetVector(Spec, "Fresnel In Light Color", 0.6f, 0.31f, 0.2f, 1.0f)));
-	shader.SetUniform("spFresnelShadeColor", SPVec4(SPGetVector(Spec, "Fresnel In Shade Color", 0.5f, 0.12f, 0.09f, 1.0f)));
+	shader.SetUniform("spFresnelLightColor", SPVec4(SPGetVector(Spec, "Fresnel In Light Color", 0.0f, 0.0f, 0.0f, 1.0f)));
+	shader.SetUniform("spFresnelShadeColor", SPVec4(SPGetVector(Spec, "Fresnel In Shade Color", 0.0f, 0.0f, 0.0f, 1.0f)));
 	shader.SetUniform("spFresnelParams", SPVec4(
 		SPGetScalar(Spec, "Fresnel Light Strength", 0.55f),
 		SPGetScalar(Spec, "Fresnel Shade Strength", 0.6f),
@@ -1170,6 +1200,24 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	if (Spec->GetVector("Emissive Color", Emissive) || Spec->GetVector("Emissive", Emissive))
 		Emissive.A = 1.0f;
 	shader.SetUniform("spEmissiveColor", SPVec4(Emissive));
+
+	// GeneralReactor / FlowLight energy material (e.g. Munin Body01_C).
+	FLinearColor ReactorBase = SPGetVector(Spec, "Base Color", 0.0f, 0.0f, 0.0f, 1.0f);
+	FLinearColor ReactorEdge = SPGetVector(Spec, "Edge Color Tint", 0.0f, 0.0f, 0.0f, 1.0f);
+	FLinearColor ReactorCenter = SPGetVector(Spec, "Center Color Tint", 0.37f, 0.33f, 1.0f, 1.0f);
+	FLinearColor ReactorFlowTint;
+	if (!Spec->GetVector("FlowLightColor", ReactorFlowTint))
+		ReactorFlowTint = ReactorCenter;
+	FLinearColor ReactorTile = SPGetVector(Spec, "Central Tex Tilling and Offset", 0.0f, 0.0f, 0.5f, 0.5f);
+	float ReactorIntensity = SPGetScalar(Spec, "Central Tex Total Intensity", 3.0f);
+	float ReactorRefraction = SPGetScalar(Spec, "Refraction Strength", 1.0f);
+	shader.SetUniform("spReactorBaseColor", SPVec4(ReactorBase));
+	shader.SetUniform("spReactorEdgeColor", SPVec4(ReactorEdge));
+	shader.SetUniform("spReactorCenterColor", SPVec4(ReactorCenter));
+	shader.SetUniform("spReactorFlowTint", SPVec4(ReactorFlowTint));
+	shader.SetUniform("spReactorCentralTile", SPVec4(ReactorTile));
+	shader.SetUniform("spReactorParams", SPVec4(
+		ReactorIntensity, ReactorRefraction, max(ReactorIntensity * 0.5f, 0.5f), 1.0f));
 
 	return true;
 
