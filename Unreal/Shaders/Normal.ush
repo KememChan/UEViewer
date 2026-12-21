@@ -39,6 +39,7 @@ varying vec4 diffuse, ambient, specular;
 varying vec3 tangentLightDir;
 varying mat3 tbn;
 varying vec3 eyeVertexPos;
+varying vec3 objectViewDir;
 #ifdef NEEDS_TANGENT_TO_WORLD
 varying mat3 tangentToWorld;
 #endif
@@ -61,6 +62,48 @@ uniform sampler2D	maskTex;
 
 uniform int			lightingMode;
 uniform float		lightIntensity;
+uniform vec3		hdriKeyDir;
+
+vec3 hdriNormKeyDir()
+{
+	return normalize(hdriKeyDir);
+}
+vec3 hdriNormFillDir()
+{
+	vec3 keyDir = hdriNormKeyDir();
+	float yaw = atan(keyDir.y, keyDir.x) + 2.44346095;
+	float pitch = -0.43633231;
+	return vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+}
+vec3 hdriNormRimDir()
+{
+	vec3 keyDir = hdriNormKeyDir();
+	float yaw = atan(keyDir.y, keyDir.x) + 3.14159265;
+	float pitch = 0.78539816;
+	return vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+}
+vec3 hdriNormIrradiance(vec3 normalDir)
+{
+	vec3 keyDir = hdriNormKeyDir();
+	vec3 fillDir = hdriNormFillDir();
+	vec3 rimDir = hdriNormRimDir();
+	float sunMode = (lightingMode == 2) ? 1.0 : 0.0;
+	float up = clamp(normalDir.z, -1.0, 1.0);
+	vec3 zenith = mix(vec3(0.34, 0.40, 0.52), vec3(0.28, 0.40, 0.60), sunMode);
+	vec3 horizon = mix(vec3(0.44, 0.49, 0.60), vec3(0.52, 0.58, 0.68), sunMode);
+	vec3 ground = mix(vec3(0.16, 0.165, 0.19), vec3(0.16, 0.15, 0.13), sunMode);
+	vec3 col = mix(ground, mix(horizon, zenith, smoothstep(0.0, 1.0, up)), smoothstep(-0.35, 0.45, up));
+	float keyWrap = max(dot(normalDir, keyDir) * 0.6 + 0.4, 0.0);
+	float fillWrap = max(dot(normalDir, fillDir) * 0.6 + 0.4, 0.0);
+	float rimWrap = max(dot(normalDir, rimDir) * 0.6 + 0.4, 0.0);
+	vec3 keyTint = mix(vec3(1.0, 0.95, 0.88), vec3(1.0, 0.86, 0.68), sunMode);
+	vec3 fillTint = mix(vec3(0.72, 0.80, 0.95), vec3(0.68, 0.78, 0.95), sunMode);
+	vec3 rimTint = mix(vec3(0.80, 0.88, 1.0), vec3(0.95, 0.84, 0.68), sunMode);
+	col += keyTint * (0.09 + 0.16 * keyWrap * keyWrap) * mix(1.0, 1.25, sunMode);
+	col += fillTint * (0.05 + 0.06 * fillWrap * fillWrap);
+	col += rimTint * (0.04 + 0.06 * rimWrap * rimWrap * rimWrap);
+	return col * max(lightIntensity, 0.0) * 1.22;
+}
 
 
 void VertexShaderMain()
@@ -93,6 +136,8 @@ void VertexShaderMain()
 	//?? todo: it's almost 'tbn', shuld review variable names
 	tangentToWorld = mat3(t, b, n);
 #endif
+	vec3 cameraObject = (gl_ModelViewMatrixInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	objectViewDir = normalize(cameraObject - gl_Vertex.xyz);
 }
 
 
@@ -184,13 +229,9 @@ void PixelShaderMain()
 	float NdotL0   = dot(normal, nLightDir);
 	float wrapL0   = clamp((NdotL0 + 0.35) / 1.35, 0.0, 1.0);
 
-	// Blender Studio HDRI Hemispherical Irradiance
-	// World normal gives sky (+Z) vs ground (-Z) bounce
+	// Procedural studio/outdoor HDRI irradiance in object space.
 	vec3 worldNormal = normalize(tangentToWorld * normal);
-	float upFactor   = clamp(worldNormal.z * 0.5 + 0.5, 0.0, 1.0);
-	vec3 skyColor    = vec3(0.36, 0.38, 0.42) * lightIntensity;
-	vec3 groundColor = vec3(0.18, 0.17, 0.16) * lightIntensity;
-	vec3 iblAmbient  = mix(groundColor, skyColor, upFactor);
+	vec3 iblAmbient  = hdriNormIrradiance(worldNormal);
 
 	vec3 totalLight  = iblAmbient + diffuse.rgb * wrapL0;
 

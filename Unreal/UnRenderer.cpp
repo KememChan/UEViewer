@@ -639,6 +639,15 @@ static bool UploadCubeSide(UUnrealMaterial *Tex, int side, bool useSlices = fals
 	Unreal materials support
 -----------------------------------------------------------------------------*/
 
+static CVec3 GetHDRIKeyDirection()
+{
+	float Yaw = GLightYaw * (M_PI / 180.0f);
+	float Pitch = GLightPitch * (M_PI / 180.0f);
+	CVec3 Dir;
+	Dir.Set(cosf(Pitch) * cosf(Yaw), cosf(Pitch) * sinf(Yaw), sinf(Pitch));
+	return Dir;
+}
+
 const CShader &GL_UseGenericShader(GenericShaderType type)
 {
 	guard(GL_UseGenericShader);
@@ -660,6 +669,7 @@ const CShader &GL_UseGenericShader(GenericShaderType type)
 	Sh.SetUniform("eyeLocation", viewOrigin);
 	Sh.SetUniform("lightingMode", GLightingMode);
 	Sh.SetUniform("lightIntensity", GLightIntensity);
+	Sh.SetUniform("hdriKeyDir", GetHDRIKeyDirection());
 	return Sh;
 
 	unguardf("type=%d", type);
@@ -1036,6 +1046,7 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	shader.Use();
 	shader.SetUniform("lightingMode", GLightingMode);
 	shader.SetUniform("lightIntensity", GLightIntensity);
+	shader.SetUniform("hdriKeyDir", GetHDRIKeyDirection());
 
 	if (GSPTimeBase == 0) GSPTimeBase = appMilliseconds();
 	float Time = (float)(unsigned)(appMilliseconds() - GSPTimeBase) * 0.001f;
@@ -1474,6 +1485,7 @@ void GL_NormalmapShader(CShader &shader, CMaterialParams &Params)
 	shader.SetUniform("maskTex",  I_Mask);
 	shader.SetUniform("lightingMode", GLightingMode);
 	shader.SetUniform("lightIntensity", GLightIntensity);
+	shader.SetUniform("hdriKeyDir", GetHDRIKeyDirection());
 
 	unguard;
 }

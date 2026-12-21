@@ -458,8 +458,8 @@ static void CompileShader(GLuint shader, const char *src, const char *defines, c
 	const char *type = isFragShader ? "fragment" : "vertex";
 	src = strchr(src, 0) + 1;
 
-	// prepare source
-	char buffer[16384];
+	// prepare source (Silver Palace shader + feature defines can exceed 16 KB)
+	char buffer[65536];
 	int srcLen = strlen(src);
 	int defLen = defines ? strlen(defines) : 0;
 	assert(defLen + srcLen + 512 < ARRAY_COUNT(buffer));

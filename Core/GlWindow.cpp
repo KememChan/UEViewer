@@ -1007,7 +1007,7 @@ void CApplication::Display()
 	}
 
 	// Calibrated colors and intensities
-	float keyDiffuse[4]  = { 0.70f * GLightIntensity, 0.68f * GLightIntensity, 0.68f * GLightIntensity, 1.0f };
+	float keyDiffuse[4]  = { 0.75f * GLightIntensity, 0.71f * GLightIntensity, 0.66f * GLightIntensity, 1.0f };
 	float keyAmbient[4]  = { 0.25f * GLightIntensity, 0.26f * GLightIntensity, 0.28f * GLightIntensity, 1.0f };
 	float keySpecular[4] = { 0.15f * GLightIntensity, 0.15f * GLightIntensity, 0.15f * GLightIntensity, 1.0f };
 
@@ -1165,7 +1165,7 @@ void CApplication::DrawTexts()
 			"Headlamp"
 		};
 		const char* modeName = (GLightingMode >= 0 && GLightingMode < LIGHTING_LAST) ? modeNames[GLightingMode] : "Custom";
-		DrawTextBottomLeft(S_YELLOW "Light: " S_WHITE "%s  " S_CYAN "Yaw: " S_WHITE "%.0f deg  " S_CYAN "Pitch: " S_WHITE "%.0f deg  " S_CYAN "Brightness: " S_WHITE "%.2fx",
+		DrawTextBottomLeft(S_YELLOW "Light: " S_WHITE "%s  " S_CYAN "HDRI/Key Yaw: " S_WHITE "%.0f deg  " S_CYAN "Pitch: " S_WHITE "%.0f deg  " S_CYAN "Brightness: " S_WHITE "%.2fx",
 			modeName, GLightYaw, GLightPitch, GLightIntensity);
 	}
 

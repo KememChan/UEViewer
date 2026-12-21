@@ -892,14 +892,16 @@ static void DrawInspectorPanel(CObjectViewer* viewer)
 			ImGui::SliderFloat("##Brightness", &GLightIntensity, 0.0f, 3.0f, "%.2fx");
 
 			ImGui::Spacing();
-			ImGui::TextColored(UITheme::Colors::TextMuted, "Light Orbit Yaw");
+			ImGui::TextColored(UITheme::Colors::TextMuted, "HDRI / Key Light Yaw");
 			ImGui::SetNextItemWidth(-1.0f);
 			ImGui::SliderFloat("##OrbitYaw", &GLightYaw, 0.0f, 360.0f, "%.0f deg");
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate the studio/outdoor HDRI and key light around the character");
 
 			ImGui::Spacing();
-			ImGui::TextColored(UITheme::Colors::TextMuted, "Light Orbit Pitch");
+			ImGui::TextColored(UITheme::Colors::TextMuted, "HDRI / Key Light Pitch");
 			ImGui::SetNextItemWidth(-1.0f);
 			ImGui::SliderFloat("##OrbitPitch", &GLightPitch, -85.0f, 85.0f, "%.0f deg");
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move the HDRI and key light between low bounce and overhead lighting");
 
 			ImGui::Spacing();
 			if (ImGui::Button("Reset Lighting", ImVec2(-1.0f, 28.0f)))
