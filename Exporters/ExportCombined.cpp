@@ -405,7 +405,7 @@ bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombined
 			Part.RigidBoneIndex = Extra.bRigidBind ? Extra.RigidBoneIndex : 0;
 			if (Extra.bRigidBind) Part.Transform = Extra.Transform;
 			int NumLods = Extra.Stat->Lods.Num();
-			if (NumLods > MaxLod) MaxLod = NumLods;
+			if (bExportLods && NumLods > MaxLod) MaxLod = NumLods;
 		}
 		else
 		{
@@ -418,20 +418,33 @@ bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombined
 			}
 			else
 			{
+				bool bPrefixed = false;
 				if (!TryBuildCompatibleBoneMap(Out.RefSkeleton, *Extra.Skel, Part.BoneMap))
 				{
 					if (!AppendPrefixedSkeleton(Out.RefSkeleton, *Extra.Skel, i + 1, Part.BoneMap, OutError))
 						return false;
+					bPrefixed = true;
 				}
 				const CSkeletalMesh& Src = *Extra.Skel;
 				for (int s = 0; s < Src.Sockets.Num(); s++)
 				{
-					if (!HasSocketName(Out.Sockets, *Src.Sockets[s].Name))
-						CopySocket(Out.Sockets, Src.Sockets[s]);
+					if (HasSocketName(Out.Sockets, *Src.Sockets[s].Name)) continue;
+					CSkelMeshSocket* NewSocket = new (Out.Sockets) CSkelMeshSocket;
+					*NewSocket = Src.Sockets[s];
+					if (bPrefixed)
+					{
+						int SrcBone = FindBoneByName(Src.RefSkeleton, *NewSocket->Bone);
+						if (SrcBone >= 0 && SrcBone < Part.BoneMap.Num())
+						{
+							int Mapped = Part.BoneMap[SrcBone];
+							if (Mapped >= 0 && Mapped < Out.RefSkeleton.Num())
+								NewSocket->Bone = Out.RefSkeleton[Mapped].Name;
+						}
+					}
 				}
 			}
 			int NumLods = Extra.Skel->Lods.Num();
-			if (NumLods > MaxLod) MaxLod = NumLods;
+			if (bExportLods && NumLods > MaxLod) MaxLod = NumLods;
 		}
 	}
 

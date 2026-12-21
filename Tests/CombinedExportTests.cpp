@@ -321,6 +321,10 @@ static void BuildSimpleSkeletal(CSkeletalMesh& Mesh, const char* RootName, const
 	Sec->Material = Material;
 	Sec->FirstIndex = 0;
 	Sec->NumFaces = 1;
+	CSkelMeshSocket* Socket = new (Mesh.Sockets) CSkelMeshSocket;
+	Socket->Name = "Tip";
+	Socket->Bone = "OwnBone";
+	Socket->Transform = identCoords;
 }
 
 static void BuildRigidStatic(CStaticMesh& Mesh)
@@ -435,6 +439,9 @@ static void TestCombinedRigidAndIncompatible()
 	CHECK_INT(L.RawInfluences[6 * MAX_MESH_INFLUENCES + 0].Weight, 255);
 	CHECK_INT(L.RawInfluences[6 * MAX_MESH_INFLUENCES + 1].Bone, -1);
 	CHECK_INT(Out.Morphs.Num(), 0);
+	CHECK_INT(Out.Sockets.Num(), 1);
+	CHECK_STR(*Out.Sockets[0].Name, "Tip");
+	CHECK_STR(*Out.Sockets[0].Bone, "Part1_OwnBone");
 }
 
 static void AddSecondLod(CSkeletalMesh& Mesh)
@@ -479,6 +486,22 @@ static void TestCombinedLodsAndIndexSize()
 	CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, OutSingle, &Err2));
 	CHECK(Err2.IsEmpty());
 	CHECK_INT(OutSingle.Lods.Num(), 1);
+
+	// A part with more LODs than the base must not exceed LOD0 when bExportLods is false.
+	CSkeletalMesh BaseOne(NULL);
+	BuildBaseSharedMesh(BaseOne);
+	CSkeletalMesh ExtraTwo(NULL);
+	BuildExtraSharedMesh(ExtraTwo, (UUnrealMaterial*)0x200);
+	AddSecondLod(ExtraTwo);
+	TArray<FCombinedScenePart> OneExtras;
+	FCombinedScenePart OnePart;
+	OnePart.Skel = &ExtraTwo;
+	OneExtras.Add(OnePart);
+	CSkeletalMesh OutNoLods(NULL);
+	FString ErrNoLods;
+	CHECK(BuildCombinedSkeletalMesh(BaseOne, OneExtras, false, OutNoLods, &ErrNoLods));
+	CHECK(ErrNoLods.IsEmpty());
+	CHECK_INT(OutNoLods.Lods.Num(), 1);
 
 	// > 65535 combined vertices must use 32-bit indices.
 	CSkeletalMesh BigBase(NULL);
@@ -750,6 +773,126 @@ static void TestRestAttachment()
 	CHECK(R.bResolved && !R.bIdentity); CHECK_INT(R.TargetBone, 1);
 }
 
+
+static void BuildNamedTwoBoneExtra(CSkeletalMesh& Mesh, const CVec3& SpinePos, const CQuat& SpineOrient, UUnrealMaterial* Material)
+{
+	Mesh.Anim = NULL;
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, "Root", -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, "Spine", 0, SpinePos, SpineOrient);
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 1; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 0; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildParentMismatchExtra(CSkeletalMesh& Mesh, UUnrealMaterial* Material)
+{
+	Mesh.Anim = NULL;
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, "Root", -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, "Spine", 0, V3(0, 0, 10), Id);
+	AddBone(Mesh, "Arm", 1, V3(0, 5, 10), Id);
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 2; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 1; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void TestCombinedBindPoseMismatch()
+{
+	// Same bone names as base, different rest position.
+	{
+		CSkeletalMesh Base(NULL);
+		BuildTask2Base(Base);
+		CQuat Id; Id.Set(0, 0, 0, 1);
+		CSkeletalMesh Extra(NULL);
+		BuildNamedTwoBoneExtra(Extra, V3(0, 0, 11), Id, (UUnrealMaterial*)0x600);
+		TArray<FCombinedScenePart> Extras;
+		FCombinedScenePart Part;
+		Part.Skel = &Extra;
+		Extras.Add(Part);
+		CSkeletalMesh Out(NULL);
+		FString Err;
+		CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, Out, &Err));
+		CHECK(Err.IsEmpty());
+		CHECK_INT(Out.RefSkeleton.Num(), 4);
+		CHECK_STR(*Out.RefSkeleton[2].Name, "Part1_Root");
+		CHECK_STR(*Out.RefSkeleton[3].Name, "Part1_Spine");
+		CHECK_INT(Out.RefSkeleton[2].ParentIndex, 0);
+		CHECK_INT(Out.RefSkeleton[3].ParentIndex, 2);
+		CHECK_INT(Out.Lods[0].Verts[3].Bone[0], 3);
+		CHECK_INT(Out.Lods[0].Verts[4].Bone[0], 2);
+	}
+
+	// Same bone names/positions, different rest orientation.
+	{
+		CSkeletalMesh Base(NULL);
+		BuildTask2Base(Base);
+		CQuat Rot; Rot.Set(0, 0, 0.70710678f, 0.70710678f);
+		CSkeletalMesh Extra(NULL);
+		BuildNamedTwoBoneExtra(Extra, V3(0, 0, 10), Rot, (UUnrealMaterial*)0x600);
+		TArray<FCombinedScenePart> Extras;
+		FCombinedScenePart Part;
+		Part.Skel = &Extra;
+		Extras.Add(Part);
+		CSkeletalMesh Out(NULL);
+		FString Err;
+		CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, Out, &Err));
+		CHECK(Err.IsEmpty());
+		CHECK_INT(Out.RefSkeleton.Num(), 4);
+		CHECK_STR(*Out.RefSkeleton[2].Name, "Part1_Root");
+		CHECK_STR(*Out.RefSkeleton[3].Name, "Part1_Spine");
+		CHECK_INT(Out.Lods[0].Verts[3].Bone[0], 3);
+	}
+
+	// Same bone names/transforms, different parent relationship.
+	{
+		CSkeletalMesh Base(NULL);
+		BuildBaseSharedMesh(Base);
+		CSkeletalMesh Extra(NULL);
+		BuildParentMismatchExtra(Extra, (UUnrealMaterial*)0x600);
+		TArray<FCombinedScenePart> Extras;
+		FCombinedScenePart Part;
+		Part.Skel = &Extra;
+		Extras.Add(Part);
+		CSkeletalMesh Out(NULL);
+		FString Err;
+		CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, Out, &Err));
+		CHECK(Err.IsEmpty());
+		CHECK_INT(Out.RefSkeleton.Num(), 6);
+		CHECK_STR(*Out.RefSkeleton[3].Name, "Part1_Root");
+		CHECK_STR(*Out.RefSkeleton[4].Name, "Part1_Spine");
+		CHECK_STR(*Out.RefSkeleton[5].Name, "Part1_Arm");
+		CHECK_INT(Out.RefSkeleton[3].ParentIndex, 0);
+		CHECK_INT(Out.RefSkeleton[4].ParentIndex, 3);
+		CHECK_INT(Out.RefSkeleton[5].ParentIndex, 4);
+		CHECK_INT(Out.Lods[0].Verts[3].Bone[0], 5);
+		CHECK_INT(Out.Lods[0].Verts[4].Bone[0], 4);
+		CHECK_INT(Out.Lods[0].Verts[5].Bone[0], 3);
+	}
+}
+
 void TestCombinedExport()
 {
 	TestCombinedSharedSkeleton();
@@ -760,6 +903,7 @@ void TestCombinedExport()
 	TestCombinedErrors();
 	TestCombinedStatic();
 	TestRestAttachment();
+	TestCombinedBindPoseMismatch();
 }
 
 
