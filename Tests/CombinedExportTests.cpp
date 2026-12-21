@@ -48,12 +48,17 @@ static void SetRaw(CSkelMeshLod& Lod, int Vert, int Slot, int Bone, int Weight)
 	Inf.Weight = (uint8)Weight;
 }
 
-static void PackVertex(CSkelMeshVertex& V, const CVec3& Pos, const CVec3& Normal, const CVec3& Tangent)
+static void PackCommonVertex(CMeshVertex& V, const CVec3& Pos, const CVec3& Normal, const CVec3& Tangent)
 {
 	memset(&V, 0, sizeof(V));
 	V.Position.Set(Pos.X, Pos.Y, Pos.Z, 0.0f);
 	Pack(V.Normal, Normal);
 	Pack(V.Tangent, Tangent);
+}
+
+static void PackVertex(CSkelMeshVertex& V, const CVec3& Pos, const CVec3& Normal, const CVec3& Tangent)
+{
+	PackCommonVertex(V, Pos, Normal, Tangent);
 	V.Bone[0] = -1;
 	V.Bone[1] = -1;
 	V.Bone[2] = -1;
@@ -269,9 +274,287 @@ static void TestCombinedUEModel()
 	CHECK(memcmp(UEModel.GetData(), "UEFORMAT", 8) == 0);
 }
 
+
+static void BuildTask2Base(CSkeletalMesh& Mesh)
+{
+	Mesh.Anim = NULL;
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, "Root", -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, "Spine", 0, V3(0, 0, 10), Id);
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 0; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 1; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = (UUnrealMaterial*)0x100;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildSimpleSkeletal(CSkeletalMesh& Mesh, const char* RootName, const char* BoneName, float BoneX, UUnrealMaterial* Material)
+{
+	Mesh.Anim = NULL;
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, RootName, -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, BoneName, 0, V3(BoneX, 0, 0), Id);
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 1; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 0; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	InitRawInfluences(*Lod);
+	SetRaw(*Lod, 0, 0, 1, 255);
+	SetRaw(*Lod, 1, 0, 0, 255);
+	SetRaw(*Lod, 2, 0, 0, 255);
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildRigidStatic(CStaticMesh& Mesh)
+{
+	CStaticMeshLod* Lod = new (Mesh.Lods) CStaticMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackCommonVertex(Lod->Verts[0], V3(1, 0, 0), V3(1, 0, 0), V3(0, 1, 0));
+	PackCommonVertex(Lod->Verts[1], V3(2, 0, 0), V3(1, 0, 0), V3(0, 1, 0));
+	PackCommonVertex(Lod->Verts[2], V3(1, 1, 0), V3(1, 0, 0), V3(0, 1, 0));
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = (UUnrealMaterial*)0x300;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildRigidSkeletalWithMorph(CSkeletalMesh& Mesh)
+{
+	Mesh.Anim = NULL;
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, "StrayRoot", -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, "StrayBone", 0, V3(1, 0, 0), Id);
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 1; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 0; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = (UUnrealMaterial*)0x400;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+	CMorphTarget* Morph = new CMorphTarget;
+	Morph->Name = "IgnoredMorph";
+	CMorphLod* ML = new (Morph->Lods) CMorphLod;
+	CMorphVertex* MV = new (ML->Vertices) CMorphVertex;
+	MV->VertexIndex = 1;
+	MV->PositionDelta.Set(0, 0, 1);
+	MV->NormalDelta.Set(0, 0, 1);
+	Mesh.Morphs.Add(Morph);
+}
+
+static void TestCombinedRigidAndIncompatible()
+{
+	CSkeletalMesh Base(NULL);
+	BuildTask2Base(Base);
+	CSkeletalMesh Extra0(NULL);
+	BuildSimpleSkeletal(Extra0, "OwnRoot", "OwnBone", 1.0f, (UUnrealMaterial*)0x200);
+	CStaticMesh Extra1(NULL);
+	BuildRigidStatic(Extra1);
+	CSkeletalMesh Extra2(NULL);
+	BuildRigidSkeletalWithMorph(Extra2);
+
+	TArray<FCombinedScenePart> Extras;
+	{
+		FCombinedScenePart P;
+		P.Skel = &Extra0;
+		Extras.Add(P);
+	}
+	{
+		FCombinedScenePart P;
+		P.Stat = &Extra1;
+		P.bRigidBind = true;
+		P.RigidBoneIndex = 1;
+		P.Transform = identCoords;
+		P.Transform.axis[0].Set(0, 1, 0);
+		P.Transform.axis[1].Set(-1, 0, 0);
+		P.Transform.axis[2].Set(0, 0, 1);
+		P.Transform.origin.Set(10, 20, 30);
+		Extras.Add(P);
+	}
+	{
+		FCombinedScenePart P;
+		P.Skel = &Extra2;
+		P.bRigidBind = true;
+		P.RigidBoneIndex = 0;
+		Extras.Add(P);
+	}
+
+	CSkeletalMesh Out(NULL);
+	FString Err;
+	CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, Out, &Err));
+	CHECK(Err.IsEmpty());
+	CHECK_INT(Out.RefSkeleton.Num(), 4);
+	CHECK_STR(*Out.RefSkeleton[2].Name, "Part1_OwnRoot");
+	CHECK_STR(*Out.RefSkeleton[3].Name, "Part1_OwnBone");
+	CHECK_INT(Out.RefSkeleton[2].ParentIndex, 0);
+	CHECK_INT(Out.RefSkeleton[3].ParentIndex, 2);
+	CHECK_INT(Out.Lods.Num(), 1);
+	const CSkelMeshLod& L = Out.Lods[0];
+	CHECK_INT(L.NumVerts, 12);
+	CHECK_INT(L.Sections.Num(), 4);
+	CHECK_INT(L.Verts[3].Bone[0], 3);
+	CHECK_INT(L.Verts[4].Bone[0], 2);
+	CHECK_INT(L.Verts[6].Bone[0], 1);
+	CHECK_INT(L.Verts[6].PackedWeights, 255);
+	CHECK_INT(L.Verts[6].Bone[1], -1);
+	CHECK_INT(L.Verts[9].Bone[0], 0);
+	CHECK_INT(L.Verts[9].PackedWeights, 255);
+	CHECK(fabsf(L.Verts[6].Position[0] - 10.0f) < 1e-4f);
+	CHECK(fabsf(L.Verts[6].Position[1] - 21.0f) < 1e-4f);
+	CHECK(fabsf(L.Verts[6].Position[2] - 30.0f) < 1e-4f);
+	CVec3 N;
+	Unpack(N, L.Verts[6].Normal);
+	CHECK(fabsf(N.X) < 1e-3f && fabsf(N.Y - 1.0f) < 1e-3f && fabsf(N.Z) < 1e-3f);
+	CHECK_INT(L.RawInfluences[6 * MAX_MESH_INFLUENCES + 0].Bone, 1);
+	CHECK_INT(L.RawInfluences[6 * MAX_MESH_INFLUENCES + 0].Weight, 255);
+	CHECK_INT(L.RawInfluences[6 * MAX_MESH_INFLUENCES + 1].Bone, -1);
+	CHECK_INT(Out.Morphs.Num(), 0);
+}
+
+static void AddSecondLod(CSkeletalMesh& Mesh)
+{
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(5, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(6, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(5, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].Bone[0] = 0; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 1; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = (UUnrealMaterial*)0x100;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void TestCombinedLodsAndIndexSize()
+{
+	CSkeletalMesh Base(NULL);
+	BuildBaseSharedMesh(Base);
+	AddSecondLod(Base);
+	CSkeletalMesh Extra(NULL);
+	BuildExtraSharedMesh(Extra, (UUnrealMaterial*)0x200);
+	TArray<FCombinedScenePart> Extras;
+	FCombinedScenePart P;
+	P.Skel = &Extra;
+	Extras.Add(P);
+
+	CSkeletalMesh Out(NULL);
+	FString Err;
+	CHECK(BuildCombinedSkeletalMesh(Base, Extras, true, Out, &Err));
+	CHECK(Err.IsEmpty());
+	CHECK_INT(Out.Lods.Num(), 2);
+	CHECK_INT(Out.Lods[0].NumVerts, 6);
+	CHECK_INT(Out.Lods[1].NumVerts, 3);
+	CSkeletalMesh OutSingle(NULL);
+	FString Err2;
+	CHECK(BuildCombinedSkeletalMesh(Base, Extras, false, OutSingle, &Err2));
+	CHECK(Err2.IsEmpty());
+	CHECK_INT(OutSingle.Lods.Num(), 1);
+
+	// > 65535 combined vertices must use 32-bit indices.
+	CSkeletalMesh BigBase(NULL);
+	SetupBaseSkeleton(BigBase);
+	CSkelMeshLod* BigLod = new (BigBase.Lods) CSkelMeshLod;
+	BigLod->NumTexCoords = 1;
+	BigLod->AllocateVerts(65536);
+	for (int i = 0; i < 65536; i++)
+	{
+		PackVertex(BigLod->Verts[i], V3((float)i, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+		BigLod->Verts[i].Bone[0] = 0;
+		BigLod->Verts[i].PackedWeights = 255;
+		BigLod->Verts[i].UV.U = (float)i;
+	}
+	BigLod->Indices.Indices32.Add(0); BigLod->Indices.Indices32.Add(1); BigLod->Indices.Indices32.Add(2);
+	CMeshSection* BigSec = new (BigLod->Sections) CMeshSection;
+	BigSec->Material = NULL;
+	BigSec->FirstIndex = 0;
+	BigSec->NumFaces = 1;
+	CSkeletalMesh BigExtra(NULL);
+	BuildExtraSharedMesh(BigExtra, NULL);
+	TArray<FCombinedScenePart> BigExtras;
+	FCombinedScenePart BP;
+	BP.Skel = &BigExtra;
+	BigExtras.Add(BP);
+	CSkeletalMesh BigOut(NULL);
+	FString BigErr;
+	CHECK(BuildCombinedSkeletalMesh(BigBase, BigExtras, false, BigOut, &BigErr));
+	CHECK(BigErr.IsEmpty());
+	CHECK_INT(BigOut.Lods[0].NumVerts, 65539);
+	CHECK(BigOut.Lods[0].Indices.Is32Bit());
+	CIndexBuffer::IndexAccessor_t BA = BigOut.Lods[0].Indices.GetAccessor();
+	CHECK_INT(BA(0), 0); CHECK_INT(BA(1), 1); CHECK_INT(BA(2), 2);
+	CHECK_INT(BA(3), 65536); CHECK_INT(BA(4), 65537); CHECK_INT(BA(5), 65538);
+}
+
+static void TestCombinedErrors()
+{
+	CSkeletalMesh Base(NULL);
+	BuildBaseSharedMesh(Base);
+	CSkeletalMesh Out(NULL);
+	FString Err;
+	TArray<FCombinedScenePart> BadExtras;
+	FCombinedScenePart Bad;
+	BadExtras.Add(Bad);
+	CHECK(!BuildCombinedSkeletalMesh(Base, BadExtras, false, Out, &Err));
+	CHECK(!Err.IsEmpty());
+
+	CSkeletalMesh Extra(NULL);
+	BuildExtraSharedMesh(Extra, (UUnrealMaterial*)0x200);
+	TArray<FCombinedScenePart> RigidBad;
+	FCombinedScenePart P;
+	P.Skel = &Extra;
+	P.bRigidBind = true;
+	P.RigidBoneIndex = 999;
+	RigidBad.Add(P);
+	CSkeletalMesh Out2(NULL);
+	FString Err2;
+	CHECK(!BuildCombinedSkeletalMesh(Base, RigidBad, false, Out2, &Err2));
+	CHECK(!Err2.IsEmpty());
+
+	CSkeletalMesh EmptyBase(NULL);
+	TArray<FCombinedScenePart> NoExtras;
+	CSkeletalMesh Out3(NULL);
+	FString Err3;
+	CHECK(!BuildCombinedSkeletalMesh(EmptyBase, NoExtras, false, Out3, &Err3));
+	CHECK(!Err3.IsEmpty());
+}
+
 void TestCombinedExport()
 {
 	TestCombinedSharedSkeleton();
 	TestCombinedMaterialDedupe();
 	TestCombinedUEModel();
+	TestCombinedRigidAndIncompatible();
+	TestCombinedLodsAndIndexSize();
+	TestCombinedErrors();
 }
+

@@ -49,7 +49,6 @@ static bool NearlyEqualVec(const CVec3& A, const CVec3& B)
 
 static bool NearlyEqualQuat(const CQuat& A, const CQuat& B)
 {
-	// q and -q describe the same rotation.
 	float Dot = A.X * B.X + A.Y * B.Y + A.Z * B.Z + A.W * B.W;
 	return fabsf(Dot) >= 0.9999f;
 }
@@ -71,53 +70,164 @@ static const char* GetMeshLabel(const CSkeletalMesh* Mesh)
 	return "(unnamed)";
 }
 
+static const char* GetMeshLabel(const CStaticMesh* Mesh)
+{
+	if (Mesh && Mesh->OriginalMesh && Mesh->OriginalMesh->Name)
+		return Mesh->OriginalMesh->Name;
+	return "(unnamed)";
+}
+
+static bool IsFModelSkeletal(const UObject* Obj)
+{
+#if UNREAL4
+	return Obj && Obj->IsA("SkeletalMesh4");
+#else
+	(void)Obj;
+	return false;
+#endif
+}
+
+static bool IsFModelStatic(const UObject* Obj)
+{
+#if UNREAL4
+	return Obj && Obj->IsA("StaticMesh4");
+#else
+	(void)Obj;
+	return false;
+#endif
+}
+
+static float ClampUnit(float V)
+{
+	if (V < -1.0f) return -1.0f;
+	if (V > 1.0f) return 1.0f;
+	return V;
+}
+
+static uint8 EncodeFModelComponent(float V)
+{
+	float T = (ClampUnit(V) + 1.0f) * 127.5f;
+	int I = (int)floorf(T + 0.5f);
+	if (I < 0) I = 0;
+	if (I > 255) I = 255;
+	return (uint8)I;
+}
+
+static void DecodePackedNormal(const CPackedNormal& P, bool bFModel, CVec3& OutV, float& OutW)
+{
+	if (bFModel)
+	{
+		uint32 Data = P.Data ^ 0x80808080;
+		OutV.Set((float)(Data & 0xFF) / 127.5f - 1.0f,
+			(float)((Data >> 8) & 0xFF) / 127.5f - 1.0f,
+			(float)((Data >> 16) & 0xFF) / 127.5f - 1.0f);
+		OutW = (float)((Data >> 24) & 0xFF) / 127.5f - 1.0f;
+	}
+	else
+	{
+		Unpack(OutV, P);
+		OutW = P.GetW();
+	}
+}
+
+static void EncodePackedNormal(CPackedNormal& P, bool bFModel, const CVec3& V, float W)
+{
+	if (bFModel)
+	{
+		uint32 Data = (uint32)EncodeFModelComponent(V.X)
+			| ((uint32)EncodeFModelComponent(V.Y) << 8)
+			| ((uint32)EncodeFModelComponent(V.Z) << 16)
+			| ((uint32)EncodeFModelComponent(W) << 24);
+		P.Data = Data ^ 0x80808080;
+	}
+	else
+	{
+		CVec3 C;
+		C.Set(ClampUnit(V.X), ClampUnit(V.Y), ClampUnit(V.Z));
+		Pack(P, C);
+		P.SetW(ClampUnit(W));
+	}
+}
+
 // Check that every source bone can be mapped to an existing base bone with
 // the same rest pose and parent chain. Bone table order may differ (siblings
 // can be ordered differently) so parents are compared by name.
-static bool BuildCompatibleBoneMap(const CSkeletalMesh& Base, const CSkeletalMesh& Src, TArray<int>& OutMap, FString* OutError)
+static bool TryBuildCompatibleBoneMap(const TArray<CSkelMeshBone>& OutSkeleton, const CSkeletalMesh& Src, TArray<int>& OutMap)
 {
 	OutMap.Empty();
-	OutMap.AddZeroed(Src.RefSkeleton.Num());
 	int NumSrcBones = Src.RefSkeleton.Num();
+	OutMap.AddZeroed(NumSrcBones);
 	for (int i = 0; i < NumSrcBones; i++)
 	{
 		const CSkelMeshBone& SB = Src.RefSkeleton[i];
-		int OutIndex = FindBoneByName(Base.RefSkeleton, *SB.Name);
-		if (OutIndex < 0)
-		{
-			SetError(OutError, "combined skeletal export: bone '%s' of %s is missing from base skeleton", *SB.Name, GetMeshLabel(&Src));
-			return false;
-		}
-		const CSkelMeshBone& OB = Base.RefSkeleton[OutIndex];
+		int OutIndex = FindBoneByName(OutSkeleton, *SB.Name);
+		if (OutIndex < 0) return false;
+		const CSkelMeshBone& OB = OutSkeleton[OutIndex];
 		if (i == 0)
 		{
-			if (OutIndex != 0)
-			{
-				SetError(OutError, "combined skeletal export: root bone '%s' of %s does not match base root", *SB.Name, GetMeshLabel(&Src));
-				return false;
-			}
+			if (OutIndex != 0) return false;
 		}
 		else
 		{
 			int SrcParent = SB.ParentIndex;
-			if (SrcParent < 0 || SrcParent >= i)
-			{
-				SetError(OutError, "combined skeletal export: invalid parent for bone '%s' of %s", *SB.Name, GetMeshLabel(&Src));
-				return false;
-			}
+			if (SrcParent < 0 || SrcParent >= i) return false;
 			int MappedParent = OutMap[SrcParent];
-			if (OB.ParentIndex != MappedParent)
-			{
-				SetError(OutError, "combined skeletal export: parent of bone '%s' of %s does not match base skeleton", *SB.Name, GetMeshLabel(&Src));
-				return false;
-			}
+			if (OB.ParentIndex != MappedParent) return false;
 		}
 		if (!NearlyEqualVec(SB.Position, OB.Position) || !NearlyEqualQuat(SB.Orientation, OB.Orientation))
+			return false;
+		OutMap[i] = OutIndex;
+	}
+	return true;
+}
+
+static FString MakeUniqueBoneName(const TArray<CSkelMeshBone>& Skeleton, int PrefixIndex, const char* SourceName)
+{
+	char Base[300];
+	appSprintf(ARRAY_ARG(Base), "Part%d_%s", PrefixIndex, SourceName ? SourceName : "Bone");
+	FString Candidate = Base;
+	bool bUsed = false;
+	for (int i = 0; i < Skeleton.Num(); i++)
+	{
+		if (!stricmp(*Skeleton[i].Name, *Candidate)) { bUsed = true; break; }
+	}
+	if (!bUsed) return Candidate;
+	for (int Suffix = 2; Suffix < 1000; Suffix++)
+	{
+		char Buf[320];
+		appSprintf(ARRAY_ARG(Buf), "%s_%d", Base, Suffix);
+		Candidate = Buf;
+		bUsed = false;
+		for (int i = 0; i < Skeleton.Num(); i++)
 		{
-			SetError(OutError, "combined skeletal export: rest transform of bone '%s' of %s does not match base skeleton", *SB.Name, GetMeshLabel(&Src));
+			if (!stricmp(*Skeleton[i].Name, *Candidate)) { bUsed = true; break; }
+		}
+		if (!bUsed) return Candidate;
+	}
+	return Candidate;
+}
+
+static bool AppendPrefixedSkeleton(TArray<CSkelMeshBone>& OutSkeleton, const CSkeletalMesh& Src, int PrefixIndex, TArray<int>& OutMap, FString* OutError)
+{
+	int NumSrcBones = Src.RefSkeleton.Num();
+	OutMap.Empty();
+	OutMap.AddZeroed(NumSrcBones);
+	for (int i = 0; i < NumSrcBones; i++)
+	{
+		const CSkelMeshBone& SB = Src.RefSkeleton[i];
+		FString Name = MakeUniqueBoneName(OutSkeleton, PrefixIndex, *SB.Name);
+		int NewIndex = OutSkeleton.Num();
+		CSkelMeshBone* NB = new (OutSkeleton) CSkelMeshBone;
+		*NB = SB;
+		NB->Name = *Name;
+		int SrcParent = SB.ParentIndex;
+		NB->ParentIndex = (i == 0 || SrcParent < 0 || SrcParent >= i) ? 0 : OutMap[SrcParent];
+		if (i > 0 && (SrcParent < 0 || SrcParent >= i))
+		{
+			SetError(OutError, "combined skeletal export: invalid parent for bone '%s' of %s", *SB.Name, GetMeshLabel(&Src));
 			return false;
 		}
-		OutMap[i] = OutIndex;
+		OutMap[i] = NewIndex;
 	}
 	return true;
 }
@@ -198,95 +308,46 @@ struct FSlotFaces
 
 struct FCombinedPart
 {
-	const CSkeletalMesh* Mesh;
+	const CSkeletalMesh* Skel;
+	const CStaticMesh* Stat;
+	bool bRigid;
+	int RigidBoneIndex;
+	int ExtraIndex;
+	CCoords Transform;
 	TArray<int> BoneMap;
-	int VertexOffset;
-	const CSkelMeshLod* SourceLod;
+
 	FCombinedPart()
-	:	Mesh(NULL)
-	,	VertexOffset(0)
-	,	SourceLod(NULL)
-	{}
+	:	Skel(NULL)
+	,	Stat(NULL)
+	,	bRigid(false)
+	,	RigidBoneIndex(0)
+	,	ExtraIndex(0)
+	{
+		Transform = identCoords;
+	}
 };
+
+static const CBaseMeshLod* GetPartLod(const FCombinedPart& Part, int Lod)
+{
+	if (Part.Skel)
+		return Part.Skel->Lods.IsValidIndex(Lod) ? &Part.Skel->Lods[Lod] : NULL;
+	if (Part.Stat)
+		return Part.Stat->Lods.IsValidIndex(Lod) ? &Part.Stat->Lods[Lod] : NULL;
+	return NULL;
+}
 
 } // namespace
 
 bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombinedScenePart>& Extras, bool bExportLods, CSkeletalMesh& Out, FString* OutError)
 {
 	if (OutError) *OutError = "";
-	(void)bExportLods;
 	if (Base.Lods.Num() == 0)
 	{
 		SetError(OutError, "combined skeletal export: base mesh has no LODs");
 		return false;
 	}
 
-	TArray<FCombinedPart> Parts;
-	Parts.AddDefaulted();
-	Parts[0].Mesh = &Base;
-	Parts[0].BoneMap.AddZeroed(Base.RefSkeleton.Num());
-	for (int i = 0; i < Base.RefSkeleton.Num(); i++) Parts[0].BoneMap[i] = i;
-	Parts[0].SourceLod = &Base.Lods[0];
-
-	for (int i = 0; i < Extras.Num(); i++)
-	{
-		const FCombinedScenePart& Extra = Extras[i];
-		if (!Extra.Skel && !Extra.Stat)
-		{
-			SetError(OutError, "combined skeletal export: invalid empty part");
-			return false;
-		}
-		if (!Extra.Skel)
-		{
-			SetError(OutError, "combined skeletal export: static parts are not supported yet");
-			return false;
-		}
-		const CSkeletalMesh& Src = *Extra.Skel;
-		if (Src.Lods.Num() == 0 || Src.Lods[0].NumVerts == 0)
-		{
-			appPrintf("WARNING: combined skeletal export: skipping empty part %s\n", GetMeshLabel(&Src));
-			continue;
-		}
-		if (Extra.bRigidBind)
-		{
-			SetError(OutError, "combined skeletal export: rigid binding is not supported yet");
-			return false;
-		}
-		int PartIndex = Parts.AddDefaulted();
-		FCombinedPart& Part = Parts[PartIndex];
-		Part.Mesh = &Src;
-		Part.SourceLod = &Src.Lods[0];
-		if (!BuildCompatibleBoneMap(Base, Src, Part.BoneMap, OutError))
-			return false;
-	}
-
-	// Material slot identity is pointer identity, including a shared null slot.
-	TArray<UUnrealMaterial*> Materials;
-	for (int p = 0; p < Parts.Num(); p++)
-	{
-		const CSkelMeshLod& SrcLod = *Parts[p].SourceLod;
-		for (int s = 0; s < SrcLod.Sections.Num(); s++)
-			AddMaterialSlot(Materials, SrcLod.Sections[s].Material);
-	}
-
-	int TotalVerts = 0;
-	int MaxTexCoords = 1;
-	bool bAnyColors = false;
-	for (int p = 0; p < Parts.Num(); p++)
-	{
-		const CSkelMeshLod& SrcLod = *Parts[p].SourceLod;
-		Parts[p].VertexOffset = TotalVerts;
-		TotalVerts += SrcLod.NumVerts;
-		if (SrcLod.NumTexCoords > MaxTexCoords) MaxTexCoords = SrcLod.NumTexCoords;
-		if (SrcLod.VertexColors && SrcLod.NumVerts > 0) bAnyColors = true;
-	}
-	if (TotalVerts <= 0)
-	{
-		SetError(OutError, "combined skeletal export: combined mesh has no vertices");
-		return false;
-	}
-
-	// Copy base metadata and skeleton/sockets.
+	// Start with base metadata/skeleton/sockets; extras may append prefixed bones.
 	Out.OriginalMesh = Base.OriginalMesh;
 	Out.Anim = Base.Anim;
 	Out.MeshOrigin = Base.MeshOrigin;
@@ -299,187 +360,357 @@ bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombined
 	}
 	for (int i = 0; i < Base.Sockets.Num(); i++)
 		CopySocket(Out.Sockets, Base.Sockets[i]);
-	for (int p = 1; p < Parts.Num(); p++)
+
+	TArray<FCombinedPart> Parts;
+	Parts.AddDefaulted();
+	Parts[0].Skel = &Base;
+	Parts[0].BoneMap.AddZeroed(Base.RefSkeleton.Num());
+	for (int i = 0; i < Base.RefSkeleton.Num(); i++) Parts[0].BoneMap[i] = i;
+
+	int MaxLod = bExportLods ? Base.Lods.Num() : 1;
+	for (int i = 0; i < Extras.Num(); i++)
 	{
-		const CSkeletalMesh& Src = *Parts[p].Mesh;
-		for (int s = 0; s < Src.Sockets.Num(); s++)
+		const FCombinedScenePart& Extra = Extras[i];
+		if (!Extra.Skel && !Extra.Stat)
 		{
-			if (!HasSocketName(Out.Sockets, *Src.Sockets[s].Name))
-				CopySocket(Out.Sockets, Src.Sockets[s]);
+			SetError(OutError, "combined skeletal export: invalid empty part");
+			return false;
 		}
-	}
-
-	CSkelMeshLod* OutLod = new (Out.Lods) CSkelMeshLod;
-	OutLod->NumTexCoords = MaxTexCoords;
-	OutLod->HasNormals = Base.Lods[0].HasNormals;
-	OutLod->HasTangents = Base.Lods[0].HasTangents;
-	OutLod->AllocateVerts(TotalVerts);
-	for (int uv = 0; uv < MaxTexCoords - 1; uv++)
-	{
-		if (OutLod->ExtraUV[uv])
-			memset(OutLod->ExtraUV[uv], 0, sizeof(CMeshUVFloat) * TotalVerts);
-	}
-	if (bAnyColors)
-	{
-		OutLod->AllocateVertexColorBuffer();
-		for (int i = 0; i < TotalVerts; i++)
-			OutLod->VertexColors[i] = FColor(255, 255, 255, 255);
-	}
-	OutLod->RawInfluences = (CSkelMeshInfluence*)appMalloc(sizeof(CSkelMeshInfluence) * TotalVerts * MAX_MESH_INFLUENCES, 16);
-	for (int i = 0; i < TotalVerts * MAX_MESH_INFLUENCES; i++)
-	{
-		OutLod->RawInfluences[i].Bone = -1;
-		OutLod->RawInfluences[i].Weight = 0;
-	}
-
-	for (int p = 0; p < Parts.Num(); p++)
-	{
-		const CSkelMeshLod& SrcLod = *Parts[p].SourceLod;
-		const TArray<int>& BoneMap = Parts[p].BoneMap;
-		int Offset = Parts[p].VertexOffset;
-		for (int i = 0; i < SrcLod.NumVerts; i++)
+		if (Extra.Skel && Extra.Skel->Lods.Num() == 0)
 		{
-			const CSkelMeshVertex& SV = SrcLod.Verts[i];
-			CSkelMeshVertex& DV = OutLod->Verts[Offset + i];
-			DV.Position = SV.Position;
-			DV.Normal = SV.Normal;
-			DV.Tangent = SV.Tangent;
-			DV.UV = SV.UV;
-			DV.PackedWeights = SV.PackedWeights;
-			for (int j = 0; j < NUM_INFLUENCES; j++)
+			appPrintf("WARNING: combined skeletal export: skipping empty part %s\n", GetMeshLabel(Extra.Skel));
+			continue;
+		}
+		if (Extra.Stat && Extra.Stat->Lods.Num() == 0)
+		{
+			appPrintf("WARNING: combined skeletal export: skipping empty part %s\n", GetMeshLabel(Extra.Stat));
+			continue;
+		}
+		int PartIndex = Parts.AddDefaulted();
+		FCombinedPart& Part = Parts[PartIndex];
+		Part.ExtraIndex = i + 1;
+		if (Extra.Stat)
+		{
+			Part.Stat = Extra.Stat;
+			Part.bRigid = true;
+			Part.RigidBoneIndex = Extra.bRigidBind ? Extra.RigidBoneIndex : 0;
+			if (Extra.bRigidBind) Part.Transform = Extra.Transform;
+			int NumLods = Extra.Stat->Lods.Num();
+			if (NumLods > MaxLod) MaxLod = NumLods;
+		}
+		else
+		{
+			Part.Skel = Extra.Skel;
+			if (Extra.bRigidBind)
 			{
-				int Bone = SV.Bone[j];
-				if (Bone >= 0)
-				{
-					if (Bone >= BoneMap.Num())
-					{
-						SetError(OutError, "combined skeletal export: vertex bone index %d out of range for %s", Bone, GetMeshLabel(Parts[p].Mesh));
-						return false;
-					}
-					DV.Bone[j] = (int16)BoneMap[Bone];
-				}
-				else
-				{
-					DV.Bone[j] = -1;
-				}
-			}
-			for (int uv = 1; uv < MaxTexCoords; uv++)
-			{
-				if (uv < SrcLod.NumTexCoords && SrcLod.ExtraUV[uv - 1])
-					OutLod->ExtraUV[uv - 1][Offset + i] = SrcLod.ExtraUV[uv - 1][i];
-			}
-			if (OutLod->VertexColors && SrcLod.VertexColors)
-				OutLod->VertexColors[Offset + i] = SrcLod.VertexColors[i];
-
-			CSkelMeshInfluence* DRaw = OutLod->RawInfluences + (size_t)(Offset + i) * MAX_MESH_INFLUENCES;
-			if (SrcLod.RawInfluences)
-			{
-				const CSkelMeshInfluence* SRaw = SrcLod.RawInfluences + (size_t)i * MAX_MESH_INFLUENCES;
-				for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
-				{
-					if (SRaw[j].Bone >= 0 && SRaw[j].Weight != 0)
-					{
-						if (SRaw[j].Bone >= BoneMap.Num())
-						{
-							SetError(OutError, "combined skeletal export: raw bone index %d out of range for %s", SRaw[j].Bone, GetMeshLabel(Parts[p].Mesh));
-							return false;
-						}
-						DRaw[j].Bone = (int16)BoneMap[SRaw[j].Bone];
-						DRaw[j].Weight = SRaw[j].Weight;
-					}
-				}
+				Part.bRigid = true;
+				Part.RigidBoneIndex = Extra.RigidBoneIndex;
+				Part.Transform = Extra.Transform;
 			}
 			else
 			{
-				int DstSlot = 0;
-				for (int j = 0; j < NUM_INFLUENCES && DstSlot < MAX_MESH_INFLUENCES; j++)
+				if (!TryBuildCompatibleBoneMap(Out.RefSkeleton, *Extra.Skel, Part.BoneMap))
 				{
-					int Bone = SV.Bone[j];
-					if (Bone < 0) break;
-					uint8 Weight = (uint8)((SV.PackedWeights >> (j * 8)) & 0xFF);
-					if (Weight == 0) continue;
-					if (Bone >= BoneMap.Num())
-					{
-						SetError(OutError, "combined skeletal export: vertex bone index %d out of range for %s", Bone, GetMeshLabel(Parts[p].Mesh));
+					if (!AppendPrefixedSkeleton(Out.RefSkeleton, *Extra.Skel, i + 1, Part.BoneMap, OutError))
 						return false;
-					}
-					DRaw[DstSlot].Bone = (int16)BoneMap[Bone];
-					DRaw[DstSlot].Weight = Weight;
-					DstSlot++;
+				}
+				const CSkeletalMesh& Src = *Extra.Skel;
+				for (int s = 0; s < Src.Sockets.Num(); s++)
+				{
+					if (!HasSocketName(Out.Sockets, *Src.Sockets[s].Name))
+						CopySocket(Out.Sockets, Src.Sockets[s]);
 				}
 			}
+			int NumLods = Extra.Skel->Lods.Num();
+			if (NumLods > MaxLod) MaxLod = NumLods;
 		}
 	}
 
-	// Rebuild indices grouped by material slot, offset by each part's vertex base.
-	TArray<FSlotFaces> SlotFaces;
-	SlotFaces.AddDefaulted(Materials.Num());
 	for (int p = 0; p < Parts.Num(); p++)
 	{
-		const CSkelMeshLod& SrcLod = *Parts[p].SourceLod;
-		int Offset = Parts[p].VertexOffset;
-		CIndexBuffer::IndexAccessor_t SrcAccessor = SrcLod.Indices.GetAccessor();
-		for (int s = 0; s < SrcLod.Sections.Num(); s++)
+		if (!Parts[p].bRigid) continue;
+		if (Parts[p].RigidBoneIndex < 0 || Parts[p].RigidBoneIndex >= Out.RefSkeleton.Num())
 		{
-			const CMeshSection& Sec = SrcLod.Sections[s];
-			int Slot = FindMaterialSlot(Materials, Sec.Material);
-			if (Slot < 0) continue; // should not happen; slots were collected above
-			if (Sec.NumFaces < 0 || Sec.FirstIndex < 0 || Sec.FirstIndex + Sec.NumFaces * 3 > SrcLod.Indices.Num())
+			SetError(OutError, "combined skeletal export: rigid bone index %d out of range", Parts[p].RigidBoneIndex);
+			return false;
+		}
+	}
+
+	// Collect material slots from all selected LODs of all parts.
+	TArray<UUnrealMaterial*> Materials;
+	for (int lod = 0; lod < MaxLod; lod++)
+	{
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const CBaseMeshLod* Lod = GetPartLod(Parts[p], lod);
+			if (!Lod) continue;
+			for (int s = 0; s < Lod->Sections.Num(); s++)
+				AddMaterialSlot(Materials, Lod->Sections[s].Material);
+		}
+	}
+
+	const bool bBaseFModel = IsFModelSkeletal(Base.OriginalMesh);
+	TArray<int> EmittedLods;
+	TArray<int> PartLodOffsets; // flattened [emittedLod * Parts.Num() + part]
+
+	for (int lod = 0; lod < MaxLod; lod++)
+	{
+		int TotalVerts = 0;
+		int MaxTexCoords = 1;
+		bool bAnyColors = false;
+		bool bAnyPart = false;
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const CBaseMeshLod* Lod = GetPartLod(Parts[p], lod);
+			if (!Lod || Lod->NumVerts <= 0) continue;
+			bAnyPart = true;
+			TotalVerts += Lod->NumVerts;
+			if (Lod->NumTexCoords > MaxTexCoords) MaxTexCoords = Lod->NumTexCoords;
+			if (Lod->VertexColors) bAnyColors = true;
+		}
+		if (!bAnyPart || TotalVerts <= 0) continue;
+
+		CSkelMeshLod* OutLod = new (Out.Lods) CSkelMeshLod;
+		OutLod->NumTexCoords = MaxTexCoords;
+		const CBaseMeshLod* BaseLod = Base.Lods.IsValidIndex(lod) ? &Base.Lods[lod] : &Base.Lods[0];
+		OutLod->HasNormals = BaseLod->HasNormals;
+		OutLod->HasTangents = BaseLod->HasTangents;
+		OutLod->AllocateVerts(TotalVerts);
+		for (int uv = 0; uv < MaxTexCoords - 1; uv++)
+		{
+			if (OutLod->ExtraUV[uv])
+				memset(OutLod->ExtraUV[uv], 0, sizeof(CMeshUVFloat) * TotalVerts);
+		}
+		if (bAnyColors)
+		{
+			OutLod->AllocateVertexColorBuffer();
+			for (int i = 0; i < TotalVerts; i++)
+				OutLod->VertexColors[i] = FColor(255, 255, 255, 255);
+		}
+		OutLod->RawInfluences = (CSkelMeshInfluence*)appMalloc(sizeof(CSkelMeshInfluence) * TotalVerts * MAX_MESH_INFLUENCES, 16);
+		for (int i = 0; i < TotalVerts * MAX_MESH_INFLUENCES; i++)
+		{
+			OutLod->RawInfluences[i].Bone = -1;
+			OutLod->RawInfluences[i].Weight = 0;
+		}
+
+		int VertexOffset = 0;
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const FCombinedPart& Part = Parts[p];
+			const CBaseMeshLod* PartLod = GetPartLod(Part, lod);
+			PartLodOffsets.Add(VertexOffset);
+			if (!PartLod || PartLod->NumVerts <= 0) continue;
+			const CSkelMeshLod* SrcSkelLod = Part.Skel ? (Part.Skel->Lods.IsValidIndex(lod) ? &Part.Skel->Lods[lod] : NULL) : NULL;
+			const CStaticMeshLod* SrcStatLod = Part.Stat ? (Part.Stat->Lods.IsValidIndex(lod) ? &Part.Stat->Lods[lod] : NULL) : NULL;
+			const bool bSrcFModel = Part.Skel ? IsFModelSkeletal(Part.Skel->OriginalMesh) : IsFModelStatic(Part.Stat->OriginalMesh);
+
+			for (int i = 0; i < PartLod->NumVerts; i++)
 			{
-				SetError(OutError, "combined skeletal export: invalid section in %s", GetMeshLabel(Parts[p].Mesh));
-				return false;
-			}
-			for (int f = 0; f < Sec.NumFaces * 3; f++)
-			{
-				int SrcIndex = SrcAccessor(Sec.FirstIndex + f);
-				if (SrcIndex < 0 || SrcIndex >= SrcLod.NumVerts)
+				const CMeshVertex* SV = NULL;
+				const CSkelMeshVertex* SKS = NULL;
+				if (SrcSkelLod)
 				{
-					SetError(OutError, "combined skeletal export: vertex index out of range in %s", GetMeshLabel(Parts[p].Mesh));
+					SKS = &SrcSkelLod->Verts[i];
+					SV = static_cast<const CMeshVertex*>(SKS);
+				}
+				else
+				{
+					SV = static_cast<const CMeshVertex*>(&SrcStatLod->Verts[i]);
+				}
+				CSkelMeshVertex& DV = OutLod->Verts[VertexOffset + i];
+				DV.Position = SV->Position;
+				DV.Normal = SV->Normal;
+				DV.Tangent = SV->Tangent;
+				DV.UV = SV->UV;
+				if (Part.bRigid)
+				{
+					CVec3 SrcPos;
+					SrcPos.Set(SV->Position[0], SV->Position[1], SV->Position[2]);
+					CVec3 DstPos;
+					Part.Transform.UnTransformPoint(SrcPos, DstPos);
+					DV.Position.Set(DstPos.X, DstPos.Y, DstPos.Z, 0.0f);
+					CVec3 N, T;
+					float NW = 0.0f, TW = 0.0f;
+					DecodePackedNormal(SV->Normal, bSrcFModel, N, NW);
+					DecodePackedNormal(SV->Tangent, bSrcFModel, T, TW);
+					CVec3 NOut, TOut;
+					Part.Transform.axis.UnTransformVector(N, NOut);
+					Part.Transform.axis.UnTransformVector(T, TOut);
+					if (NOut.GetLengthSq() > 1e-12f) NOut.Normalize();
+					if (TOut.GetLengthSq() > 1e-12f) TOut.Normalize();
+					EncodePackedNormal(DV.Normal, bBaseFModel, NOut, NW);
+					EncodePackedNormal(DV.Tangent, bBaseFModel, TOut, TW);
+					DV.PackedWeights = 255;
+					for (int j = 0; j < NUM_INFLUENCES; j++) DV.Bone[j] = -1;
+					DV.Bone[0] = (int16)Part.RigidBoneIndex;
+				}
+				else if (SKS)
+				{
+					DV.PackedWeights = SKS->PackedWeights;
+					for (int j = 0; j < NUM_INFLUENCES; j++)
+					{
+						int Bone = SKS->Bone[j];
+						if (Bone >= 0)
+						{
+							if (Bone >= Part.BoneMap.Num())
+							{
+								SetError(OutError, "combined skeletal export: vertex bone index %d out of range for %s", Bone, GetMeshLabel(Part.Skel));
+								return false;
+							}
+							DV.Bone[j] = (int16)Part.BoneMap[Bone];
+						}
+						else
+						{
+							DV.Bone[j] = -1;
+						}
+					}
+				}
+
+				for (int uv = 1; uv < MaxTexCoords; uv++)
+				{
+					if (uv < PartLod->NumTexCoords && PartLod->ExtraUV[uv - 1])
+						OutLod->ExtraUV[uv - 1][VertexOffset + i] = PartLod->ExtraUV[uv - 1][i];
+				}
+				if (OutLod->VertexColors && PartLod->VertexColors)
+					OutLod->VertexColors[VertexOffset + i] = PartLod->VertexColors[i];
+
+				CSkelMeshInfluence* DRaw = OutLod->RawInfluences + (size_t)(VertexOffset + i) * MAX_MESH_INFLUENCES;
+				if (Part.bRigid)
+				{
+					DRaw[0].Bone = (int16)Part.RigidBoneIndex;
+					DRaw[0].Weight = 255;
+				}
+				else if (SKS)
+				{
+					if (SrcSkelLod->RawInfluences)
+					{
+						const CSkelMeshInfluence* SRaw = SrcSkelLod->RawInfluences + (size_t)i * MAX_MESH_INFLUENCES;
+						for (int j = 0; j < MAX_MESH_INFLUENCES; j++)
+						{
+							if (SRaw[j].Bone >= 0 && SRaw[j].Weight != 0)
+							{
+								if (SRaw[j].Bone >= Part.BoneMap.Num())
+								{
+									SetError(OutError, "combined skeletal export: raw bone index %d out of range for %s", SRaw[j].Bone, GetMeshLabel(Part.Skel));
+									return false;
+								}
+								DRaw[j].Bone = (int16)Part.BoneMap[SRaw[j].Bone];
+								DRaw[j].Weight = SRaw[j].Weight;
+							}
+						}
+					}
+					else
+					{
+						int DstSlot = 0;
+						for (int j = 0; j < NUM_INFLUENCES && DstSlot < MAX_MESH_INFLUENCES; j++)
+						{
+							int Bone = SKS->Bone[j];
+							if (Bone < 0) break;
+							uint8 Weight = (uint8)((SKS->PackedWeights >> (j * 8)) & 0xFF);
+							if (Weight == 0) continue;
+							if (Bone >= Part.BoneMap.Num())
+							{
+								SetError(OutError, "combined skeletal export: vertex bone index %d out of range for %s", Bone, GetMeshLabel(Part.Skel));
+								return false;
+							}
+							DRaw[DstSlot].Bone = (int16)Part.BoneMap[Bone];
+							DRaw[DstSlot].Weight = Weight;
+							DstSlot++;
+						}
+					}
+				}
+			}
+			VertexOffset += PartLod->NumVerts;
+		}
+
+		int OutputLodIndex = EmittedLods.Num();
+		EmittedLods.Add(lod);
+
+		TArray<FSlotFaces> SlotFaces;
+		SlotFaces.AddDefaulted(Materials.Num());
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const FCombinedPart& Part = Parts[p];
+			const CBaseMeshLod* PartLod = GetPartLod(Part, lod);
+			if (!PartLod || PartLod->NumVerts <= 0) continue;
+			int Offset = PartLodOffsets[OutputLodIndex * Parts.Num() + p];
+			CIndexBuffer::IndexAccessor_t SrcAccessor = PartLod->Indices.GetAccessor();
+			for (int s = 0; s < PartLod->Sections.Num(); s++)
+			{
+				const CMeshSection& Sec = PartLod->Sections[s];
+				int Slot = FindMaterialSlot(Materials, Sec.Material);
+				if (Slot < 0) continue;
+				if (Sec.NumFaces < 0 || Sec.FirstIndex < 0 || Sec.FirstIndex + Sec.NumFaces * 3 > PartLod->Indices.Num())
+				{
+					SetError(OutError, "combined skeletal export: invalid section in %s", Part.Skel ? GetMeshLabel(Part.Skel) : GetMeshLabel(Part.Stat));
 					return false;
 				}
-				SlotFaces[Slot].Indices.Add((uint32)(SrcIndex + Offset));
+				for (int f = 0; f < Sec.NumFaces * 3; f++)
+				{
+					int SrcIndex = SrcAccessor(Sec.FirstIndex + f);
+					if (SrcIndex < 0 || SrcIndex >= PartLod->NumVerts)
+					{
+						SetError(OutError, "combined skeletal export: vertex index out of range in %s", Part.Skel ? GetMeshLabel(Part.Skel) : GetMeshLabel(Part.Stat));
+						return false;
+					}
+					SlotFaces[Slot].Indices.Add((uint32)(SrcIndex + Offset));
+				}
 			}
 		}
-	}
-	bool bUse32 = TotalVerts > 65535;
-	int OutputIndexCount = 0;
-	for (int slot = 0; slot < Materials.Num(); slot++)
-	{
-		const TArray<uint32>& Faces = SlotFaces[slot].Indices;
-		if (Faces.Num() == 0) continue;
-		CMeshSection* Sec = new (OutLod->Sections) CMeshSection;
-		Sec->Material = Materials[slot];
-		Sec->FirstIndex = OutputIndexCount;
-		Sec->NumFaces = Faces.Num() / 3;
-		for (int i = 0; i < Faces.Num(); i++)
+		bool bUse32 = TotalVerts > 65535;
+		int OutputIndexCount = 0;
+		for (int slot = 0; slot < Materials.Num(); slot++)
 		{
-			if (bUse32) OutLod->Indices.Indices32.Add(Faces[i]);
-			else OutLod->Indices.Indices16.Add((uint16)Faces[i]);
+			const TArray<uint32>& Faces = SlotFaces[slot].Indices;
+			if (Faces.Num() == 0) continue;
+			CMeshSection* Sec = new (OutLod->Sections) CMeshSection;
+			Sec->Material = Materials[slot];
+			Sec->FirstIndex = OutputIndexCount;
+			Sec->NumFaces = Faces.Num() / 3;
+			for (int i = 0; i < Faces.Num(); i++)
+			{
+				if (bUse32) OutLod->Indices.Indices32.Add(Faces[i]);
+				else OutLod->Indices.Indices16.Add((uint16)Faces[i]);
+			}
+			OutputIndexCount += Faces.Num();
 		}
-		OutputIndexCount += Faces.Num();
 	}
 
-	// Morph targets: remap vertex indices by part vertex offset and keep names unique.
+	if (Out.Lods.Num() == 0)
+	{
+		SetError(OutError, "combined skeletal export: combined mesh has no vertices");
+		return false;
+	}
+
+	// Morph targets: remap vertex indices per emitted LOD and keep names unique.
 	for (int p = 0; p < Parts.Num(); p++)
 	{
-		const CSkeletalMesh* Src = Parts[p].Mesh;
+		const FCombinedPart& Part = Parts[p];
+		if (Part.bRigid || !Part.Skel) continue;
+		const CSkeletalMesh* Src = Part.Skel;
 		for (int m = 0; m < Src->Morphs.Num(); m++)
 		{
 			const CMorphTarget* SMorph = Src->Morphs[m];
 			if (!SMorph) continue;
 			CMorphTarget* Dst = new CMorphTarget;
-			Dst->Name = MakeUniqueMorphName(Out.Morphs, SMorph->Name, p);
-			CMorphLod* DstLod = new (Dst->Lods) CMorphLod;
-			if (SMorph->Lods.IsValidIndex(0))
+			Dst->Name = MakeUniqueMorphName(Out.Morphs, SMorph->Name, Part.ExtraIndex);
+			for (int oi = 0; oi < EmittedLods.Num(); oi++)
 			{
-				const CMorphLod& SrcMorphLod = SMorph->Lods[0];
-				for (int v = 0; v < SrcMorphLod.Vertices.Num(); v++)
+				CMorphLod* DstLod = new (Dst->Lods) CMorphLod;
+				int SrcLod = EmittedLods[oi];
+				if (SMorph->Lods.IsValidIndex(SrcLod))
 				{
-					const CMorphVertex& SV = SrcMorphLod.Vertices[v];
-					CMorphVertex* DV = new (DstLod->Vertices) CMorphVertex;
-					DV->VertexIndex = SV.VertexIndex + Parts[p].VertexOffset;
-					DV->PositionDelta = SV.PositionDelta;
-					DV->NormalDelta = SV.NormalDelta;
+					const CMorphLod& SrcMorphLod = SMorph->Lods[SrcLod];
+					int Offset = (oi * Parts.Num() + p < PartLodOffsets.Num()) ? PartLodOffsets[oi * Parts.Num() + p] : 0;
+					for (int v = 0; v < SrcMorphLod.Vertices.Num(); v++)
+					{
+						const CMorphVertex& SV = SrcMorphLod.Vertices[v];
+						CMorphVertex* DV = new (DstLod->Vertices) CMorphVertex;
+						DV->VertexIndex = SV.VertexIndex + Offset;
+						DV->PositionDelta = SV.PositionDelta;
+						DV->NormalDelta = SV.NormalDelta;
+					}
 				}
 			}
 			Out.Morphs.Add(Dst);
