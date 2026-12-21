@@ -5,6 +5,7 @@
 #include "Mesh/SkeletalMesh.h"
 #include "Mesh/StaticMesh.h"
 #include "UnrealMaterial/UnMaterial.h"
+#include "UnrealMesh/UnMathTools.h"
 
 #include "ExportCombined.h"
 
@@ -918,4 +919,219 @@ bool BuildCombinedStaticMesh(const CStaticMesh& Base, const TArray<FCombinedScen
 		return false;
 	}
 	return true;
+}
+
+FCombinedAttachment::FCombinedAttachment()
+:	bAttached(false)
+,	SocketOrBoneName("")
+,	SocketIndex(-1)
+,	BoneIndex(-1)
+{
+	OffsetPos.Zero();
+	OffsetRot.Zero();
+}
+
+FRestAttachmentResult::FRestAttachmentResult()
+:	bResolved(false)
+,	bIdentity(true)
+,	TargetBone(0)
+{
+	Transform = identCoords;
+}
+
+namespace
+{
+
+static CCoords MakeRotationZ(float Degrees)
+{
+	float Angle = Degrees * 3.14159265358979323846f / 180.0f;
+	float C = cosf(Angle);
+	float S = sinf(Angle);
+	CCoords R = identCoords;
+	R.axis[0].Set(C, S, 0.0f);
+	R.axis[1].Set(-S, C, 0.0f);
+	R.axis[2].Set(0.0f, 0.0f, 1.0f);
+	return R;
+}
+
+static CCoords MakeRotationX(float Degrees)
+{
+	float Angle = Degrees * 3.14159265358979323846f / 180.0f;
+	float C = cosf(Angle);
+	float S = sinf(Angle);
+	CCoords R = identCoords;
+	R.axis[0].Set(1.0f, 0.0f, 0.0f);
+	R.axis[1].Set(0.0f, C, S);
+	R.axis[2].Set(0.0f, -S, C);
+	return R;
+}
+
+static CCoords MakeRotationY(float Degrees)
+{
+	float Angle = Degrees * 3.14159265358979323846f / 180.0f;
+	float C = cosf(Angle);
+	float S = sinf(Angle);
+	CCoords R = identCoords;
+	R.axis[0].Set(C, 0.0f, -S);
+	R.axis[1].Set(0.0f, 1.0f, 0.0f);
+	R.axis[2].Set(S, 0.0f, C);
+	return R;
+}
+
+static void ComposeCoords(CCoords& Current, const CCoords& Next)
+{
+	CCoords Result;
+	Current.UnTransformCoords(Next, Result);
+	Current = Result;
+}
+
+static bool IsIdentityCoords(const CCoords& C)
+{
+	if (fabsf(C.origin.X) > 1e-6f || fabsf(C.origin.Y) > 1e-6f || fabsf(C.origin.Z) > 1e-6f)
+		return false;
+	for (int i = 0; i < 3; i++)
+	{
+		for (int j = 0; j < 3; j++)
+		{
+			float Expected = (i == j) ? 1.0f : 0.0f;
+			if (fabsf(C.axis[i].v[j] - Expected) > 1e-5f) return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+void ComputeRestBoneCoords(const CSkeletalMesh& Mesh, TArray<CCoords>& OutCoords)
+{
+	OutCoords.Empty();
+	int NumBones = Mesh.RefSkeleton.Num();
+	if (NumBones <= 0) return;
+	OutCoords.AddDefaulted(NumBones);
+
+	// Match CSkelMeshInstance::SetMesh's BaseTransformScaled.
+	CCoords BaseTransform = identCoords;
+	RotatorToAxis(Mesh.RotOrigin, BaseTransform.axis);
+	BaseTransform.axis[0].Scale(Mesh.MeshScale[0]);
+	BaseTransform.axis[1].Scale(Mesh.MeshScale[1]);
+	BaseTransform.axis[2].Scale(Mesh.MeshScale[2]);
+	CVec3 Tmp;
+	VectorNegate(Mesh.MeshOrigin, Tmp);
+	BaseTransform.axis.UnTransformVector(Tmp, BaseTransform.origin);
+
+	for (int i = 0; i < NumBones; i++)
+	{
+		const CSkelMeshBone& B = Mesh.RefSkeleton[i];
+		CCoords Local = identCoords;
+		Local.origin = B.Position;
+		CQuat Q = B.Orientation;
+		if (i == 0) Q.Conjugate();
+		Q.ToAxis(Local.axis);
+		if (i == 0)
+		{
+			BaseTransform.UnTransformCoords(Local, OutCoords[i]);
+		}
+		else
+		{
+			int Parent = B.ParentIndex;
+			if (Parent < 0 || Parent >= i) Parent = 0;
+			OutCoords[Parent].UnTransformCoords(Local, OutCoords[i]);
+		}
+	}
+}
+
+FRestAttachmentResult ComputeRestAttachment(const CSkeletalMesh& ParentMesh, const FCombinedAttachment& Att)
+{
+	FRestAttachmentResult Result;
+	Result.Transform = identCoords;
+	Result.TargetBone = 0;
+	Result.bIdentity = true;
+	if (!Att.bAttached)
+	{
+		Result.bResolved = true;
+		return Result;
+	}
+
+	const char* AttachmentName = Att.SocketOrBoneName ? Att.SocketOrBoneName : "";
+	CCoords AttachmentCoords = identCoords;
+	int TargetBone = 0;
+	if (!stricmp(AttachmentName, "(Skeleton)"))
+	{
+		TargetBone = 0;
+		AttachmentCoords = identCoords;
+	}
+	else
+	{
+		TArray<CCoords> BoneCoords;
+		ComputeRestBoneCoords(ParentMesh, BoneCoords);
+		const CSkelMeshSocket* Socket = NULL;
+		if (Att.SocketIndex >= 0 && Att.SocketIndex < ParentMesh.Sockets.Num())
+		{
+			Socket = &ParentMesh.Sockets[Att.SocketIndex];
+		}
+		else if (AttachmentName[0])
+		{
+			for (int i = 0; i < ParentMesh.Sockets.Num(); i++)
+			{
+				if (!stricmp(*ParentMesh.Sockets[i].Name, AttachmentName))
+				{
+					Socket = &ParentMesh.Sockets[i];
+					break;
+				}
+			}
+		}
+		if (Socket)
+		{
+			int Bone = FindBoneByName(ParentMesh.RefSkeleton, *Socket->Bone);
+			if (Bone < 0 || Bone >= BoneCoords.Num())
+			{
+				Result.bResolved = false;
+				Result.bIdentity = true;
+				Result.TargetBone = 0;
+				Result.Transform = identCoords;
+				return Result;
+			}
+			TargetBone = Bone;
+			BoneCoords[Bone].UnTransformCoords(Socket->Transform, AttachmentCoords);
+		}
+		else
+		{
+			int Bone = -1;
+			if (Att.BoneIndex >= 0 && Att.BoneIndex < ParentMesh.RefSkeleton.Num())
+			{
+				Bone = Att.BoneIndex;
+			}
+			else if (AttachmentName[0])
+			{
+				Bone = FindBoneByName(ParentMesh.RefSkeleton, AttachmentName);
+			}
+			if (Bone < 0 || Bone >= BoneCoords.Num())
+			{
+				Result.bResolved = false;
+				Result.bIdentity = true;
+				Result.TargetBone = 0;
+				Result.Transform = identCoords;
+				return Result;
+			}
+			TargetBone = Bone;
+			AttachmentCoords = BoneCoords[Bone];
+		}
+	}
+
+	// Renderer order: socket * Rz(OffsetRot[2]) * Rx(OffsetRot[0]) * Ry(OffsetRot[1]) * T(OffsetPos).
+	if (Att.OffsetRot[2] != 0.0f) ComposeCoords(AttachmentCoords, MakeRotationZ(Att.OffsetRot[2]));
+	if (Att.OffsetRot[0] != 0.0f) ComposeCoords(AttachmentCoords, MakeRotationX(Att.OffsetRot[0]));
+	if (Att.OffsetRot[1] != 0.0f) ComposeCoords(AttachmentCoords, MakeRotationY(Att.OffsetRot[1]));
+	if (Att.OffsetPos[0] != 0.0f || Att.OffsetPos[1] != 0.0f || Att.OffsetPos[2] != 0.0f)
+	{
+		CCoords Translation = identCoords;
+		Translation.origin = Att.OffsetPos;
+		ComposeCoords(AttachmentCoords, Translation);
+	}
+
+	Result.bResolved = true;
+	Result.TargetBone = TargetBone;
+	Result.Transform = AttachmentCoords;
+	Result.bIdentity = IsIdentityCoords(AttachmentCoords);
+	return Result;
 }

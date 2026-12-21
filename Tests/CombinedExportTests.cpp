@@ -687,6 +687,69 @@ static void TestCombinedStatic()
 	CHECK(UEModel.Num() > 8 && memcmp(UEModel.GetData(), "UEFORMAT", 8) == 0);
 }
 
+
+static void BuildRestMesh(CSkeletalMesh& Mesh)
+{
+	Mesh.MeshOrigin.Set(0, 0, 0);
+	Mesh.MeshScale.Set(1, 1, 1);
+	Mesh.RotOrigin.Set(0, 0, 0);
+	CQuat Id; Id.Set(0, 0, 0, 1);
+	AddBone(Mesh, "Root", -1, V3(0, 0, 0), Id);
+	AddBone(Mesh, "Child", 0, V3(10, 0, 0), Id);
+	CSkelMeshSocket* Socket = new (Mesh.Sockets) CSkelMeshSocket;
+	Socket->Name = "Hand";
+	Socket->Bone = "Child";
+	Socket->Transform = identCoords;
+	Socket->Transform.origin.Set(5, 0, 0);
+}
+
+static void TestRestAttachment()
+{
+	CSkeletalMesh Mesh(NULL);
+	BuildRestMesh(Mesh);
+	TArray<CCoords> Coords;
+	ComputeRestBoneCoords(Mesh, Coords);
+	CHECK_INT(Coords.Num(), 2);
+	CHECK(Coords[0].origin.X == 0.0f);
+	CHECK(fabsf(Coords[1].origin.X - 10.0f) < 1e-4f);
+
+	FCombinedAttachment A;
+	FRestAttachmentResult R = ComputeRestAttachment(Mesh, A);
+	CHECK(R.bResolved && R.bIdentity);
+	CHECK_INT(R.TargetBone, 0);
+
+	A.bAttached = true; A.SocketOrBoneName = "Hand"; A.SocketIndex = 0; A.BoneIndex = -1;
+	R = ComputeRestAttachment(Mesh, A);
+	CHECK(R.bResolved && !R.bIdentity);
+	CHECK_INT(R.TargetBone, 1);
+	CVec3 P; R.Transform.UnTransformPoint(V3(0, 0, 0), P);
+	CHECK(fabsf(P.X - 15.0f) < 1e-4f && fabsf(P.Y) < 1e-4f);
+
+	A.OffsetPos.Set(1, 0, 0); A.OffsetRot.Set(0, 0, 90);
+	R = ComputeRestAttachment(Mesh, A);
+	R.Transform.UnTransformPoint(V3(0, 0, 0), P);
+	CHECK(fabsf(P.X - 15.0f) < 1e-4f && fabsf(P.Y - 1.0f) < 1e-4f && fabsf(P.Z) < 1e-4f);
+
+	A = FCombinedAttachment(); A.bAttached = true; A.SocketOrBoneName = "(Skeleton)";
+	A.OffsetPos.Set(1, 2, 3);
+	R = ComputeRestAttachment(Mesh, A);
+	CHECK(R.bResolved && !R.bIdentity); CHECK_INT(R.TargetBone, 0);
+	R.Transform.UnTransformPoint(V3(0, 0, 0), P);
+	CHECK(fabsf(P.X - 1) < 1e-4f && fabsf(P.Y - 2) < 1e-4f && fabsf(P.Z - 3) < 1e-4f);
+
+	A = FCombinedAttachment(); A.bAttached = true; A.SocketOrBoneName = "Missing";
+	R = ComputeRestAttachment(Mesh, A);
+	CHECK(!R.bResolved && R.bIdentity); CHECK_INT(R.TargetBone, 0);
+
+	A = FCombinedAttachment(); A.SocketOrBoneName = "Hand"; A.SocketIndex = 0; A.OffsetPos.Set(9, 9, 9);
+	R = ComputeRestAttachment(Mesh, A);
+	CHECK(R.bResolved && R.bIdentity); CHECK_INT(R.TargetBone, 0);
+
+	A = FCombinedAttachment(); A.bAttached = true; A.SocketOrBoneName = "Child"; A.BoneIndex = 1;
+	R = ComputeRestAttachment(Mesh, A);
+	CHECK(R.bResolved && !R.bIdentity); CHECK_INT(R.TargetBone, 1);
+}
+
 void TestCombinedExport()
 {
 	TestCombinedSharedSkeleton();
@@ -696,6 +759,8 @@ void TestCombinedExport()
 	TestCombinedLodsAndIndexSize();
 	TestCombinedErrors();
 	TestCombinedStatic();
+	TestRestAttachment();
 }
+
 
 
