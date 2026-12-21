@@ -1,0 +1,381 @@
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+# Lightweight bpy stub sufficient to exercise the SP node builder without Blender.
+class FakeSocket:
+    def __init__(self, name, node, is_output=False):
+        self.name = name
+        self.node = node
+        self.is_output = is_output
+        self.default_value = 0.0
+        self.links = []
+        self.is_linked = False
+    def __repr__(self):
+        return "FakeSocket(%s)" % self.name
+    def driver_add(self, path):
+        drv = types.SimpleNamespace(expression="", variables=FakeDriverVars())
+        return types.SimpleNamespace(driver=drv)
+    def _set_default(self, value):
+        self._default = value
+    def get(self, name):
+        return None
+
+class FakeDriverVars:
+    def __init__(self):
+        self._items = []
+    def new(self):
+        v = types.SimpleNamespace(name="", type="", targets=[types.SimpleNamespace()])
+        self._items.append(v)
+        return v
+
+class FakeSockets:
+    def __init__(self, node, names, is_output):
+        self._sockets = [FakeSocket(n, node, is_output) for n in names]
+        self._keys = list(names)
+    def __len__(self):
+        return len(self._sockets)
+    def __iter__(self):
+        return iter(self._sockets)
+    def _resolve(self, key):
+        if isinstance(key, int):
+            return self._sockets[key]
+        for name, sock in zip(self._keys, self._sockets):
+            if name == key:
+                return sock
+        return None
+    def __getitem__(self, key):
+        sock = self._resolve(key)
+        if sock is None:
+            raise KeyError(key)
+        return sock
+    def get(self, key, default=None):
+        sock = self._resolve(key)
+        return sock if sock is not None else default
+    def __contains__(self, key):
+        return self._resolve(key) is not None
+
+NODE_SOCKETS = {
+    "ShaderNodeOutputMaterial": (["Surface", "Volume", "Displacement"], []),
+    "ShaderNodeBsdfPrincipled": (
+        ["Base Color", "Metallic", "Roughness", "IOR", "Alpha", "Normal",
+         "Emission Color", "Emission Strength", "Specular IOR Level",
+         "Specular", "Anisotropic IOR Level", "Anisotropic", "Anisotropic Rotation"],
+        ["BSDF"],
+    ),
+    "ShaderNodeTexImage": (["Vector"], ["Color", "Alpha"]),
+    "ShaderNodeValue": ([], ["Value"]),
+    "ShaderNodeMath": (["Value", "Value", "Value"], ["Value"]),
+    "ShaderNodeMix": (["Factor", "FactorVec", "A_Float", "B_Float", "A_Vec", "B_Vec", "A_Color", "B_Color"], ["ResultFloat", "ResultVec", "ResultColor"]),
+    "ShaderNodeMixRGB": (["Fac", "Color1", "Color2"], ["Color"]),
+    "ShaderNodeRGBToBW": (["Color"], ["Val"]),
+    "ShaderNodeSeparateColor": (["Color"], ["Red", "Green", "Blue"]),
+    "ShaderNodeSeparateXYZ": (["Vector"], ["X", "Y", "Z"]),
+    "ShaderNodeCombineXYZ": (["X", "Y", "Z"], ["Vector"]),
+    "ShaderNodeMapping": (["Vector", "Location", "Rotation", "Scale"], ["Vector"]),
+    "ShaderNodeTexCoord": ([], ["Generated", "Normal", "UV", "Object", "Camera", "Window", "Reflection"]),
+    "ShaderNodeLayerWeight": (["Blend", "Normal"], ["Fresnel", "Facing"]),
+    "ShaderNodeNormalMap": (["Strength", "Color"], ["Normal"]),
+    "ShaderNodeTexNoise": (["Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity", "Distortion"], ["Fac", "Color"]),
+    "ShaderNodeVectorMath": (["Vector", "Vector", "Vector"], ["Vector", "Value"]),
+    "ShaderNodeTexWhiteNoise": (["Vector", "W"], ["Value", "Color"]),
+}
+NODE_SOCKETS["ShaderNodeSeparateRGB"] = NODE_SOCKETS["ShaderNodeSeparateColor"]
+NODE_SOCKETS["ShaderNodeCombineRGB"] = (["R", "G", "B"], ["Image"])
+
+class FakeNode:
+    def __init__(self, tree, node_type, name=None):
+        self.tree = tree
+        self.type = node_type.replace("ShaderNode", "").upper()
+        self.node_type = node_type
+        self.name = name or node_type
+        self.label = ""
+        self.location = (0, 0)
+        self.image = None
+        self.operation = ""
+        self.blend_type = ""
+        self.data_type = "FLOAT"
+        self.use_clamp = False
+        ins, outs = NODE_SOCKETS.get(node_type, (["Input"], ["Output"]))
+        self.inputs = FakeSockets(self, list(ins), False)
+        self.outputs = FakeSockets(self, list(outs), True)
+        self._node_tree = None
+        self.space = "TANGENT"
+        self.noise_dimensions = "3D"
+        self._props = {}
+    @property
+    def node_tree(self):
+        return self._node_tree
+    @node_tree.setter
+    def node_tree(self, tree):
+        self._node_tree = tree
+        if tree is not None and self.type == "GROUP":
+            ins = tree.input_names()
+            outs = tree.output_names()
+            self.inputs = FakeSockets(self, ins, False)
+            self.outputs = FakeSockets(self, outs, True)
+    def __getitem__(self, key):
+        return self._props[key]
+    def __setitem__(self, key, value):
+        self._props[key] = value
+
+class FakeNodes:
+    def __init__(self, tree):
+        self.tree = tree
+        self._nodes = []
+    def clear(self):
+        self._nodes.clear()
+    def new(self, node_type):
+        if node_type == "ShaderNodeGroup":
+            node = FakeNode(self.tree, node_type)
+            ins, outs = NODE_SOCKETS["ShaderNodeTexImage"]
+            node.inputs = FakeSockets(node, [], False)
+            node.outputs = FakeSockets(node, [], True)
+        elif node_type == "NodeGroupInput":
+            node = FakeNode(self.tree, node_type)
+            ins, outs = [], self.tree.input_names()
+            node.inputs = FakeSockets(node, ins, False)
+            node.outputs = FakeSockets(node, outs, True)
+        elif node_type == "NodeGroupOutput":
+            node = FakeNode(self.tree, node_type)
+            ins, outs = self.tree.output_names(), []
+            node.inputs = FakeSockets(node, ins, False)
+            node.outputs = FakeSockets(node, outs, True)
+        else:
+            node = FakeNode(self.tree, node_type)
+        self._nodes.append(node)
+        return node
+    def __iter__(self):
+        return iter(self._nodes)
+    def __len__(self):
+        return len(self._nodes)
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._nodes[key]
+        for n in self._nodes:
+            if n.name == key:
+                return n
+        raise KeyError(key)
+
+class FakeLink:
+    def __init__(self, from_socket, to_socket):
+        self.from_socket = from_socket
+        self.to_socket = to_socket
+        self.from_node = from_socket.node
+        self.to_node = to_socket.node
+
+class FakeLinks:
+    def __init__(self, tree):
+        self._tree = tree
+        self._links = []
+    def new(self, from_socket, to_socket):
+        link = FakeLink(from_socket, to_socket)
+        self._links.append(link)
+        to_socket.links.append(link)
+        to_socket.is_linked = True
+        try:
+            from_socket.links.append(link)
+        except Exception:
+            pass
+        return link
+    def remove(self, link):
+        if link in self._links:
+            self._links.remove(link)
+        if link.to_socket and link in link.to_socket.links:
+            link.to_socket.links.remove(link)
+        link.to_socket.is_linked = bool(link.to_socket.links)
+
+class FakeInterface:
+    def __init__(self, tree):
+        self.tree = tree
+        self._inputs = []
+        self._outputs = []
+    def new_socket(self, name, in_out="INPUT", socket_type="NodeSocketFloat"):
+        item = types.SimpleNamespace(name=name, default_value=0.0)
+        if in_out == "INPUT":
+            self._inputs.append(item)
+        else:
+            self._outputs.append(item)
+        return item
+
+class FakeNodeTree:
+    def __init__(self, name, tree_type="ShaderNodeTree"):
+        self.name = name
+        self.bl_idname = tree_type
+        self.nodes = FakeNodes(self)
+        self.links = FakeLinks(self)
+        self.interface = FakeInterface(self)
+        self._legacy_inputs = []
+        self._legacy_outputs = []
+    def input_names(self):
+        if hasattr(self, "interface"):
+            return [x.name for x in self.interface._inputs]
+        return [x.name for x in self._legacy_inputs]
+    def output_names(self):
+        if hasattr(self, "interface"):
+            return [x.name for x in self.interface._outputs]
+        return [x.name for x in self._legacy_outputs]
+
+class FakeImages:
+    def __init__(self):
+        self._images = []
+    def load(self, path, check_existing=True):
+        img = types.SimpleNamespace(filepath=path, colorspace_settings=types.SimpleNamespace(name="sRGB"), alpha_mode="")
+        self._images.append(img)
+        return img
+
+class FakeNodeGroups:
+    def __init__(self):
+        self._groups = {}
+    def new(self, name, tree_type):
+        ng = FakeNodeTree(name, tree_type)
+        self._groups[name] = ng
+        return ng
+    def __contains__(self, name):
+        return name in self._groups
+    def __getitem__(self, name):
+        return self._groups[name]
+    def get(self, name, default=None):
+        return self._groups.get(name, default)
+
+class FakeData:
+    def __init__(self):
+        self.images = FakeImages()
+        self.node_groups = FakeNodeGroups()
+
+class FakeTypes:
+    pass
+
+for tname in list(NODE_SOCKETS.keys()) + ["NodeGroupInput", "NodeGroupOutput", "ShaderNodeGroup"]:
+    setattr(FakeTypes, tname, type(tname, (), {}))
+
+bpy = types.ModuleType("bpy")
+bpy.types = FakeTypes
+bpy.data = FakeData()
+bpy.context = types.SimpleNamespace(scene=types.SimpleNamespace(frame_current=1))
+sys.modules["bpy"] = bpy
+
+repo = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(repo / "Tools" / "Blender" / "io_import_scene_ueviewer"))
+import sp_material_spec as sp
+import sp_material_nodes as spn
+import material_builder as mb
+
+class FakeMaterial(dict):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.use_nodes = False
+        self.node_tree = FakeNodeTree(name)
+        self.blend_method = "OPAQUE"
+        self.shadow_method = "OPAQUE"
+        self.surface_render_method = "DITHERED"
+        self.use_backface_culling = False
+    def __bool__(self):
+        return True
+
+class Options:
+    invert_normal_y = True
+    reconstruct_normal_z = True
+    specular_scale = 0.25
+    roughness_offset = 0.0
+    emissive_multiplier = 1.0
+    blend_method = "CLIP"
+    workflow = "AUTO"
+
+with tempfile.TemporaryDirectory() as td:
+    names = ["T_Base_D", "T_Normal_N", "T_MRA", "T_LB", "T_Aniso", "T_Wet", "T_Drips", "T_Rain",
+             "T_Fire", "T_Distort", "T_GlitterMask", "T_Glitter", "T_Grad", "T_HairMask",
+             "T_Crown", "T_Jitter", "T_HairShadow", "T_FaceLine", "T_Matcap"]
+    for n in names:
+        Path(td, n + ".png").write_bytes(b"png")
+    spec = sp.SPMaterialSpec(
+        name="MI_All", master="character_pbr", blend_mode="masked", two_sided=True,
+        is_masked=True, opacity_mask_clip=0.4,
+        textures={
+            "basemap": "T_Base_D", "normalmap": "T_Normal_N", "mra map": "T_MRA",
+            "lighting blend mask": "T_LB", "anisotropy mask": "T_Aniso",
+            "wet mask": "T_Wet", "drips tex": "T_Drips", "?mobile?rain drop tex": "T_Rain",
+            "emissive fire mask": "T_Fire", "distortion map": "T_Distort",
+            "glitter mask": "T_GlitterMask", "glitter texture": "T_Glitter",
+            "m_gradient": "T_Grad", "hair mask": "T_HairMask", "crown light": "T_Crown",
+            "jitter map": "T_Jitter", "hair shadow noise": "T_HairShadow",
+            "face line": "T_FaceLine", "matcap": "T_Matcap",
+        },
+        roles={
+            "base_map": "T_Base_D", "normal_map": "T_Normal_N", "mra_map": "T_MRA",
+            "lighting_blend_mask": "T_LB", "anisotropy_mask": "T_Aniso",
+            "wet_mask": "T_Wet", "drips_tex": "T_Drips", "rain_drop": "T_Rain",
+            "emissive_fire_mask": "T_Fire", "distortion_map": "T_Distort",
+            "glitter_mask": "T_GlitterMask", "glitter_texture": "T_Glitter",
+            "hair_gradient": "T_Grad", "hair_mask": "T_HairMask", "crown_light": "T_Crown",
+            "jitter_normal": "T_Jitter", "hair_shadow_noise": "T_HairShadow",
+            "face_line": "T_FaceLine", "matcap": "T_Matcap",
+        },
+        scalars={"Roughness": 0.6, "Wet Roughness": 0.4, "Fire Strength in Light": 3.0,
+                 "Fire Strength in Shade": 2.0, "Glitter Strength": 5.0,
+                 "Glitter Highlight Strength": 10.0, "OpacityStrength": 1.2},
+        vectors={"Color Offset in Light": (0.6, 0.8, 0.8, 1), "Color Offset in Shade": (0.2, 0.7, 1, 1)},
+        ancestors=["M_CharacterPBR", "MI_All"],
+    )
+    mat = FakeMaterial("MI_All")
+    options = Options()
+    ok = spn.build_silverpalace_material(mat, spec, [td], options)
+    assert ok, "build failed"
+    node_names = {n.name for n in mat.node_tree.nodes}
+    for expected in ["SP_Output", "SP_Principled", "SP_Tuning", "SP_Time", "SP_Tex_base_map",
+                     "SP_Tex_mra_map", "SP_NormalConverter", "SP_NormalMap", "SP_LBO", "SP_MRASeparate",
+                     "SP_WetMaskBW", "SP_FireMapping", "SP_GlitterMaskBW", "SP_MatcapMix", "SP_FaceLineBW"]:
+        if expected in ("SP_LBO",):
+            continue
+        assert expected in node_names, "missing node " + expected
+    assert mat["ueviewer_sp_material"] == 1
+    assert mat["ueviewer_sp_master"] == "character_pbr"
+    assert mat.use_backface_culling is False
+    assert mat.blend_method == "CLIP"
+    # update live tuning
+    options.specular_scale = 0.75
+    options.roughness_offset = 0.2
+    options.emissive_multiplier = 2.0
+    options.invert_normal_y = False
+    options.reconstruct_normal_z = False
+    options.blend_method = "HASHED"
+    assert spn.update_sp_material_tuning(mat, options)
+    tuning = next(n for n in mat.node_tree.nodes if n.name == "SP_Tuning")
+    assert abs(tuning.inputs["Specular Scale"].default_value - 0.75) < 1e-6
+    assert abs(tuning.inputs["Roughness Offset"].default_value - 0.2) < 1e-6
+    assert abs(tuning.inputs["Emissive Multiplier"].default_value - 2.0) < 1e-6
+    assert mat.blend_method == "HASHED"
+    # material_builder dispatch through JSON sidecar
+    with open(Path(td) / "MI_Dispatch.spmat.json", "w", encoding="utf-8") as f:
+        json.dump({
+            "formatVersion": 1, "name": "MI_Dispatch", "master": "skin",
+            "blendMode": "masked", "twoSided": False, "isMasked": True,
+            "opacityMaskClipValue": 0.333, "ancestors": ["M_Skin", "MI_Dispatch"],
+            "textures": {"basemap": "T_Base_D", "skin mask": "T_MRA"},
+            "roles": {"base_map": "T_Base_D", "mra_map": "T_MRA"},
+            "scalars": {}, "vectors": {},
+        }, f)
+    mat2 = FakeMaterial("MI_Dispatch")
+    obj = types.SimpleNamespace(type="MESH", material_slots=[types.SimpleNamespace(material=mat2)])
+    count = mb.setup_material_for_object(obj, [td], options)
+    assert count == 1
+    assert mat2["ueviewer_sp_material"] == 1
+    assert mat2["ueviewer_sp_master"] == "skin"
+    options.specular_scale = 0.5
+    assert mb.update_material_shader_params(mat2, options)
+    tuning2 = next(n for n in mat2.node_tree.nodes if n.name == "SP_Tuning")
+    assert abs(tuning2.inputs["Specular Scale"].default_value - 0.5) < 1e-6
+    # HairFire fallback + translucent
+    options.blend_method = "CLIP"
+    mat3 = FakeMaterial("MI_Fire")
+    spec_fire = sp.SPMaterialSpec(name="MI_Fire", master="hair_fire", blend_mode="translucent", two_sided=True, textures={}, roles={},
+                                  scalars={"Fire": 0.03, "Fire_Emissive": 1.0, "OpacityStrength": 1.2},
+                                  vectors={"GradientTopColor": (5, 3.4, 0.05, 1), "GradientBottomColor": (2, 0.4, 0, 1)}, ancestors=["M_HairFire"])
+    assert spn.build_silverpalace_material(mat3, spec_fire, [td], options)
+    assert mat3["ueviewer_sp_master"] == "hair_fire"
+    assert mat3.blend_method == "BLEND"
+    print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))

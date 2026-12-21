@@ -9,6 +9,11 @@ import os
 import re
 import bpy
 
+try:
+    from . import sp_material_spec
+except ImportError:
+    import sp_material_spec
+
 # Supported texture extensions
 IMAGE_EXTS = (".png", ".tga", ".dds", ".jpg", ".jpeg", ".bmp", ".hdr", ".tif", ".tiff")
 
@@ -783,6 +788,23 @@ def setup_material_for_object(obj, search_dirs, options):
         if not mat:
             continue
 
+        # Preferred path: resolved Silver Palace game material spec.
+        try:
+            sp_spec = sp_material_spec.load_sp_material_spec(mat.name, search_dirs)
+        except Exception:
+            sp_spec = None
+        if sp_spec is not None and sp_spec.is_recognized():
+            try:
+                try:
+                    from . import sp_material_nodes
+                except ImportError:
+                    import sp_material_nodes
+                sp_material_nodes.build_silverpalace_material(mat, sp_spec, search_dirs, options)
+                count += 1
+                continue
+            except Exception as exc:
+                print(f"[UEViewer] Silver Palace material setup failed for {mat.name}: {exc}; using legacy path")
+
         mat_info = MaterialInfo(mat.name)
         mat_path = find_mat_file(mat.name, search_dirs)
         if mat_path:
@@ -806,6 +828,24 @@ def update_material_shader_params(material, options):
     """
     if not material or not material.use_nodes or not material.node_tree:
         return False
+
+    # Silver Palace materials use an explicit SP tuning node group.
+    is_sp_material = bool(material.get("ueviewer_sp_material", 0))
+    if not is_sp_material:
+        for node in material.node_tree.nodes:
+            if node.name == "SP_Tuning" or node.name.startswith("SP_"):
+                is_sp_material = True
+                break
+    if is_sp_material:
+        try:
+            try:
+                from . import sp_material_nodes
+            except ImportError:
+                import sp_material_nodes
+            if sp_material_nodes.update_sp_material_tuning(material, options):
+                return True
+        except Exception as exc:
+            print(f"[UEViewer] Silver Palace material tuning failed for {material.name}: {exc}")
 
     bsdf = None
     for node in material.node_tree.nodes:
