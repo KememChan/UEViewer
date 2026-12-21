@@ -149,6 +149,10 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	const char* p = *P;
 	const char* t = *T;
 #define HAS(x, sub) (strstr((x), (sub)) != NULL)
+	// Secondary/backface variants must not override the primary texture roles.
+	if (HAS(p, "backface") || strcmp(p, "normalmap2") == 0 || strcmp(p, "normal map2") == 0 || strcmp(p, "basemap2") == 0 || strcmp(p, "mra map2") == 0) return ESPTextureRole::None;
+	// Fire texture compound (HairFire).
+	if (HAS(p, "firetex") || HAS(p, "fire tex") || HAS(p, "fireall") || HAS(p, "fire all")) return ESPTextureRole::EmissiveFireMask;
 	// Specific roles first, before generic normal/base aliases.
 	if (HAS(p, "hair gradient") || HAS(p, "hairgradient") || HAS(p, "m_gradient") || strcmp(p, "gradient") == 0)
 		return ESPTextureRole::HairGradient;
@@ -172,6 +176,8 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	if (HAS(p, "normal")) return ESPTextureRole::NormalMap;
 	if (HAS(p, "basemap") || HAS(p, "base map") || HAS(p, "basecolor") || HAS(p, "base color") || HAS(p, "maintex") || HAS(p, "main tex") || HAS(p, "diffuse") || HAS(p, "albedo") || HAS(p, "diff")) return ESPTextureRole::BaseMap;
 	// Texture-name fallback when parameter names are generic/empty.
+	if (HAS(t, "fireall") || HAS(t, "fire_all")) return ESPTextureRole::EmissiveFireMask;
+	if (HAS(t, "fire") && HAS(t, "noise")) return ESPTextureRole::DistortionMap;
 	if (HAS(t, "hairgradient")) return ESPTextureRole::HairGradient;
 	if (HAS(t, "hairmask")) return ESPTextureRole::HairMask;
 	if (HAS(t, "crownlight")) return ESPTextureRole::CrownLight;
@@ -231,6 +237,32 @@ bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArra
 bool SPIsMaskedBlend(EBlendMode Mode)
 {
 	return Mode == BLEND_Masked;
+}
+
+bool SPIsRootReferenceRoleAllowed(ESPMasterKind Master, ESPTextureRole Role)
+{
+	switch (Master)
+	{
+	case ESPMasterKind::NewHair:
+		return Role == ESPTextureRole::HairGradient || Role == ESPTextureRole::HairMask ||
+			Role == ESPTextureRole::CrownLight || Role == ESPTextureRole::JitterNormal ||
+			Role == ESPTextureRole::HairShadowNoise;
+	case ESPMasterKind::Face:
+		return false;
+	case ESPMasterKind::Eye:
+	case ESPMasterKind::EyeMatcap:
+	case ESPMasterKind::EyeLens:
+	case ESPMasterKind::IrisRing:
+		return Role == ESPTextureRole::Matcap || Role == ESPTextureRole::FaceLine ||
+			Role == ESPTextureRole::DripsTex || Role == ESPTextureRole::RainDrop;
+	case ESPMasterKind::CrystalShoes:
+		return Role == ESPTextureRole::Matcap || Role == ESPTextureRole::GlitterTexture ||
+			Role == ESPTextureRole::GlitterMask || Role == ESPTextureRole::DripsTex || Role == ESPTextureRole::RainDrop;
+	case ESPMasterKind::HairFire:
+		return Role == ESPTextureRole::DistortionMap || Role == ESPTextureRole::EmissiveFireMask;
+	default:
+		return false;
+	}
 }
 
 const char* SPMasterKindName(ESPMasterKind Kind)

@@ -1,0 +1,396 @@
+/******************************************************************************
+ * Silver Palace character material shader (GLSL 1.20)
+ * Reconstructs the game material feature set from resolved game parameters,
+ * role textures and masks. Compiled only for materials with FSPMaterialSpec.
+ *****************************************************************************/
+
+varying vec4 diffuse, ambient, specular;
+varying vec3 tangentLightDir;
+varying mat3 tbn;
+varying vec3 eyeVertexPos;
+varying mat3 tangentToWorld;
+
+attribute vec4 normal;
+attribute vec3 tangent;
+
+uniform sampler2D spBaseTex;
+uniform sampler2D spNormalTex;
+uniform sampler2D spMraTex;
+#if SP_HAS_LB
+uniform sampler2D spLBTex;
+#endif
+#if SP_HAS_FIREMASK
+uniform sampler2D spFireTex;
+#endif
+#if SP_HAS_DISTORTION
+uniform sampler2D spDistortTex;
+#endif
+#if SP_HAS_WETMASK
+uniform sampler2D spWetTex;
+#endif
+#if SP_HAS_DRIPS
+uniform sampler2D spDripsTex;
+#endif
+#if SP_HAS_RAIN
+uniform sampler2D spRainTex;
+#endif
+#if SP_HAS_ANISO
+uniform sampler2D spAnisoTex;
+#endif
+#if SP_HAS_GLITTERMASK
+uniform sampler2D spGlitterMaskTex;
+#endif
+#if SP_HAS_GLITTERTEX
+uniform sampler2D spGlitterTex;
+#endif
+#if SP_HAS_HAIRGRAD
+uniform sampler2D spHairGradTex;
+#endif
+#if SP_HAS_HAIRMASK
+uniform sampler2D spHairMaskTex;
+#endif
+#if SP_HAS_CROWN
+uniform sampler2D spCrownTex;
+#endif
+#if SP_HAS_JITTER
+uniform sampler2D spJitterTex;
+#endif
+#if SP_HAS_HAIRSHADOW
+uniform sampler2D spHairShadowTex;
+#endif
+#if SP_HAS_MATCAP
+uniform sampler2D spMatcapTex;
+#endif
+#if SP_HAS_FACE
+uniform sampler2D spFaceLineTex;
+#endif
+
+uniform int lightingMode;
+uniform float lightIntensity;
+uniform float spTime;
+uniform vec4 spPbrFallback;
+uniform vec4 spColorOffsetLight;
+uniform vec4 spColorOffsetShade;
+uniform vec4 spDividingLineColor;
+uniform vec4 spDividingParams;
+uniform vec4 spFresnelLightColor;
+uniform vec4 spFresnelShadeColor;
+uniform vec4 spFresnelParams;
+uniform vec4 spFresnelSmooth;
+uniform vec4 spFireColor1;
+uniform vec4 spFireColor2;
+uniform vec4 spFireColor3;
+uniform vec4 spFireTileSpeed;
+uniform vec4 spDistortTileSpeed;
+uniform vec4 spFireStrength;
+uniform vec4 spDistortStrength;
+uniform vec4 spWetParams;
+uniform vec4 spDropTile;
+uniform vec4 spDripsTile;
+uniform vec4 spTrailSize;
+uniform vec4 spGlitterParams;
+uniform vec4 spGlitterAnim;
+uniform vec4 spGlitterTile;
+uniform vec4 spGlitterColor;
+uniform vec4 spAnisoParams;
+uniform vec4 spAnisoParams2;
+uniform vec4 spAnisoColor1;
+uniform vec4 spAnisoColor2;
+uniform vec4 spHairParams;
+uniform vec4 spHairGradientTop;
+uniform vec4 spHairGradientBottom;
+uniform vec4 spHairInsideColor;
+uniform vec4 spHighFire;
+uniform vec4 spMiddleFire;
+uniform vec4 spMatcapParams;
+uniform vec4 spRimShadow;
+uniform vec4 spFaceParams;
+uniform vec4 spEmissiveColor;
+
+void VertexShaderMain()
+{
+	diffuse = gl_Color * gl_LightSource[0].diffuse;
+	ambient = gl_Color * (gl_LightSource[0].ambient + gl_LightSource[1].ambient + gl_LightSource[2].ambient + gl_LightModel.ambient);
+	specular = gl_FrontMaterial.specular * gl_LightSource[0].specular;
+	gl_TexCoord[0] = gl_MultiTexCoord0;
+	gl_Position = ftransform();
+	vec3 n = normalize(normal.xyz);
+	vec3 t = normalize(tangent);
+	vec3 b = cross(n, t) * normal.w;
+	tbn = transpose(mat3(gl_ModelViewMatrix) * mat3(t, b, n));
+	eyeVertexPos = (gl_ModelViewMatrix * gl_Vertex).xyz;
+	vec3 eyeLightPos = (gl_LightSource[0].position.w == 0.0) ? gl_LightSource[0].position.xyz : (gl_LightSource[0].position.xyz - eyeVertexPos);
+	tangentLightDir = normalize(tbn * eyeLightPos);
+	tangentToWorld = mat3(t, b, n);
+}
+
+void PixelShaderMain()
+{
+	vec2 uv = gl_TexCoord[0].st;
+#if SP_HAS_BASE
+	vec4 baseSample = texture2D(spBaseTex, uv);
+	vec3 baseColor = baseSample.rgb;
+	float baseAlpha = baseSample.a;
+#elif SP_MASTER_HAIR_FIRE
+	vec3 baseColor = vec3(0.0);
+	float baseAlpha = 1.0;
+#else
+	vec3 baseColor = vec3(0.8, 0.8, 0.8);
+	float baseAlpha = 1.0;
+#endif
+	float alpha = clamp(baseAlpha * spRimShadow.w, 0.0, 1.0);
+
+	if (lightingMode == 0)
+	{
+		gl_FragColor = vec4(baseColor * lightIntensity, alpha);
+		return;
+	}
+
+	vec3 normal = vec3(0.0, 0.0, 1.0);
+#if SP_HAS_NORMAL
+	normal = texture2D(spNormalTex, uv).rgb * 2.0 - 1.0;
+#endif
+	float xySq = dot(normal.xy, normal.xy);
+	if (xySq > 0.001 && abs(xySq + normal.z * normal.z - 1.0) > 0.05)
+		normal.z = sqrt(max(1.0 - xySq, 0.0001));
+#if SP_TWO_SIDED
+	if (!gl_FrontFacing) normal = -normal;
+#endif
+#if SP_HAS_JITTER
+	vec3 jn = texture2D(spJitterTex, uv * 4.0).rgb * 2.0 - 1.0;
+	normal = normalize(normal + jn * spAnisoParams2.w * 0.025);
+#else
+	normal = normalize(normal);
+#endif
+
+	vec3 nLightDir = normalize(tangentLightDir);
+	vec3 nEye = normalize(tbn * -eyeVertexPos);
+	vec3 fillDirEye = (gl_LightSource[1].position.w == 0.0) ? gl_LightSource[1].position.xyz : (gl_LightSource[1].position.xyz - eyeVertexPos);
+	vec3 nFillDir = normalize(tbn * fillDirEye);
+	vec3 rimDirEye = (gl_LightSource[2].position.w == 0.0) ? gl_LightSource[2].position.xyz : (gl_LightSource[2].position.xyz - eyeVertexPos);
+	vec3 nRimDir = normalize(tbn * rimDirEye);
+
+	float NdotL = max(dot(normal, nLightDir), 0.0);
+	float NdotLFill = max(dot(normal, nFillDir), 0.0);
+	float NdotLRim = max(dot(normal, nRimDir), 0.0);
+	float NdotV = max(dot(normal, nEye), 0.001);
+	float litFactor = clamp(dot(normal, nLightDir) * 0.5 + 0.5, 0.0, 1.0);
+	vec3 halfVec = normalize(nLightDir + nEye);
+	float NdotH = max(dot(normal, halfVec), 0.0);
+	float VdotH = max(dot(nEye, halfVec), 0.0);
+
+	vec3 keyColor = diffuse.rgb;
+	vec3 fillColor = gl_Color.rgb * gl_LightSource[1].diffuse.rgb;
+	vec3 rimColor = gl_Color.rgb * gl_LightSource[2].diffuse.rgb;
+	vec3 worldNormal = normalize(tangentToWorld * normal);
+	float upFactor = clamp(worldNormal.z * 0.5 + 0.5, 0.0, 1.0);
+	vec3 skyColor = vec3(0.36, 0.38, 0.42) * lightIntensity;
+	vec3 groundColor = vec3(0.18, 0.17, 0.16) * lightIntensity;
+	vec3 iblAmbient = mix(groundColor, skyColor, upFactor);
+
+	float metallic = clamp(spPbrFallback.x, 0.0, 1.0);
+	float roughness = clamp(spPbrFallback.y, 0.05, 1.0);
+	float ao = clamp(spPbrFallback.z, 0.0, 1.0);
+	float specScale = clamp(spPbrFallback.w, 0.1, 2.0);
+#if SP_HAS_MRA
+	vec4 mraSample = texture2D(spMraTex, uv);
+	metallic = clamp(mraSample.r, 0.0, 1.0);
+	roughness = clamp(mraSample.g, 0.05, 1.0);
+	ao = clamp(mraSample.b, 0.0, 1.0);
+#endif
+
+	// Hair/noise modulated base before lighting.
+#if SP_HAS_HAIRGRAD
+	float hairGrad = dot(texture2D(spHairGradTex, uv).rgb, vec3(0.333333));
+	baseColor *= mix(1.0, 0.55 + hairGrad * 0.9 * spHairParams.z, clamp(spHairParams.y, 0.0, 1.0) * 0.35);
+#endif
+#if SP_HAS_HAIRMASK
+	float hairMaskVal = max(texture2D(spHairMaskTex, uv).r, max(texture2D(spHairMaskTex, uv).g, texture2D(spHairMaskTex, uv).b));
+	baseColor *= mix(1.0, hairMaskVal, 0.35);
+#endif
+
+	// Wetness and rain/drips.
+#if SP_HAS_WET || SP_HAS_DRIPS || SP_HAS_RAIN
+	float wetMask = 0.0;
+#if SP_HAS_WETMASK
+	vec3 wm = texture2D(spWetTex, uv).rgb;
+	wetMask = max(wm.r, max(wm.g, wm.b));
+#endif
+	float drops = 0.0;
+#if SP_HAS_RAIN
+	vec2 rainUV = uv * spDropTile.xy + spDropTile.zw;
+	rainUV += vec2(0.02, -0.06) * spTime * (0.2 + spWetParams.y);
+	vec3 rainSample = texture2D(spRainTex, rainUV).rgb;
+	drops += max(rainSample.r, max(rainSample.g, rainSample.b)) * (0.4 + spWetParams.w) * 0.6;
+#endif
+#if SP_HAS_DRIPS
+	vec2 dripsUV = uv * spDripsTile.xy + spDripsTile.zw + vec2(0.0, -spTime * 0.05);
+	vec3 dripsSample = texture2D(spDripsTex, dripsUV).rgb;
+	drops += max(dripsSample.r, max(dripsSample.g, dripsSample.b)) * 0.5;
+#endif
+	float wetness = clamp(wetMask * 0.75 + drops * 0.5, 0.0, 1.0);
+	roughness = mix(roughness, clamp(spWetParams.x, 0.05, 1.0), wetness * 0.65);
+	baseColor *= mix(vec3(1.0), vec3(0.6, 0.66, 0.72), wetness * 0.25);
+#endif
+
+	vec3 toonEmission = vec3(0.0);
+#if SP_HAS_TOON
+	float lbMask = 1.0;
+#if SP_HAS_LB
+	lbMask = texture2D(spLBTex, uv).r;
+#endif
+	float ndl01 = clamp(dot(normal, nLightDir) * 0.5 + 0.5, 0.0, 1.0);
+	float toonT = smoothstep(spDividingParams.w, max(spDividingParams.z, spDividingParams.w + 0.001), ndl01);
+	vec3 toonTint = mix(spColorOffsetShade.rgb, spColorOffsetLight.rgb, toonT);
+	// Color Offset parameters are lighting/shading tint offsets, not dark albedo multipliers.
+	vec3 toonMul = vec3(0.92) + toonTint * 0.09;
+	baseColor *= mix(vec3(1.0), toonMul, 0.75 * (0.5 + 0.5 * lbMask));
+	float lineBand = 1.0 - smoothstep(0.0, max(spDividingParams.y, 0.001), abs(ndl01 - spDividingParams.x));
+	toonEmission += spDividingLineColor.rgb * lineBand * 0.22;
+	float fres = 1.0 - clamp(dot(normal, nEye), 0.0, 1.0);
+	float fLight = pow(clamp(fres / max(spFresnelParams.z, 0.05), 0.0, 1.0), mix(1.0, 4.0, spFresnelSmooth.x));
+	float fShade = pow(clamp(fres / max(spFresnelParams.w, 0.05), 0.0, 1.0), mix(1.0, 4.0, spFresnelSmooth.y));
+	vec3 fresColor = mix(spFresnelShadeColor.rgb, spFresnelLightColor.rgb, toonT);
+	toonEmission += fresColor * (fLight * spFresnelParams.x * toonT + fShade * spFresnelParams.y * (1.0 - toonT)) * 0.32;
+#endif
+
+#if SP_HAS_FACE
+	vec4 faceLine = texture2D(spFaceLineTex, uv);
+	float faceLineVal = clamp(faceLine.r + faceLine.g * 2.0, 0.0, 1.0);
+	baseColor *= 1.0 - faceLineVal * 0.35;
+#endif
+
+	// PBR diffuse and GGX specular.
+	float a = max(roughness * roughness, 0.002);
+	float a2 = a * a;
+	float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+	float D = a2 / max(3.14159265 * denom * denom, 0.0001);
+	float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+	float G = (NdotL / max(NdotL * (1.0 - k) + k, 0.0001)) * (NdotV / max(NdotV * (1.0 - k) + k, 0.0001));
+	vec3 F0 = mix(vec3(0.04 * specScale), baseColor, metallic);
+	vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
+	vec3 specBRDF = D * G * F / max(4.0 * NdotL * NdotV, 0.001);
+
+	vec3 ambientLight = iblAmbient * ao;
+	vec3 diffuseLight = ambientLight + keyColor * (NdotL + 0.18) + fillColor * NdotLFill * 0.55 + rimColor * NdotLRim * 0.45;
+	vec3 color = baseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
+	color *= mix(1.0, 1.0 - metallic * 0.75, 0.6);
+	color += specBRDF * keyColor * NdotL * 1.15;
+	vec3 halfFill = normalize(nFillDir + nEye);
+	float NdotHFill = max(dot(normal, halfFill), 0.0);
+	color += F * pow(NdotHFill, mix(8.0, 96.0, 1.0 - roughness)) * fillColor * 0.35;
+	color += baseColor * metallic * iblAmbient * 1.4 * (0.45 + 0.55 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 3.0));
+	color += toonEmission;
+
+	// Anisotropic / hair highlights.
+#if SP_HAS_ANISO || SP_HAS_HAIR
+	float anisoMask = 1.0;
+#if SP_HAS_ANISO
+	vec3 anisoSample = texture2D(spAnisoTex, uv).rgb;
+	// Red/green carry the anisotropy mask; blue is often a constant debug/packed channel.
+	anisoMask = max(anisoSample.r, anisoSample.g);
+#endif
+#if SP_HAS_HAIR
+	anisoMask = max(anisoMask, 0.65);
+#endif
+	vec3 tg1 = normalize(vec3(1.0, 0.0, 0.0) + normal * spAnisoParams.y);
+	vec3 tg2 = normalize(vec3(0.0, 1.0, 0.0) + normal * spAnisoParams.w);
+	float tdh1 = dot(tg1, halfVec);
+	float tdh2 = dot(tg2, halfVec);
+	float sin1 = sqrt(max(1.0 - tdh1 * tdh1, 0.0));
+	float sin2 = sqrt(max(1.0 - tdh2 * tdh2, 0.0));
+	float exp1 = mix(140.0, 16.0, clamp(spAnisoParams.x, 0.0, 1.0));
+	float exp2 = mix(120.0, 12.0, clamp(spAnisoParams.z, 0.0, 1.0));
+	float vis = smoothstep(-0.1, 0.35, dot(normal, nLightDir));
+	vec3 aniso1 = spAnisoColor1.rgb * pow(sin1, exp1) * vis * anisoMask * 0.65;
+	vec3 aniso2 = spAnisoColor2.rgb * pow(sin2, exp2) * vis * anisoMask * spAnisoParams2.x * 0.30;
+	color += aniso1 + aniso2;
+#endif
+
+#if SP_HAS_HAIRSHADOW
+	float hsn = texture2D(spHairShadowTex, uv * 2.0 + vec2(0.0, spTime * 0.01)).r;
+	color *= mix(1.0, 0.55 + 0.45 * hsn, (1.0 - litFactor) * 0.45);
+#endif
+#if SP_HAS_CROWN
+	vec3 crown = texture2D(spCrownTex, uv).rgb;
+	color += crown * spAnisoColor1.rgb * (0.32 + 0.25 * litFactor);
+#endif
+
+	// Matcap reflection for eyes / crystal materials.
+#if SP_HAS_MATCAP
+	vec3 eyeN = normalize(transpose(tbn) * normal);
+	vec2 matcapUV = clamp(eyeN.xy * 0.5 + 0.5, 0.0, 1.0);
+	vec3 matcapColor = texture2D(spMatcapTex, matcapUV).rgb;
+	float matcapIntensity = max(spMatcapParams.x, 0.1);
+	color = mix(color, matcapColor * matcapIntensity, clamp(spMatcapParams.y, 0.0, 1.0));
+	color += matcapColor * matcapIntensity * 0.22;
+	color *= mix(1.0, 0.78, spMatcapParams.w * (1.0 - litFactor));
+#endif
+
+	// Emissive fire.
+#if SP_HAS_FIREMASK || SP_HAS_FIRE
+#if SP_HAS_FIRE
+	vec2 fireUV = uv * spFireTileSpeed.xy + vec2(spFireTileSpeed.z, spFireTileSpeed.w) * spTime;
+	vec2 distUV = uv * spDistortTileSpeed.xy + vec2(spDistortTileSpeed.z, spDistortTileSpeed.w) * spTime;
+	vec3 distSample = vec3(0.5);
+#if SP_HAS_DISTORTION
+	distSample = texture2D(spDistortTex, distUV).rgb;
+#endif
+	vec2 fireUV2 = fireUV + (distSample.rg - 0.5) * spDistortStrength.xy;
+	float fireValue = 0.0;
+#if SP_HAS_FIREMASK
+	vec4 fireSample = texture2D(spFireTex, fireUV2);
+	fireValue = max(fireSample.r, max(fireSample.g, fireSample.b)) * fireSample.a;
+#if SP_MASTER_HAIR_FIRE
+	alpha = clamp(fireValue * spRimShadow.w * min(spFireStrength.x + spFireStrength.y, 1.0), 0.0, 1.0);
+#endif
+#else
+	float wave = sin(fireUV2.x * 6.2831853 + spTime * 1.5 + sin(fireUV2.y * 12.0 + spTime));
+	float along = 0.5 + 0.5 * sin(uv.y * 3.14159265 + spTime * 0.4);
+	fireValue = clamp((0.55 + 0.45 * wave) * along, 0.0, 1.0);
+#endif
+	vec3 fireColor = mix(spFireColor1.rgb, spFireColor2.rgb, smoothstep(0.0, 0.45, fireValue));
+	fireColor = mix(fireColor, spFireColor3.rgb, smoothstep(0.45, 1.0, fireValue));
+	float fireStrength = mix(spFireStrength.y, spFireStrength.x, litFactor) * spFireStrength.z;
+	color += fireColor * fireValue * fireStrength * 0.14;
+#endif
+#endif
+
+#if SP_MASTER_HAIR_FIRE
+	float hf = clamp(0.5 + 0.5 * sin(uv.y * 18.0 - spTime * 2.5 + sin(uv.x * 10.0 + spTime)), 0.0, 1.0);
+	float hfScale = clamp(spFireStrength.x + spFireStrength.y, 0.0, 1.0);
+	color += spHairGradientBottom.rgb * (1.0 - hf) * 0.07 * hfScale;
+	color += spHairGradientTop.rgb * hf * 0.09 * hfScale;
+	color += spHighFire.rgb * pow(hf, 6.0) * 0.035 * hfScale;
+	color += spMiddleFire.rgb * spHairInsideColor.rgb * hf * 0.04 * hfScale;
+#endif
+
+	// Glitter / sparkle.
+#if SP_HAS_GLITTER
+	float glitterMask = 1.0;
+#if SP_HAS_GLITTERMASK
+	glitterMask = texture2D(spGlitterMaskTex, uv).r;
+#endif
+	vec2 glitterUV = uv * spGlitterTile.xy + spGlitterTile.zw;
+	glitterUV += vec2(spGlitterAnim.x, -spGlitterAnim.x * 0.7) * spTime;
+	float sparkle = 0.0;
+#if SP_HAS_GLITTERTEX
+	vec3 gs = texture2D(spGlitterTex, glitterUV).rgb;
+	float smoothVal = clamp(spGlitterParams.w, 0.02, 0.95);
+	sparkle = smoothstep(1.0 - smoothVal, 1.0, max(gs.r, max(gs.g, gs.b)));
+#else
+	float p1 = sin(glitterUV.x * 0.12 + spTime * spGlitterAnim.x * 5.0 + spGlitterAnim.y);
+	float p2 = sin(glitterUV.y * 0.12 - spTime * spGlitterAnim.x * 3.5 + spGlitterAnim.y * 1.7);
+	sparkle = pow(clamp(p1 * p2, 0.0, 1.0), 5.0);
+#endif
+	float gView = pow(max(dot(normal, halfVec), 0.0), 6.0) + 0.35 * pow(max(dot(normal, normalize(nRimDir + nEye)), 0.0), 4.0);
+	float gBase = glitterMask * sparkle * gView * spGlitterParams.x * 0.07;
+	float gHigh = glitterMask * sparkle * gView * spGlitterParams.y * 0.04;
+	color += spGlitterColor.rgb * gBase + vec3(1.0, 0.95, 0.85) * gHigh;
+#endif
+
+	// Emissive fallback color.
+	color += spEmissiveColor.rgb * spEmissiveColor.a;
+
+	gl_FragColor = vec4(color, alpha);
+}

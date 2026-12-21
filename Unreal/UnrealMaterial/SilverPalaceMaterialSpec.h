@@ -98,6 +98,7 @@ bool SPClassifyMasterName(const char* AncestorName, ESPMasterKind& OutKind);
 ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* TextureName);
 bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArray<FString>& TextureParamNames, ESPMasterKind& OutKind);
 bool SPIsMaskedBlend(EBlendMode Mode);
+bool SPIsRootReferenceRoleAllowed(ESPMasterKind Master, ESPTextureRole Role);
 const char* SPMasterKindName(ESPMasterKind Kind);
 const char* SPTextureRoleName(ESPTextureRole Role);
 const char* SPBlendModeName(EBlendMode Mode);

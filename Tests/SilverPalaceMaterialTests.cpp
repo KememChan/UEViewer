@@ -67,6 +67,18 @@ static void TestSPSpecNormalizationAndRoles()
 	CHECK(SPClassifyTextureRole("?Mobile?DropMatcap", "T_Matcap_57") == ESPTextureRole::Matcap);
 	CHECK(SPClassifyTextureRole("Flowmap", "T_Flow") == ESPTextureRole::FlowMap);
 	CHECK(SPClassifyTextureRole("UnknownParam", "T_Unknown") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("BaseMap_Backface", "T_Back_D") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("MRA Map_Backface", "T_Back_MRA") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("NormalMap2", "T_Extra_N") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("firetex", "T_FX_FireAll") == ESPTextureRole::EmissiveFireMask);
+	CHECK(SPClassifyTextureRole("noise", "T_FX_Fire2_0_Noise") == ESPTextureRole::DistortionMap);
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Face, ESPTextureRole::FaceLine));
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Face, ESPTextureRole::Matcap));
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Face, ESPTextureRole::GlitterMask));
+	CHECK(SPIsRootReferenceRoleAllowed(ESPMasterKind::NewHair, ESPTextureRole::HairGradient));
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::NewHair, ESPTextureRole::Matcap));
+	CHECK(SPIsRootReferenceRoleAllowed(ESPMasterKind::CrystalShoes, ESPTextureRole::GlitterTexture));
+	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Skin, ESPTextureRole::Matcap));
 }
 
 static void TestSPSignatureAndGeneric()

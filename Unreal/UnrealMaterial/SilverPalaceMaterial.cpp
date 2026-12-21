@@ -110,6 +110,31 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 		Spec->bTwoSided = RootMaterial->TwoSided;
 		Spec->bIsMasked = RootMaterial->bIsMasked;
 		Spec->OpacityMaskClipValue = RootMaterial->OpacityMaskClipValue;
+
+		// Known character masters keep useful default textures (hair gradient/mask,
+		// face line/matcap, crystal matcap/glitter) in ReferencedTextures rather than
+		// as MaterialInstance parameters. Add the allowed ones before instance overrides
+		// so explicit instance parameters still win by role.
+		ESPMasterKind RootKind = ESPMasterKind::Unknown;
+		if (SPClassifyMasterName(RootMaterial->Name, RootKind))
+		{
+			for (int i = 0; i < RootMaterial->ReferencedTextures.Num(); i++)
+			{
+				const UTexture3* Tex = RootMaterial->ReferencedTextures[i];
+				if (!Tex || !Tex->Name) continue;
+				ESPTextureRole Role = SPClassifyTextureRole(Tex->Name, Tex->Name);
+				if (Role == ESPTextureRole::None || Role == ESPTextureRole::Count) continue;
+				if (!SPIsRootReferenceRoleAllowed(RootKind, Role)) continue;
+				FString Norm = SPNormalizeParameterName(Tex->Name);
+				if (Norm.IsEmpty() || FindTextureBindingByName(*Spec, Norm)) continue;
+				int Idx = Spec->Textures.AddDefaulted();
+				FSPTextureBinding& B = Spec->Textures[Idx];
+				B.ParameterName = Norm;
+				B.TextureName = Tex->Name;
+				B.Texture = Tex;
+				B.Role = ESPTextureRole::None;
+			}
+		}
 	}
 	for (int i = Chain.Num() - 1; i >= 0; i--)
 		Spec->AncestorNames.Add(Chain[i]->Name);
@@ -204,6 +229,8 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 	{
 		FSPTextureBinding& B = Spec->Textures[i];
 		ESPTextureRole Role = SPClassifyTextureRole(*B.ParameterName, *B.TextureName);
+		// DropMatcap is a rain-drop reflection map, not the eye/face matcap lookup.
+		if (Role == ESPTextureRole::Matcap && strstr(*B.ParameterName, "dropmatcap")) Role = ESPTextureRole::None;
 		B.Role = ESPTextureRole::None;
 		if (Role == ESPTextureRole::None || Role == ESPTextureRole::Count) continue;
 		int& BestIndex = Best[(int)Role];

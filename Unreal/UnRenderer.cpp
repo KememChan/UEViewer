@@ -672,9 +672,514 @@ const CShader &GL_UseGenericShader(GenericShaderType type)
 #define DBG(...)
 #endif
 
+// -----------------------------------------------------------------------------
+// Silver Palace material shader support
+// -----------------------------------------------------------------------------
+
+#ifndef GL_MAX_TEXTURE_IMAGE_UNITS
+#define GL_MAX_TEXTURE_IMAGE_UNITS 0x8872
+#endif
+
+static int GSPMaxTexImageUnits = -1;
+static unsigned GSPTimeBase = 0;
+
+static float SPGetScalar(const FSPMaterialSpec* Spec, const char* Name, float Default)
+{
+	float Value;
+	if (Spec && Spec->GetScalar(Name, Value)) return Value;
+	return Default;
+}
+
+static FLinearColor SPGetVector(const FSPMaterialSpec* Spec, const char* Name, float R, float G, float B, float A)
+{
+	FLinearColor Value;
+	Value.Set(R, G, B, A);
+	if (Spec) Spec->GetVector(Name, Value);
+	return Value;
+}
+
+static bool SPHasVector(const FSPMaterialSpec* Spec, const char* Name)
+{
+	FLinearColor Value;
+	return Spec && Spec->GetVector(Name, Value);
+}
+
+static CVec4 SPVec4(const FLinearColor& C)
+{
+	CVec4 V;
+	V.Set(C.R, C.G, C.B, C.A);
+	return V;
+}
+
+static CVec4 SPVec4(float X, float Y, float Z, float W)
+{
+	CVec4 V;
+	V.Set(X, Y, Z, W);
+	return V;
+}
+
+static void SPAddDefine(char* Buf, int BufSize, const char* Name)
+{
+	appStrcatn(Buf, BufSize, "#define ");
+	appStrcatn(Buf, BufSize, Name);
+	appStrcatn(Buf, BufSize, " 1\n");
+}
+
+static int SPGetMaxTextureImageUnits()
+{
+	if (GSPMaxTexImageUnits < 0)
+	{
+		GLint Value = 0;
+		glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &Value);
+		if (Value < 1) Value = 8;
+		GSPMaxTexImageUnits = (int)Value;
+	}
+	return GSPMaxTexImageUnits;
+}
+
+enum ESPFallbackKind
+{
+	SPFB_White = 0,
+	SPFB_Black,
+	SPFB_FlatNormal,
+	SPFB_NeutralMRA,
+	SPFB_Gray,
+	SPFB_Count
+};
+
+static GLuint GSPFallbackTex[SPFB_Count];
+
+static GLuint SPGetFallbackTexture(int Kind)
+{
+	if (!GSPFallbackTex[Kind])
+	{
+		static const byte Colors[SPFB_Count][4] =
+		{
+			{ 255, 255, 255, 255 },
+			{ 0, 0, 0, 255 },
+			{ 128, 128, 255, 255 },
+			{ 0, 140, 255, 255 },
+			{ 128, 128, 128, 255 },
+		};
+		GLuint Id = 0;
+		glGenTextures(1, &Id);
+		glBindTexture(GL_TEXTURE_2D, Id);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, Colors[Kind]);
+		GSPFallbackTex[Kind] = Id;
+	}
+	return GSPFallbackTex[Kind];
+}
+
+struct FSPTexturePlan
+{
+	int Unit[(int)ESPTextureRole::Count];
+	FSPTexturePlan()
+	{
+		for (int i = 0; i < (int)ESPTextureRole::Count; i++) Unit[i] = -1;
+	}
+};
+
+static void SPPlanFixedRole(FSPTexturePlan& Plan, const FSPMaterialSpec* Spec, ESPTextureRole Role, int Unit, int MaxUnits)
+{
+	if (Unit < 0 || Unit >= MaxUnits) return;
+	const FSPTextureBinding* Binding = Spec->FindBinding(Role);
+	if (!Binding || !Binding->Texture) return;
+	Plan.Unit[(int)Role] = Unit;
+}
+
+static void SPPlanOptionalRole(FSPTexturePlan& Plan, const FSPMaterialSpec* Spec, ESPTextureRole Role, int& NextUnit, int MaxUnits)
+{
+	if (Plan.Unit[(int)Role] >= 0) return;
+	if (NextUnit >= MaxUnits) return;
+	const FSPTextureBinding* Binding = Spec->FindBinding(Role);
+	if (!Binding || !Binding->Texture) return;
+	Plan.Unit[(int)Role] = NextUnit++;
+}
+
+static void SPBindRoleTexture(const FSPTexturePlan& Plan, const FSPMaterialSpec* Spec, ESPTextureRole Role, int FallbackKind)
+{
+	int Unit = Plan.Unit[(int)Role];
+	if (Unit < 0) return;
+	glActiveTexture(GL_TEXTURE0 + Unit);
+	bool Bound = false;
+	const FSPTextureBinding* Binding = Spec->FindBinding(Role);
+	if (Binding && Binding->Texture)
+	{
+		// Bind() uploads and caches the GL texture; mirrors the legacy material path.
+		Bound = const_cast<UUnrealMaterial*>(Binding->Texture)->Bind();
+	}
+	if (!Bound)
+	{
+		glEnable(GL_TEXTURE_2D);
+		glDisable(GL_TEXTURE_CUBE_MAP_ARB);
+		glBindTexture(GL_TEXTURE_2D, SPGetFallbackTexture(FallbackKind));
+	}
+}
+
+static bool GL_TryMakeShader(CShader& shader, const char* src, const char* defines)
+{
+	TRY {
+		shader.Make(src, defines, NULL);
+	} CATCH {
+		shader.Release();
+#if DO_GUARD
+		appPrintf("Silver Palace shader compile error: %s\n", GError.History);
+		GError.History[0] = 0;
+		GError.IsSwError = false;
+		GError.IsErrorLogged = false;
+#endif
+		return false;
+	}
+	// CShader::IsValid() only becomes true after the first Use(), which touches
+	// the object timestamp. A successful Make is enough to continue here.
+	return true;
+}
+
+static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
+{
+	guard(GL_SilverPalaceShader);
+
+	const FSPMaterialSpec* Spec = Params.SP;
+	if (!Spec) return false;
+
+	int MaxUnits = SPGetMaxTextureImageUnits();
+	FSPTexturePlan Plan;
+	// Existing units 0..7 are reserved for legacy roles; base/normal/MRA come first.
+	SPPlanFixedRole(Plan, Spec, ESPTextureRole::BaseMap, 0, MaxUnits);
+	SPPlanFixedRole(Plan, Spec, ESPTextureRole::NormalMap, 1, MaxUnits);
+	SPPlanFixedRole(Plan, Spec, ESPTextureRole::MraMap, 2, MaxUnits);
+
+	int NextUnit = 8;
+	static const ESPTextureRole DefaultRoles[] =
+	{
+		ESPTextureRole::LightingBlendMask, ESPTextureRole::AnisotropyMask,
+		ESPTextureRole::WetMask, ESPTextureRole::DripsTex, ESPTextureRole::RainDrop,
+		ESPTextureRole::EmissiveFireMask, ESPTextureRole::DistortionMap,
+		ESPTextureRole::GlitterMask, ESPTextureRole::GlitterTexture,
+		ESPTextureRole::HairGradient, ESPTextureRole::HairMask, ESPTextureRole::CrownLight,
+		ESPTextureRole::JitterNormal, ESPTextureRole::HairShadowNoise,
+		ESPTextureRole::Matcap, ESPTextureRole::FaceLine,
+	};
+	static const ESPTextureRole HairRoles[] =
+	{
+		ESPTextureRole::HairGradient, ESPTextureRole::HairMask, ESPTextureRole::CrownLight,
+		ESPTextureRole::JitterNormal, ESPTextureRole::HairShadowNoise,
+		ESPTextureRole::EmissiveFireMask, ESPTextureRole::DistortionMap,
+		ESPTextureRole::WetMask, ESPTextureRole::DripsTex, ESPTextureRole::RainDrop,
+		ESPTextureRole::LightingBlendMask, ESPTextureRole::AnisotropyMask,
+		ESPTextureRole::GlitterMask, ESPTextureRole::GlitterTexture,
+		ESPTextureRole::Matcap, ESPTextureRole::FaceLine,
+	};
+	static const ESPTextureRole EyeRoles[] =
+	{
+		ESPTextureRole::Matcap, ESPTextureRole::FaceLine,
+		ESPTextureRole::GlitterMask, ESPTextureRole::GlitterTexture,
+		ESPTextureRole::WetMask, ESPTextureRole::DripsTex, ESPTextureRole::RainDrop,
+		ESPTextureRole::EmissiveFireMask, ESPTextureRole::DistortionMap,
+		ESPTextureRole::HairGradient, ESPTextureRole::HairMask, ESPTextureRole::CrownLight,
+		ESPTextureRole::JitterNormal, ESPTextureRole::HairShadowNoise,
+		ESPTextureRole::LightingBlendMask, ESPTextureRole::AnisotropyMask,
+	};
+	const ESPTextureRole* RoleOrder = DefaultRoles;
+	int RoleCount = ARRAY_COUNT(DefaultRoles);
+	if (Spec->MasterKind == ESPMasterKind::NewHair || Spec->MasterKind == ESPMasterKind::HairFire)
+	{
+		RoleOrder = HairRoles;
+		RoleCount = ARRAY_COUNT(HairRoles);
+	}
+	else if (Spec->MasterKind == ESPMasterKind::Face || Spec->MasterKind == ESPMasterKind::Eye ||
+		Spec->MasterKind == ESPMasterKind::EyeMatcap || Spec->MasterKind == ESPMasterKind::EyeLens ||
+		Spec->MasterKind == ESPMasterKind::IrisRing || Spec->MasterKind == ESPMasterKind::CrystalShoes)
+	{
+		RoleOrder = EyeRoles;
+		RoleCount = ARRAY_COUNT(EyeRoles);
+	}
+	for (int i = 0; i < RoleCount; i++)
+	{
+		SPPlanOptionalRole(Plan, Spec, RoleOrder[i], NextUnit, MaxUnits);
+	}
+
+#define SP_UNIT(role) (Plan.Unit[(int)ESPTextureRole::role])
+	bool HasBase = SP_UNIT(BaseMap) >= 0;
+	bool HasNormal = SP_UNIT(NormalMap) >= 0;
+	bool HasMra = SP_UNIT(MraMap) >= 0;
+	bool HasLB = SP_UNIT(LightingBlendMask) >= 0;
+	bool HasAniso = SP_UNIT(AnisotropyMask) >= 0;
+	bool HasWetMask = SP_UNIT(WetMask) >= 0;
+	bool HasDrips = SP_UNIT(DripsTex) >= 0;
+	bool HasRain = SP_UNIT(RainDrop) >= 0;
+	bool HasFireMask = SP_UNIT(EmissiveFireMask) >= 0;
+	bool HasDistortion = SP_UNIT(DistortionMap) >= 0;
+	bool HasGlitterMask = SP_UNIT(GlitterMask) >= 0;
+	bool HasGlitterTex = SP_UNIT(GlitterTexture) >= 0;
+	bool HasHairGrad = SP_UNIT(HairGradient) >= 0;
+	bool HasHairMask = SP_UNIT(HairMask) >= 0;
+	bool HasCrown = SP_UNIT(CrownLight) >= 0;
+	bool HasJitter = SP_UNIT(JitterNormal) >= 0;
+	bool HasHairShadow = SP_UNIT(HairShadowNoise) >= 0;
+	bool HasMatcap = SP_UNIT(Matcap) >= 0;
+	bool HasFace = SP_UNIT(FaceLine) >= 0;
+#undef SP_UNIT
+
+	bool HasWetAny = HasWetMask || HasDrips || HasRain;
+	bool HasFire = HasFireMask || Spec->MasterKind == ESPMasterKind::HairFire;
+	bool HasGlitter = HasGlitterMask || HasGlitterTex || Spec->MasterKind == ESPMasterKind::CrystalShoes;
+	bool HasHair = Spec->MasterKind == ESPMasterKind::NewHair || Spec->MasterKind == ESPMasterKind::HairFire ||
+		HasHairGrad || HasHairMask || HasCrown || HasJitter || HasHairShadow;
+	bool HasToon = HasLB || Spec->MasterKind == ESPMasterKind::CharacterPBR || Spec->MasterKind == ESPMasterKind::Skin ||
+		SPHasVector(Spec, "Color Offset in Light") || SPHasVector(Spec, "Color Offset in Shade") ||
+		SPHasVector(Spec, "DividingLine Color");
+
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::BaseMap, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::NormalMap, SPFB_FlatNormal);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::MraMap, SPFB_NeutralMRA);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::LightingBlendMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::AnisotropyMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::WetMask, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::DripsTex, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::RainDrop, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::EmissiveFireMask, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::DistortionMap, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::GlitterMask, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::GlitterTexture, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::HairGradient, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::HairMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::CrownLight, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::JitterNormal, SPFB_FlatNormal);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::HairShadowNoise, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::Matcap, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::FaceLine, SPFB_Black);
+	glActiveTexture(GL_TEXTURE0);
+
+	if (!shader.IsValid())
+	{
+		char defines[2048];
+		defines[0] = 0;
+		switch (Spec->MasterKind)
+		{
+		case ESPMasterKind::Generic: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_GENERIC"); break;
+		case ESPMasterKind::CharacterPBR: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_CHARACTER_PBR"); break;
+		case ESPMasterKind::Skin: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_SKIN"); break;
+		case ESPMasterKind::NewHair: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_NEW_HAIR"); break;
+		case ESPMasterKind::Face: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_FACE"); break;
+		case ESPMasterKind::Eye: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_EYE"); break;
+		case ESPMasterKind::EyeMatcap: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_EYE_MATCAP"); break;
+		case ESPMasterKind::EyeLens: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_EYE_LENS"); break;
+		case ESPMasterKind::IrisRing: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_IRIS_RING"); break;
+		case ESPMasterKind::CrystalShoes: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_CRYSTAL_SHOES"); break;
+		case ESPMasterKind::HairFire: SPAddDefine(ARRAY_ARG(defines), "SP_MASTER_HAIR_FIRE"); break;
+		default: break;
+		}
+#define SP_DEFINE(cond, name) if (cond) SPAddDefine(ARRAY_ARG(defines), name)
+		SP_DEFINE(HasBase, "SP_HAS_BASE");
+		SP_DEFINE(HasNormal, "SP_HAS_NORMAL");
+		SP_DEFINE(HasMra, "SP_HAS_MRA");
+		SP_DEFINE(HasLB, "SP_HAS_LB");
+		SP_DEFINE(HasToon, "SP_HAS_TOON");
+		SP_DEFINE(HasAniso, "SP_HAS_ANISO");
+		SP_DEFINE(HasWetMask, "SP_HAS_WETMASK");
+		SP_DEFINE(HasDrips, "SP_HAS_DRIPS");
+		SP_DEFINE(HasRain, "SP_HAS_RAIN");
+		SP_DEFINE(HasWetAny, "SP_HAS_WET");
+		SP_DEFINE(HasFire, "SP_HAS_FIRE");
+		SP_DEFINE(HasFireMask, "SP_HAS_FIREMASK");
+		SP_DEFINE(HasDistortion, "SP_HAS_DISTORTION");
+		SP_DEFINE(HasGlitter, "SP_HAS_GLITTER");
+		SP_DEFINE(HasGlitterMask, "SP_HAS_GLITTERMASK");
+		SP_DEFINE(HasGlitterTex, "SP_HAS_GLITTERTEX");
+		SP_DEFINE(HasHair, "SP_HAS_HAIR");
+		SP_DEFINE(HasHairGrad, "SP_HAS_HAIRGRAD");
+		SP_DEFINE(HasHairMask, "SP_HAS_HAIRMASK");
+		SP_DEFINE(HasCrown, "SP_HAS_CROWN");
+		SP_DEFINE(HasJitter, "SP_HAS_JITTER");
+		SP_DEFINE(HasHairShadow, "SP_HAS_HAIRSHADOW");
+		SP_DEFINE(HasMatcap, "SP_HAS_MATCAP");
+		SP_DEFINE(HasFace, "SP_HAS_FACE");
+		SP_DEFINE(Spec->bTwoSided, "SP_TWO_SIDED");
+#undef SP_DEFINE
+		if (!GL_TryMakeShader(shader, SilverPalace_ush, defines))
+		{
+			appPrintf("WARNING: Silver Palace shader failed for %s, falling back to legacy shader\n", *Spec->Name);
+			return false;
+		}
+	}
+
+	shader.Use();
+	shader.SetUniform("lightingMode", GLightingMode);
+	shader.SetUniform("lightIntensity", GLightIntensity);
+
+	if (GSPTimeBase == 0) GSPTimeBase = appMilliseconds();
+	float Time = (float)(unsigned)(appMilliseconds() - GSPTimeBase) * 0.001f;
+	shader.SetUniform("spTime", Time);
+
+	int Unit;
+#define SP_SET_SAMPLER(role, name) if ((Unit = Plan.Unit[(int)ESPTextureRole::role]) >= 0) shader.SetUniform(name, Unit)
+	SP_SET_SAMPLER(BaseMap, "spBaseTex");
+	SP_SET_SAMPLER(NormalMap, "spNormalTex");
+	SP_SET_SAMPLER(MraMap, "spMraTex");
+	SP_SET_SAMPLER(LightingBlendMask, "spLBTex");
+	SP_SET_SAMPLER(EmissiveFireMask, "spFireTex");
+	SP_SET_SAMPLER(DistortionMap, "spDistortTex");
+	SP_SET_SAMPLER(WetMask, "spWetTex");
+	SP_SET_SAMPLER(DripsTex, "spDripsTex");
+	SP_SET_SAMPLER(RainDrop, "spRainTex");
+	SP_SET_SAMPLER(AnisotropyMask, "spAnisoTex");
+	SP_SET_SAMPLER(GlitterMask, "spGlitterMaskTex");
+	SP_SET_SAMPLER(GlitterTexture, "spGlitterTex");
+	SP_SET_SAMPLER(HairGradient, "spHairGradTex");
+	SP_SET_SAMPLER(HairMask, "spHairMaskTex");
+	SP_SET_SAMPLER(CrownLight, "spCrownTex");
+	SP_SET_SAMPLER(JitterNormal, "spJitterTex");
+	SP_SET_SAMPLER(HairShadowNoise, "spHairShadowTex");
+	SP_SET_SAMPLER(Matcap, "spMatcapTex");
+	SP_SET_SAMPLER(FaceLine, "spFaceLineTex");
+#undef SP_SET_SAMPLER
+
+	float Metallic = 0.0f;
+	float Roughness = 0.55f;
+	float AO = 1.0f;
+	Spec->GetScalar("Metallic", Metallic);
+	Spec->GetScalar("Roughness", Roughness);
+	if (!Spec->GetScalar("Ambient Occlusion", AO)) Spec->GetScalar("AO", AO);
+	float Specular = SPGetScalar(Spec, "Specular", 0.2f);
+	shader.SetUniform("spPbrFallback", SPVec4(Metallic, Roughness, AO, Specular * 5.0f));
+
+	shader.SetUniform("spColorOffsetLight", SPVec4(SPGetVector(Spec, "Color Offset in Light", 1.0f, 1.0f, 1.0f, 1.0f)));
+	shader.SetUniform("spColorOffsetShade", SPVec4(SPGetVector(Spec, "Color Offset in Shade", 1.0f, 1.0f, 1.0f, 1.0f)));
+	shader.SetUniform("spDividingLineColor", SPVec4(SPGetVector(Spec, "DividingLine Color", 0.7f, 0.5f, 0.4f, 1.0f)));
+	shader.SetUniform("spDividingParams", SPVec4(
+		SPGetScalar(Spec, "DividingLine Offset", 0.5f),
+		SPGetScalar(Spec, "DividingLine Width Hard", 0.265f),
+		SPGetScalar(Spec, "DividingLine Light Offset", 0.65f),
+		SPGetScalar(Spec, "DividingLine Shade Offset", 0.4f)));
+	shader.SetUniform("spFresnelLightColor", SPVec4(SPGetVector(Spec, "Fresnel In Light Color", 0.6f, 0.31f, 0.2f, 1.0f)));
+	shader.SetUniform("spFresnelShadeColor", SPVec4(SPGetVector(Spec, "Fresnel In Shade Color", 0.5f, 0.12f, 0.09f, 1.0f)));
+	shader.SetUniform("spFresnelParams", SPVec4(
+		SPGetScalar(Spec, "Fresnel Light Strength", 0.55f),
+		SPGetScalar(Spec, "Fresnel Shade Strength", 0.6f),
+		SPGetScalar(Spec, "Fresnel In Light Width", 0.5f),
+		SPGetScalar(Spec, "Fresnel In Shade Width", 0.6f)));
+	shader.SetUniform("spFresnelSmooth", SPVec4(
+		SPGetScalar(Spec, "Fresnel In Light Smooth", 0.4f),
+		SPGetScalar(Spec, "Fresnel In Shade Smooth", 0.3f),
+		SPGetScalar(Spec, "Fresnel Normal Strength", 1.5f),
+		0.0f));
+
+	FLinearColor FireColor1 = SPGetVector(Spec, "Fire Color 1", 0.191202f, 0.038204f, 0.004391f, 1.0f);
+	FLinearColor FireColor2 = SPGetVector(Spec, "Fire Color 2", 0.822786f, 0.130136f, 0.014444f, 1.0f);
+	FLinearColor FireColor3 = SPGetVector(Spec, "Fire Color 3", 8.0f, 1.5f, 0.0f, 0.0f);
+	if (Spec->MasterKind == ESPMasterKind::HairFire)
+	{
+		FLinearColor Tmp;
+		if (!Spec->GetVector("Fire Color 1", Tmp)) FireColor1 = SPGetVector(Spec, "GradientBottomColor", 2.0f, 0.4f, 0.0f, 1.0f);
+		if (!Spec->GetVector("Fire Color 2", Tmp)) FireColor2 = SPGetVector(Spec, "GradientTopColor", 5.0f, 3.48254f, 0.056198f, 1.0f);
+		if (!Spec->GetVector("Fire Color 3", Tmp)) FireColor3 = SPGetVector(Spec, "HighFire", 6.0f, 3.14062f, 0.28125f, 1.0f);
+	}
+	shader.SetUniform("spFireColor1", SPVec4(FireColor1));
+	shader.SetUniform("spFireColor2", SPVec4(FireColor2));
+	shader.SetUniform("spFireColor3", SPVec4(FireColor3));
+	shader.SetUniform("spFireTileSpeed", SPVec4(SPGetVector(Spec, "Fire_TillingRG_SpeedBA", 6.0f, 4.0f, 0.1f, 0.1f)));
+	shader.SetUniform("spDistortTileSpeed", SPVec4(SPGetVector(Spec, "DistortionMap_TillingRG_SpeedBA", 4.0f, 2.0f, 0.06f, 0.15f)));
+	float FireStrengthLight = SPGetScalar(Spec, "Fire Strength in Light", 1.0f);
+	float FireStrengthShade = SPGetScalar(Spec, "Fire Strength in Shade", 1.0f);
+	if (Spec->MasterKind == ESPMasterKind::HairFire && !Spec->GetScalar("Fire Strength in Light", FireStrengthLight) &&
+		!Spec->GetScalar("Fire Strength in Shade", FireStrengthShade))
+	{
+		float HairFire = SPGetScalar(Spec, "Fire", 0.03f);
+		FireStrengthLight = HairFire;
+		FireStrengthShade = HairFire;
+	}
+	shader.SetUniform("spFireStrength", SPVec4(
+		FireStrengthLight,
+		FireStrengthShade,
+		SPGetScalar(Spec, "Fire_Emissive", 1.0f),
+		SPGetScalar(Spec, "Fire Tranform Speed", 0.1f)));
+	shader.SetUniform("spDistortStrength", SPVec4(
+		SPGetScalar(Spec, "Distortion X Strength", 0.1f),
+		SPGetScalar(Spec, "Distortion Y Strength", 0.5f), 0.0f, 0.0f));
+
+	shader.SetUniform("spWetParams", SPVec4(
+		SPGetScalar(Spec, "Wet Roughness", 0.6f),
+		SPGetScalar(Spec, "Drop Scale", 0.12f),
+		SPGetScalar(Spec, "Drop Distortion", 0.0f),
+		SPGetScalar(Spec, "Drop Random Mask", 0.5f)));
+	shader.SetUniform("spDropTile", SPVec4(SPGetVector(Spec, "Drop Tilling&Offset", 1.0f, 1.0f, 0.0f, 0.0f)));
+	shader.SetUniform("spDripsTile", SPVec4(SPGetVector(Spec, "Drips Tilling&Offset", 1.0f, 1.0f, 0.0f, 0.0f)));
+	shader.SetUniform("spTrailSize", SPVec4(SPGetVector(Spec, "Trail Size", 1.0f, 1.0f, 0.0f, 0.0f)));
+
+	shader.SetUniform("spGlitterParams", SPVec4(
+		SPGetScalar(Spec, "Glitter Strength", 5.0f),
+		SPGetScalar(Spec, "Glitter Highlight Strength", 10.0f),
+		SPGetScalar(Spec, "Glitter1 Scale", 0.25f),
+		SPGetScalar(Spec, "Glitter1 Smooth", 0.15f)));
+	shader.SetUniform("spGlitterAnim", SPVec4(
+		SPGetScalar(Spec, "Glitter1 Speed", 0.25f),
+		SPGetScalar(Spec, "Glitter1 Seed", 10.0f),
+		SPGetScalar(Spec, "Glitter1 Camera Speed", 0.25f),
+		SPGetScalar(Spec, "Glitter Fade Starting Point", 2.0f)));
+	shader.SetUniform("spGlitterTile", SPVec4(SPGetVector(Spec, "Glitter1 Tilling&Offset", 150.0f, 150.0f, 0.0f, 0.0f)));
+	shader.SetUniform("spGlitterColor", SPVec4(SPGetVector(Spec, "Glitter Color1", 1.0f, 0.6f, 0.2f, 1.0f)));
+
+	shader.SetUniform("spAnisoParams", SPVec4(
+		SPGetScalar(Spec, "Aniso Roughness", 0.75f),
+		SPGetScalar(Spec, "Aniso Dirction", -0.5f),
+		SPGetScalar(Spec, "Aniso Roughness2", 0.6f),
+		SPGetScalar(Spec, "Aniso Dirction2", 0.4f)));
+	shader.SetUniform("spAnisoParams2", SPVec4(
+		SPGetScalar(Spec, "AnisotropyHighLight02 Intensity", 1.5f),
+		SPGetScalar(Spec, "AnisotropyHighLight02 Offset", 0.05f),
+		SPGetScalar(Spec, "Aniso BaseColor Blend", 0.5f),
+		SPGetScalar(Spec, "Aniso Nomral Map Strength", 5.0f)));
+	shader.SetUniform("spAnisoColor1", SPVec4(SPGetVector(Spec, "AnisotropyHighLight01 Color", 1.0f, 0.837125f, 0.762163f, 1.0f)));
+	shader.SetUniform("spAnisoColor2", SPVec4(SPGetVector(Spec, "AnisotropyHighLight02 Color", 0.904661f, 0.714404f, 0.683699f, 1.0f)));
+
+	shader.SetUniform("spHairParams", SPVec4(
+		SPGetScalar(Spec, "Is Hair", Spec->MasterKind == ESPMasterKind::NewHair || Spec->MasterKind == ESPMasterKind::HairFire ? 1.0f : 0.0f),
+		SPGetScalar(Spec, "GradientAlpha", 0.75f),
+		SPGetScalar(Spec, "GradientMul", 1.5f),
+		SPGetScalar(Spec, "GradientPow", 0.5f)));
+	shader.SetUniform("spHairGradientTop", SPVec4(SPGetVector(Spec, "GradientTopColor", 5.0f, 3.48254f, 0.056198f, 1.0f)));
+	shader.SetUniform("spHairGradientBottom", SPVec4(SPGetVector(Spec, "GradientBottomColor", 2.0f, 0.4f, 0.0f, 1.0f)));
+	shader.SetUniform("spHairInsideColor", SPVec4(SPGetVector(Spec, "InsideColor", 1.0f, 0.630099f, 0.260197f, 1.0f)));
+	shader.SetUniform("spHighFire", SPVec4(SPGetVector(Spec, "HighFire", 6.0f, 3.14062f, 0.28125f, 1.0f)));
+	shader.SetUniform("spMiddleFire", SPVec4(SPGetVector(Spec, "MiddleFire", 5.0f, 2.1875f, 0.78125f, 1.0f)));
+
+	shader.SetUniform("spMatcapParams", SPVec4(
+		SPGetScalar(Spec, "Matcap Intensity", 0.8f),
+		SPGetScalar(Spec, "Matcap Base2 Ratio", 0.45f),
+		SPGetScalar(Spec, "Matcap NormalMap Distortion", 0.8f),
+		SPGetScalar(Spec, "Matcap Shadow Intensity", 0.5f)));
+	shader.SetUniform("spRimShadow", SPVec4(
+		SPGetScalar(Spec, "RimLight Width", 0.0f),
+		SPGetScalar(Spec, "Shadow Intensity", 0.8f),
+		SPGetScalar(Spec, "Shadow Specular Intensity", 0.5f),
+		SPGetScalar(Spec, "OpacityStrength", 1.0f)));
+	shader.SetUniform("spFaceParams", SPVec4(
+		SPGetScalar(Spec, "OffsetShadow CenterFade Intensity", 0.1f),
+		SPGetScalar(Spec, "OffsetShadow CenterFade Range", 0.2728f),
+		SPGetScalar(Spec, "OffsetShadow CenterFade Smooth", 0.5f),
+		SPGetScalar(Spec, "OffsetShadow Vertically Offset(Hair Only)", 0.003f)));
+
+	FLinearColor Emissive;
+	Emissive.Set(0.0f, 0.0f, 0.0f, 0.0f);
+	if (Spec->GetVector("Emissive Color", Emissive) || Spec->GetVector("Emissive", Emissive))
+		Emissive.A = 1.0f;
+	shader.SetUniform("spEmissiveColor", SPVec4(Emissive));
+
+	return true;
+
+	unguard;
+}
+
 void GL_NormalmapShader(CShader &shader, CMaterialParams &Params)
 {
 	guard(GL_NormalmapShader);
+
+	if (Params.SP && GL_SilverPalaceShader(shader, Params)) return;
 
 	const char *subst[10];
 	char  defines[512];
@@ -1946,6 +2451,29 @@ static void SetupUE3BlendMode(EBlendMode BlendMode)
 	}
 }
 
+static void ApplySPMaterialState(const UUnrealMaterial* Mat)
+{
+	const FSPMaterialSpec* Spec = SPResolveMaterial(Mat);
+	if (!Spec) return;
+
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_BLEND);
+	if (Spec->bTwoSided)
+		glDisable(GL_CULL_FACE);
+	else
+	{
+		glEnable(GL_CULL_FACE);
+		glCullFace(GL_BACK);
+	}
+	if (Spec->bIsMasked || Spec->BlendMode == BLEND_Masked)
+	{
+		glEnable(GL_BLEND);
+		glAlphaFunc(GL_GREATER, Spec->OpacityMaskClipValue);
+		glEnable(GL_ALPHA_TEST);
+	}
+	SetupUE3BlendMode(Spec->BlendMode);
+}
+
 
 //!! NOTE: when using this function sharing of shader between MaterialInstanceConstant's is impossible
 //!! (shader may differs because of different texture sets - some available, some - not)
@@ -1980,6 +2508,7 @@ void UMaterial3::SetupGL()
 	}
 
 	SetupUE3BlendMode(BlendMode);
+	ApplySPMaterialState(this);
 
 	unguard;
 }
@@ -2447,6 +2976,7 @@ void UMaterialInstanceConstant::SetupGL()
 		SetupUE3BlendMode(BasePropertyOverrides.BlendMode);
 	}
 #endif // UNREAL4
+	ApplySPMaterialState(this);
 }
 
 
