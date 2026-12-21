@@ -318,7 +318,13 @@ with tempfile.TemporaryDirectory() as td:
         scalars={"Roughness": 0.6, "Wet Roughness": 0.4, "Fire Strength in Light": 3.0,
                  "Fire Strength in Shade": 2.0, "Glitter Strength": 5.0,
                  "Glitter Highlight Strength": 10.0, "OpacityStrength": 1.2},
-        vectors={"Color Offset in Light": (0.6, 0.8, 0.8, 1), "Color Offset in Shade": (0.2, 0.7, 1, 1)},
+        vectors={
+            "Color Offset in Light": (0.6, 0.8, 0.8, 1),
+            "Color Offset in Shade": (0.2, 0.7, 1, 1),
+            "Drips Tilling&Offset": (10, 8, 0.25, 0.5),
+            "Drop Tilling&Offset": (150, 120, 0.3, 0.75),
+            "Glitter1 Tilling&Offset": (150, 150, 0.4, 0.8),
+        },
         ancestors=["M_CharacterPBR", "MI_All"],
     )
     mat = FakeMaterial("MI_All")
@@ -332,6 +338,10 @@ with tempfile.TemporaryDirectory() as td:
         if expected in ("SP_LBO",):
             continue
         assert expected in node_names, "missing node " + expected
+    # Nonzero Tilling&Offset ZW offsets must be passed into Mapping offsets.
+    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_GlitterMapping_OffX").inputs[1].default_value - 0.4) < 1e-6
+    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_DripsMapping_OffX").inputs[1].default_value - 0.25) < 1e-6
+    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_RainMapping_OffX").inputs[1].default_value - 0.3) < 1e-6
     assert mat["ueviewer_sp_material"] == 1
     assert mat["ueviewer_sp_master"] == "character_pbr"
     assert mat.use_backface_culling is False
@@ -378,4 +388,13 @@ with tempfile.TemporaryDirectory() as td:
     assert spn.build_silverpalace_material(mat3, spec_fire, [td], options)
     assert mat3["ueviewer_sp_master"] == "hair_fire"
     assert mat3.blend_method == "BLEND"
+    # Opaque Eye material must not be forced into an alpha/CLIP path.
+    mat_eye = FakeMaterial("MI_EyeOpaque")
+    spec_eye = sp.SPMaterialSpec(name="MI_EyeOpaque", master="eye", blend_mode="opaque", is_masked=False,
+                                 textures={}, roles={}, scalars={}, vectors={}, ancestors=["M_Eye"])
+    assert spn.build_silverpalace_material(mat_eye, spec_eye, [td], options)
+    assert mat_eye.blend_method == "OPAQUE", mat_eye.blend_method
+    assert not mat_eye.get("ueviewer_sp_has_alpha", False)
+    bsdf_eye = next(n for n in mat_eye.node_tree.nodes if n.name == "SP_Principled")
+    assert not bsdf_eye.inputs.get("Alpha").is_linked
     print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))

@@ -97,6 +97,29 @@ ROLE_NAMES = tuple(r for r in TEXTURE_ROLES if r != ROLE_NONE)
 ROLES = TEXTURE_ROLES
 MASTERS = MASTER_NAMES
 
+_DISTINCTIVE_ROLES = {
+    ROLE_MRA_MAP,
+    ROLE_LIGHTING_BLEND_MASK,
+    ROLE_ANISOTROPY_MASK,
+    ROLE_WET_MASK,
+    ROLE_EMISSIVE_FIRE_MASK,
+    ROLE_GLITTER_MASK,
+    ROLE_GLITTER_TEXTURE,
+    ROLE_DISTORTION_MAP,
+    ROLE_DRIPS_TEX,
+    ROLE_SKIN_MASK,
+    ROLE_HAIR_GRADIENT,
+    ROLE_HAIR_MASK,
+    ROLE_CROWN_LIGHT,
+    ROLE_JITTER_NORMAL,
+    ROLE_HAIR_SHADOW_NOISE,
+    ROLE_FACE_LINE,
+    ROLE_MATCAP,
+    ROLE_FLOW_MAP,
+    ROLE_LAVA_NOISE,
+    ROLE_RAIN_DROP,
+}
+
 _BLEND_NAMES = {
     "opaque": "opaque",
     "masked": "masked",
@@ -239,7 +262,8 @@ def classify_texture_role(param_name, texture_name=None):
         return ROLE_DISTORTION_MAP
     if "drips" in p or "drip" in p:
         return ROLE_DRIPS_TEX
-    if "rain drop" in p or "raindrop" in p or "dropmc" in p or "rain" in p:
+    if ("rain drop" in p or "raindrop" in p or "dropmc" in p or "rainy" in p
+            or "rain tex" in p or p == "rain"):
         return ROLE_RAIN_DROP
     if "wet mask" in p or "wetmask" in p or "wet" in p:
         return ROLE_WET_MASK
@@ -264,9 +288,9 @@ def classify_texture_role(param_name, texture_name=None):
         return ROLE_GLITTER_TEXTURE
     if "normal" in p:
         return ROLE_NORMAL_MAP
-    if any(token in p for token in (
+    if p == "diff" or any(token in p for token in (
         "basemap", "base map", "basecolor", "base color", "maintex", "main tex",
-        "diffuse", "albedo", "diff",
+        "diffuse", "albedo",
     )):
         return ROLE_BASE_MAP
 
@@ -327,7 +351,7 @@ def is_silver_palace_signature(ancestor_names, texture_param_names):
         role = classify_texture_role(name, None)
         if role != ROLE_NONE:
             roles.add(role)
-    if len(roles) >= 2:
+    if len(roles) >= 2 and bool(roles & _DISTINCTIVE_ROLES):
         return MASTER_GENERIC
     return None
 
@@ -532,22 +556,24 @@ class SPMaterialSpec:
         key = normalize_param_name(name)
         if not key:
             return default
-        if key in self.scalars:
-            return self.scalars[key]
-        for stored_key, value in self.scalars.items():
-            if normalize_param_name(stored_key) == key:
-                return value
+        for candidate in (key, "?mobile?" + key, "mobile " + key):
+            if candidate in self.scalars:
+                return self.scalars[candidate]
+            for stored_key, value in self.scalars.items():
+                if normalize_param_name(stored_key) == candidate:
+                    return value
         return default
 
     def get_vector(self, name, default=None):
         key = normalize_param_name(name)
         if not key:
             return default
-        if key in self.vectors:
-            return self.vectors[key]
-        for stored_key, value in self.vectors.items():
-            if normalize_param_name(stored_key) == key:
-                return value
+        for candidate in (key, "?mobile?" + key, "mobile " + key):
+            if candidate in self.vectors:
+                return self.vectors[candidate]
+            for stored_key, value in self.vectors.items():
+                if normalize_param_name(stored_key) == candidate:
+                    return value
         return default
 
     def __repr__(self):
@@ -564,16 +590,30 @@ def parse_spmat_json(path):
         raise ValueError("invalid Silver Palace material JSON: %s" % error)
     if not isinstance(data, dict):
         raise ValueError("Silver Palace material JSON must be an object")
-    textures = _normalize_textures(data.get("textures") or {})
+    raw_textures = data.get("textures")
+    if raw_textures is None:
+        raw_textures = {}
+    if not isinstance(raw_textures, dict):
+        raise ValueError("Silver Palace material textures must be an object")
+    textures = _normalize_textures(raw_textures)
     raw_roles = data.get("roles")
-    if raw_roles is None or not isinstance(raw_roles, dict) or len(raw_roles) == 0:
-        roles = _derive_roles(textures)
-    else:
-        if not isinstance(raw_roles, dict):
-            raise ValueError("Silver Palace material roles must be an object")
+    if raw_roles is not None and not isinstance(raw_roles, dict):
+        raise ValueError("Silver Palace material roles must be an object")
+    derived_roles = _derive_roles(textures)
+    if derived_roles:
+        # Re-derive roles from current classifiers so stale sidecars cannot keep
+        # obsolete/backface/DropMatcap role assignments.
+        roles = derived_roles
+    elif raw_roles:
         roles = _filter_json_roles(_normalize_roles(raw_roles), textures)
-    scalars = data.get("scalars") or {}
-    vectors = data.get("vectors") or {}
+    else:
+        roles = derived_roles
+    scalars = data.get("scalars")
+    if scalars is None:
+        scalars = {}
+    vectors = data.get("vectors")
+    if vectors is None:
+        vectors = {}
     if not isinstance(scalars, dict) or not isinstance(vectors, dict):
         raise ValueError("Silver Palace material scalars/vectors must be objects")
     ancestors = data.get("ancestors") or []
@@ -582,7 +622,11 @@ def parse_spmat_json(path):
     master_raw = normalize_param_name(data.get("master") or "")
     master = master_raw if master_raw in MASTER_NAMES else None
     if not master:
-        master = is_silver_palace_signature(ancestors, list(textures.keys()))
+        name_value = str(data.get("name") or "")
+        sig_ancestors = list(ancestors)
+        if sig_ancestors and name_value and normalize_param_name(sig_ancestors[-1]) == normalize_param_name(name_value):
+            sig_ancestors = sig_ancestors[:-1]
+        master = is_silver_palace_signature(sig_ancestors, list(textures.keys()))
         if not master:
             master = MASTER_UNKNOWN
     blend_mode = normalize_blend_mode(data.get("blendMode", "opaque"))
@@ -612,7 +656,7 @@ def parse_spmat_json(path):
 
 def _parse_prop_value(key, raw_value):
     value = raw_value.strip()
-    if key in ("TwoSided", "bIsMasked"):
+    if key in ("TwoSided", "bIsMasked") or key.startswith("bOverride_"):
         return value.lower() in ("1", "true", "yes")
     if key == "BlendMode":
         return normalize_blend_mode(value)
@@ -787,8 +831,8 @@ def _build_props_spec(material_name, own, parent_spec=None):
 
     overrides = own.get("overrides") or {}
     if parent_spec is None:
-        # A standalone props dump carries effective values in this block even
-        # when the override flags are false.
+        # Explicit fallback for a standalone props dump with no parent file: it
+        # carries effective values in this block even when the override flags are false.
         if overrides.get("BlendMode") is not None:
             blend_mode = overrides["BlendMode"]
         if overrides.get("TwoSided") is not None:
@@ -806,7 +850,16 @@ def _build_props_spec(material_name, own, parent_spec=None):
     is_masked = bool(raw_masked) or blend_mode == "masked"
 
     master = None
-    for ancestor in ancestors:
+    has_parent = (parent_spec is not None) or bool(own.get("parent_name"))
+    name_low = (material_name or "").lower()
+    leaf_is_instance = has_parent or name_low.startswith("mi_")
+    master_candidates = ancestors
+    if material_name and leaf_is_instance:
+        if ancestors and ancestors[-1] == material_name:
+            master_candidates = ancestors[:-1]
+        else:
+            master_candidates = [a for a in ancestors if a != material_name]
+    for ancestor in master_candidates:
         master = classify_master_name(ancestor)
         if master:
             break
@@ -871,7 +924,7 @@ def parse_mat_text(text):
             textures["other%d" % other_index] = texture
             other_index += 1
     roles = _derive_roles(textures)
-    master = MASTER_GENERIC if len(roles) >= 2 else MASTER_UNKNOWN
+    master = MASTER_GENERIC if (len(roles) >= 2 and bool(set(roles.keys()) & _DISTINCTIVE_ROLES)) else MASTER_UNKNOWN
     spec = SPMaterialSpec(
         name="",
         master=master,
@@ -1021,10 +1074,9 @@ def _load_material_spec(name, search_dirs, seen):
         spec.name = name
         if name not in spec.ancestors:
             spec.ancestors.append(name)
-        if not spec.is_recognized():
-            master = classify_master_name(name)
-            if master:
-                spec.master = master
+        master = classify_master_name(name)
+        if master:
+            spec.master = master
         if spec.is_recognized():
             return spec
     return None

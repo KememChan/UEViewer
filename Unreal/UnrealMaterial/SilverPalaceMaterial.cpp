@@ -254,8 +254,14 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 	TArray<FString> ParamNames;
 	for (int i = 0; i < Spec->Textures.Num(); i++)
 		ParamNames.Add(Spec->Textures[i].ParameterName);
+	// Classify only real root/master ancestors, never the leaf material-instance
+	// name (e.g. MI_Weapon_Skin_Blue must not activate Silver Palace Skin).
+	TArray<FString> MasterAncestors;
+	if (RootMaterial) MasterAncestors.Add(RootMaterial->Name);
+	for (int i = Chain.Num() - 1; i >= 1; i--)
+		MasterAncestors.Add(Chain[i]->Name);
 	ESPMasterKind Kind = ESPMasterKind::Unknown;
-	if (!SPIsSilverPalaceSignature(Spec->AncestorNames, ParamNames, Kind))
+	if (!SPIsSilverPalaceSignature(MasterAncestors, ParamNames, Kind))
 	{
 		delete Spec;
 		CacheSpec(Mat, NULL);

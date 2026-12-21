@@ -825,7 +825,7 @@ static bool GL_TryMakeShader(CShader& shader, const char* src, const char* defin
 	TRY {
 		shader.Make(src, defines, NULL);
 	} CATCH {
-		shader.Release();
+		shader.ReleaseOnFailure();
 #if DO_GUARD
 		appPrintf("Silver Palace shader compile error: %s\n", GError.History);
 		GError.History[0] = 0;
@@ -844,7 +844,7 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	guard(GL_SilverPalaceShader);
 
 	const FSPMaterialSpec* Spec = Params.SP;
-	if (!Spec) return false;
+	if (!Spec || Spec->ShaderFailed) return false;
 
 	int MaxUnits = SPGetMaxTextureImageUnits();
 	FSPTexturePlan Plan;
@@ -1003,6 +1003,7 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 #undef SP_DEFINE
 		if (!GL_TryMakeShader(shader, SilverPalace_ush, defines))
 		{
+			Spec->ShaderFailed = true;
 			appPrintf("WARNING: Silver Palace shader failed for %s, falling back to legacy shader\n", *Spec->Name);
 			return false;
 		}
@@ -1487,7 +1488,7 @@ void UUnrealMaterial::SetMaterial()
 	CMaterialParams Params;
 	GetParams(Params);
 
-	if (Params.IsNull())
+	if (Params.IsNull() && Params.SP == NULL)
 	{
 		BindDefaultMaterial();
 		return;

@@ -83,6 +83,11 @@ class TestNormalizationAndClassification(unittest.TestCase):
         self.assertEqual(sp.is_silver_palace_signature(["M_CharacterPBR"], []), "character_pbr")
         self.assertIsNone(sp.is_silver_palace_signature(["M_OtherGameMaterial"], ["Foo", "Bar"]))
         self.assertEqual(sp.is_silver_palace_signature([], ["Lighting Blend Mask", "Wet Mask"]), "generic")
+        # Ordinary UE BaseColor/Diffuse + Normal pairs are not SP-distinctive.
+        self.assertIsNone(sp.is_silver_palace_signature([], ["BaseMap", "NormalMap"]))
+        self.assertIsNone(sp.is_silver_palace_signature([], ["BaseColor", "Normal"]))
+        self.assertIsNone(sp.is_silver_palace_signature([], ["Diffuse", "Normal"]))
+        self.assertEqual(sp.classify_texture_role("Difference", "T_X"), "none")
 
 
 class TestSPMaterialSpec(unittest.TestCase):
@@ -354,9 +359,170 @@ Other[1]=T_Diff_LBMaskSP
     def test_unknown_and_empty(self):
         self.assertIsNone(sp.load_sp_material_spec("DoesNotExist", []))
         spec = sp.parse_mat_text("Diffuse=A\nNormal=B\n")
-        self.assertTrue(spec.is_recognized())
-        self.assertEqual(spec.master, "generic")
+        self.assertFalse(spec.is_recognized())
+        self.assertEqual(spec.master, "unknown")
+        self.assertTrue(sp.parse_mat_text("Diffuse=A\nOther[0]=T_MRA\n").is_recognized())
         self.assertFalse(sp.parse_mat_text("").is_recognized())
+
+    def test_unrelated_leaf_names_do_not_activate_sp(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_Unrelated.props.txt").write_text("BlendMode = BLEND_Opaque (0)\n", encoding="utf-8")
+            (Path(td) / "MI_Weapon_Skin_Blue.props.txt").write_text("""Parent = Material3'/Game/M_Unrelated.M_Unrelated'
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=BaseMap }
+        ParameterValue = Texture2D'/Game/T/T_D.T_D'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            self.assertIsNone(sp.load_sp_material_spec("MI_Weapon_Skin_Blue", [td]))
+            (Path(td) / "MI_Weapon_Face_Glass.props.txt").write_text("""Parent = Material3'/Game/M_Unrelated.M_Unrelated'
+TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=BaseColor }
+        ParameterValue = Texture2D'/Game/T/T_D.T_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=Normal }
+        ParameterValue = Texture2D'/Game/T/T_N.T_N'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            self.assertIsNone(sp.load_sp_material_spec("MI_Weapon_Face_Glass", [td]))
+            # Two roles including a distinctive MRA role => Generic, never Skin.
+            (Path(td) / "MI_Prop_Eye_Generic.props.txt").write_text("""Parent = Material3'/Game/M_Unrelated.M_Unrelated'
+TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=BaseMap }
+        ParameterValue = Texture2D'/Game/T/T_D.T_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=MRA Map }
+        ParameterValue = Texture2D'/Game/T/T_MRA.T_MRA'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            spec = sp.load_sp_material_spec("MI_Prop_Eye_Generic", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "generic")
+
+    def test_props_override_flags_false_and_mobile_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharacterPBR.props.txt").write_text("""TwoSided = false
+bIsMasked = false
+BlendMode = BLEND_Translucent (2)
+OpacityMaskClipValue = 0.333
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=BaseMap }
+        ParameterValue = Texture2D'/Game/T/Parent_D.Parent_D'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_Hidden_Leaf.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/M_CharacterPBR.M_CharacterPBR'
+ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=?Mobile?Drop Scale }
+        ParameterValue = 0.2
+        ParameterName = None
+    }
+}
+VectorParameterValues[1] =
+{
+    VectorParameterValues[0] =
+    {
+        ParameterInfo = { Name=?Mobile?Drop Tilling&Offset }
+        ParameterValue = { R=11, G=9, B=0, A=0 }
+        ParameterName = None
+    }
+}
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MRA Map }
+        ParameterValue = Texture2D'/Game/T/Leaf_MRA.Leaf_MRA'
+        ParameterName = None
+    }
+}
+BasePropertyOverrides =
+{
+    bOverride_BlendMode = false
+    BlendMode = BLEND_Opaque (0)
+    bOverride_TwoSided = false
+    TwoSided = true
+    bOverride_OpacityMaskClipValue = false
+    OpacityMaskClipValue = 0.9
+}
+""", encoding="utf-8")
+            spec = sp.load_sp_material_spec("MI_Hidden_Leaf", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "character_pbr")
+            # False override flags must NOT replace inherited root state.
+            self.assertEqual(spec.blend_mode, "translucent")
+            self.assertFalse(spec.two_sided)
+            self.assertAlmostEqual(spec.opacity_mask_clip, 0.333, places=5)
+            self.assertEqual(spec.find_texture("base_map"), "Parent_D")
+            self.assertEqual(spec.find_texture("mra_map"), "Leaf_MRA")
+            # Mobile-only scalar/vector values are used as fallback when no non-mobile entry exists.
+            self.assertAlmostEqual(spec.get_scalar("Drop Scale"), 0.2)
+            self.assertEqual(spec.get_vector("Drop Tilling&Offset"), (11.0, 9.0, 0.0, 0.0))
+
+    def test_known_master_mat_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_Face.mat").write_text("Diffuse=T_Face_D\nNormal=T_Face_N\n", encoding="utf-8")
+            spec = sp.load_sp_material_spec("M_Face", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "face")
+            self.assertEqual(spec.find_texture("base_map"), "T_Face_D")
+            # Unknown generic BaseMap+Normal only .mat is not strict SP anymore.
+            (Path(td) / "MI_Prop.mat").write_text("Diffuse=T_D\nNormal=T_N\n", encoding="utf-8")
+            self.assertIsNone(sp.load_sp_material_spec("MI_Prop", [td]))
+
+    def test_json_malformed_structure_and_stale_roles(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "BadTex.spmat.json"
+            p1.write_text(json.dumps({"master": "skin", "textures": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                sp.parse_spmat_json(str(p1))
+            p2 = Path(td) / "BadRoles.spmat.json"
+            p2.write_text(json.dumps({"master": "skin", "textures": {"basemap": "T_D"}, "roles": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                sp.parse_spmat_json(str(p2))
+            p3 = Path(td) / "Stale.spmat.json"
+            p3.write_text(json.dumps({
+                "formatVersion": 1, "name": "Stale", "master": "character_pbr",
+                "textures": {
+                    "basemap": "T_New_D",
+                    "basemap_backface": "T_Back_D",
+                    "normalmap2": "T_Extra_N",
+                    "?mobile?dropmatcap": "T_Matcap_57",
+                },
+                "roles": {"base_map": "T_Old_D", "matcap": "T_Matcap_57", "normal_map": "T_Extra_N"},
+            }), encoding="utf-8")
+            spec = sp.parse_spmat_json(str(p3))
+            self.assertEqual(spec.find_texture("base_map"), "T_New_D")
+            self.assertFalse(spec.has_role("matcap"))
+            self.assertFalse(spec.has_role("normal_map"))
+            self.assertEqual(spec.roles, {"base_map": "T_New_D"})
 
     def test_feature_recipe(self):
         def make(master, roles):

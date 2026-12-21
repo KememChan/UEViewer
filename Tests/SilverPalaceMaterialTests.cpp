@@ -4,6 +4,7 @@
 #include "UnrealMaterial/UnMaterial.h"
 #include "UnrealMaterial/UnMaterial3.h"
 #include "UnrealMaterial/SilverPalaceMaterialSpec.h"
+#include "UnrealMaterial/SilverPalaceMaterial.h"
 
 #include "TestHarness.h"
 
@@ -110,6 +111,22 @@ static void TestSPSignatureAndGeneric()
 	LbParams.Add("Wet Mask");
 	CHECK(SPIsSilverPalaceSignature(Anc, LbParams, Kind));
 	CHECK(Kind == ESPMasterKind::Generic);
+
+	TArray<FString> GenericPairs;
+	GenericPairs.Add("BaseMap");
+	GenericPairs.Add("NormalMap");
+	CHECK(!SPIsSilverPalaceSignature(Anc, GenericPairs, Kind));
+
+	TArray<FString> BaseColorNormal;
+	BaseColorNormal.Add("BaseColor");
+	BaseColorNormal.Add("Normal");
+	CHECK(!SPIsSilverPalaceSignature(Anc, BaseColorNormal, Kind));
+
+	TArray<FString> BasePlusMra;
+	BasePlusMra.Add("BaseMap");
+	BasePlusMra.Add("MRA Map");
+	CHECK(SPIsSilverPalaceSignature(Anc, BasePlusMra, Kind));
+	CHECK(Kind == ESPMasterKind::Generic);
 }
 
 static void TestSPMaterialSpecJsonAndLookup()
@@ -162,6 +179,23 @@ static void TestSPMaterialSpecJsonAndLookup()
 	CHECK(Spec.GetVector("Fire Color 1", C));
 	CHECK(fabsf(C.R - 0.1f) < 1e-5f && fabsf(C.B - 0.3f) < 1e-5f);
 
+	// Mobile-only scalar/vector fallback, then non-mobile preference.
+	Idx = Spec.Scalars.AddDefaulted();
+	Spec.Scalars[Idx].Name = "?Mobile?Drop Scale";
+	Spec.Scalars[Idx].Value = 0.2f;
+	CHECK(Spec.GetScalar("Drop Scale", Val));
+	CHECK(fabsf(Val - 0.2f) < 1e-5f);
+	Idx = Spec.Scalars.AddDefaulted();
+	Spec.Scalars[Idx].Name = "Drop Scale";
+	Spec.Scalars[Idx].Value = 0.5f;
+	CHECK(Spec.GetScalar("Drop Scale", Val));
+	CHECK(fabsf(Val - 0.5f) < 1e-5f);
+	Idx = Spec.Vectors.AddDefaulted();
+	Spec.Vectors[Idx].Name = "?Mobile?Drop Tilling&Offset";
+	Spec.Vectors[Idx].Value.Set(11.0f, 9.0f, 0.0f, 0.0f);
+	CHECK(Spec.GetVector("Drop Tilling&Offset", C));
+	CHECK(fabsf(C.R - 11.0f) < 1e-5f && fabsf(C.G - 9.0f) < 1e-5f);
+
 	FString Json;
 	SPWriteMaterialJson(Spec, "MaterialInstanceConstant", "/Game/Test/Mat", Json);
 	CHECK(Json.Len() > 0);
@@ -178,9 +212,131 @@ static void TestSPMaterialSpecJsonAndLookup()
 	CHECK(strstr(*Json, "\"fire color 1\":[0.1,0.2,0.3,1]") != NULL);
 }
 
+#if UNREAL4
+// Tests construct transient UMaterial3/UMaterialInstanceConstant objects to exercise
+// the resolver chain; UnTexture4.cpp is not part of the minimal test target.
+void UMaterial3::Serialize(FArchive& Ar) {}
+void UMaterial3::PostLoad() {}
+
+static void SPTestAddTextureParam(UMaterialInstanceConstant* MI, const char* Name)
+{
+	int Idx = MI->TextureParameterValues.AddDefaulted();
+	MI->TextureParameterValues[Idx].ParameterInfo.Name = Name;
+	MI->TextureParameterValues[Idx].ParameterValue = NULL;
+}
+
+static void SPTestAddScalarParam(UMaterialInstanceConstant* MI, const char* Name, float Value)
+{
+	int Idx = MI->ScalarParameterValues.AddDefaulted();
+	MI->ScalarParameterValues[Idx].ParameterInfo.Name = Name;
+	MI->ScalarParameterValues[Idx].ParameterValue = Value;
+}
+
+static void SPTestAddVectorParam(UMaterialInstanceConstant* MI, const char* Name, float R, float G, float B, float A)
+{
+	int Idx = MI->VectorParameterValues.AddDefaulted();
+	MI->VectorParameterValues[Idx].ParameterInfo.Name = Name;
+	MI->VectorParameterValues[Idx].ParameterValue.Set(R, G, B, A);
+}
+
+static UMaterial3* SPTestNewRoot(const char* Name)
+{
+	UMaterial3* Root = new UMaterial3;
+	Root->Package = NULL;
+	Root->Name = Name;
+	Root->Outer = NULL;
+	Root->BlendMode = BLEND_Opaque;
+	Root->TwoSided = false;
+	Root->bIsMasked = false;
+	Root->OpacityMaskClipValue = 0.333f;
+	return Root;
+}
+
+static UMaterialInstanceConstant* SPTestNewMI(const char* Name, UUnrealMaterial* Parent)
+{
+	UMaterialInstanceConstant* MI = new UMaterialInstanceConstant;
+	MI->Package = NULL;
+	MI->Name = Name;
+	MI->Outer = NULL;
+	MI->Parent = Parent;
+	return MI;
+}
+
+static void TestSPResolverChainActivationAndPrecedence()
+{
+	SPResetMaterialCache();
+
+	// Unrelated leaf names containing SP master words must NOT activate SP just
+	// from the leaf material-instance name.
+	UMaterial3* UnrelatedRoot = SPTestNewRoot("M_UnrelatedBase");
+	UMaterialInstanceConstant* UnrelatedLeaf = SPTestNewMI("MI_Weapon_Skin_Blue", UnrelatedRoot);
+	CHECK(SPResolveMaterial(UnrelatedLeaf) == NULL);
+	SPTestAddTextureParam(UnrelatedLeaf, "BaseMap");
+	SPResetMaterialCache();
+	CHECK(SPResolveMaterial(UnrelatedLeaf) == NULL);
+	SPTestAddTextureParam(UnrelatedLeaf, "MRA Map");
+	SPResetMaterialCache();
+	const FSPMaterialSpec* GenericSpec = SPResolveMaterial(UnrelatedLeaf);
+	CHECK(GenericSpec != NULL);
+	if (GenericSpec)
+	{
+		CHECK(GenericSpec->MasterKind == ESPMasterKind::Generic);
+		CHECK(GenericSpec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+		CHECK(GenericSpec->FindBinding(ESPTextureRole::MraMap) != NULL);
+	}
+	SPResetMaterialCache();
+	delete UnrelatedLeaf;
+	delete UnrelatedRoot;
+
+	SPResetMaterialCache();
+	UMaterial3* Root = SPTestNewRoot("M_CharacterPBR");
+	Root->BlendMode = BLEND_Masked;
+	UMaterialInstanceConstant* Mid = SPTestNewMI("MIT_CharacterPBR", Root);
+	SPTestAddScalarParam(Mid, "Roughness", 0.25f);
+	SPTestAddTextureParam(Mid, "BaseMap");
+	UMaterialInstanceConstant* Leaf = SPTestNewMI("MI_Prop_Face_Glass", Mid);
+	SPTestAddTextureParam(Leaf, "MRA Map");
+	SPTestAddScalarParam(Leaf, "Roughness", 0.75f);
+	SPTestAddScalarParam(Leaf, "?Mobile?Drop Scale", 0.2f);
+	SPTestAddVectorParam(Leaf, "?Mobile?Drop Tilling&Offset", 11.0f, 9.0f, 0.0f, 0.0f);
+	Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
+	Leaf->BasePropertyOverrides.BlendMode = BLEND_Translucent;
+	Leaf->BasePropertyOverrides.bOverride_TwoSided = true;
+	Leaf->BasePropertyOverrides.TwoSided = true;
+	Leaf->BasePropertyOverrides.bOverride_OpacityMaskClipValue = true;
+	Leaf->BasePropertyOverrides.OpacityMaskClipValue = 0.4f;
+	const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+	CHECK(Spec != NULL);
+	if (Spec)
+	{
+		CHECK(Spec->MasterKind == ESPMasterKind::CharacterPBR);
+		CHECK(Spec->BlendMode == BLEND_Translucent);
+		CHECK(Spec->bTwoSided);
+		CHECK(fabsf(Spec->OpacityMaskClipValue - 0.4f) < 1e-5f);
+		float Value = 0.0f;
+		CHECK(Spec->GetScalar("Roughness", Value));
+		CHECK(fabsf(Value - 0.75f) < 1e-5f);
+		CHECK(Spec->GetScalar("Drop Scale", Value));
+		CHECK(fabsf(Value - 0.2f) < 1e-5f);
+		FLinearColor Vec;
+		CHECK(Spec->GetVector("Drop Tilling&Offset", Vec));
+		CHECK(fabsf(Vec.R - 11.0f) < 1e-5f && fabsf(Vec.G - 9.0f) < 1e-5f);
+		CHECK(Spec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+		CHECK(Spec->FindBinding(ESPTextureRole::MraMap) != NULL);
+	}
+	SPResetMaterialCache();
+	delete Leaf;
+	delete Mid;
+	delete Root;
+}
+#endif
+
 void TestSilverPalaceMaterial()
 {
 	TestSPSpecNormalizationAndRoles();
 	TestSPSignatureAndGeneric();
 	TestSPMaterialSpecJsonAndLookup();
+#if UNREAL4
+	TestSPResolverChainActivationAndPrecedence();
+#endif
 }

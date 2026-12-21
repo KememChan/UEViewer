@@ -112,6 +112,18 @@ public:
 		glDeleteProgram(PrObj);
 		VsObj = PsObj = PrObj = 0;
 	}
+	// Explicit cleanup for a failed Make(), where Timestamp was never touched.
+	void ReleaseOnFailure()
+	{
+		if (GUseGLSL)
+		{
+			if (PrObj) glDeleteProgram(PrObj);
+			if (VsObj) glDeleteShader(VsObj);
+			if (PsObj) glDeleteShader(PsObj);
+		}
+		VsObj = PsObj = PrObj = 0;
+		Timestamp = 0;
+	}
 	// management
 	inline bool IsValid() const
 	{

@@ -81,6 +81,8 @@ struct FSPMaterialSpec
 	bool bTwoSided;
 	bool bIsMasked;
 	float OpacityMaskClipValue;
+	// Runtime-only flag: avoid retrying a failed shader compile every frame.
+	mutable bool ShaderFailed;
 	TArray<FString> AncestorNames;
 	TArray<FSPTextureBinding> Textures;
 	TArray<FSPParameterValue> Scalars;

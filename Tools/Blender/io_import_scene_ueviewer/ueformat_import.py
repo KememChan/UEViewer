@@ -483,8 +483,27 @@ def import_uemodel_file(
             _convert_position(v, scale) for v in (lod.get("vertices") or [])
         ]
         indices = list(lod.get("indices") or [])
+        if len(indices) % 3 != 0:
+            raise ValueError("UEModel index buffer length is not a multiple of 3")
+
+        sections = lod.get("materials") or []
+        # Map original triangle indices to material slots before filtering
+        # degenerate triangles so face -> material links stay correct.
+        slot_by_triangle = {}
+        for slot_index, section in enumerate(sections):
+            try:
+                _mat_name, _mat_path, first_index, num_faces = section
+            except Exception:
+                first_index, num_faces = 0, 0
+            start_tri = max(0, int(first_index) // 3)
+            end_tri = start_tri + max(0, int(num_faces))
+            for tri_index in range(start_tri, end_tri):
+                slot_by_triangle[tri_index] = slot_index
+
         faces = []
-        for offset in range(0, len(indices) - 2, 3):
+        face_material_indices = []
+        for offset in range(0, len(indices), 3):
+            tri_index = offset // 3
             a, b, c = int(indices[offset]), int(indices[offset + 1]), int(indices[offset + 2])
             if a < 0 or b < 0 or c < 0 or a >= len(vertices) or b >= len(vertices) or c >= len(vertices):
                 raise ValueError("UEModel contains an out-of-range triangle index")
@@ -492,20 +511,19 @@ def import_uemodel_file(
                 continue
             # Reverse Unreal's clockwise front-face order for Blender.
             faces.append((a, c, b))
+            face_material_indices.append(slot_by_triangle.get(tri_index, 0))
 
         mesh = bpy.data.meshes.new(base_name + "_Mesh")
         created_meshes.append(mesh)
         mesh.from_pydata(vertices, [], faces)
 
         # Material slots and face assignments.
-        sections = lod.get("materials") or []
-        face_material_indices = [0] * len(faces)
         if sections:
             for slot_index, section in enumerate(sections):
                 try:
-                    mat_name, mat_path, first_index, num_faces = section
+                    mat_name, mat_path, _first_index, _num_faces = section
                 except Exception:
-                    mat_name, mat_path, first_index, num_faces = ("MaterialSlot_%d" % slot_index, "", 0, 0)
+                    mat_name, mat_path = ("MaterialSlot_%d" % slot_index, "")
                 mat_name = mat_name or ("MaterialSlot_%d" % slot_index)
                 mat = bpy.data.materials.get(mat_name)
                 if mat is None:
@@ -515,10 +533,6 @@ def import_uemodel_file(
                 except Exception:
                     pass
                 mesh.materials.append(mat)
-                start_face = max(0, int(first_index) // 3)
-                end_face = min(len(faces), start_face + max(0, int(num_faces)))
-                for face_index in range(start_face, end_face):
-                    face_material_indices[face_index] = slot_index
         elif faces:
             mat = bpy.data.materials.get(base_name + "_Material")
             if mat is None:

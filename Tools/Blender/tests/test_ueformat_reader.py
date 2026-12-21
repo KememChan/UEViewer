@@ -282,6 +282,23 @@ class TestUEModelReader(unittest.TestCase):
         with self.assertRaises(OSError):
             ue.read_uemodel("definitely_missing_file.uemodel")
 
+    def test_gzip_bomb_and_trailing_data(self):
+        comp_prefix = b"UEFORMAT" + pstr("UEMODEL") + u8(10) + pstr("N") + pstr("P")
+        huge = b"A" * 2000000
+        gz_big = gzip.compress(huge, mtime=0)
+        # Declares a tiny uncompressed size but the stream expands far beyond it.
+        data = comp_prefix + u8(1) + pstr("GZIP") + i32(16) + i32(len(gz_big)) + gz_big
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(data)
+        body = attrset([])
+        gz = gzip.compress(body, mtime=0)
+        # Trailing bytes after the declared compressed body.
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(comp_prefix + u8(1) + pstr("GZIP") + i32(len(body)) + i32(len(gz)) + gz + b"X")
+        # Trailing bytes inside the compressed_size range.
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(comp_prefix + u8(1) + pstr("GZIP") + i32(len(body)) + i32(len(gz) + 1) + gz + b"X")
+
     def test_optional_real_uemodel_if_present(self):
         candidates = list(Path(__file__).resolve().parents[3].glob("scratch/**/*.uemodel"))
         # Avoid walking a huge tree if there are none; glob is scoped to the repo scratch folder.

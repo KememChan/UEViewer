@@ -296,13 +296,16 @@ def _add_time_driver(socket):
         pass
 
 
-def _add_scroll_mapping(nt, name, uv_socket, tile_speed, time_socket, loc=(0, 0)):
-    """Create Mapping node: UV * tile.xy + time * speed.zw."""
-    tile_speed = _rgba(tile_speed, (1.0, 1.0, 0.0, 0.0))
-    tile_x, tile_y, speed_x, speed_y = tile_speed[0], tile_speed[1], tile_speed[2], tile_speed[3]
-    offset_x = _math(nt, "MULTIPLY", time_socket, speed_x, name=name + "_TimeX")
-    offset_y = _math(nt, "MULTIPLY", time_socket, speed_y, name=name + "_TimeY")
-    offset = _combine_xyz(nt, offset_x, offset_y, 0.0, name=name + "_Offset")
+def _add_scroll_mapping(nt, name, uv_socket, tile_xy, offset_xy, speed_xy, time_socket, loc=(0, 0)):
+    """Create Mapping node: UV * tile.xy + offset.xy + time * speed.xy."""
+    tile_x, tile_y = float(tile_xy[0]), float(tile_xy[1])
+    off_x, off_y = float(offset_xy[0]), float(offset_xy[1])
+    speed_x, speed_y = float(speed_xy[0]), float(speed_xy[1])
+    time_x = _math(nt, "MULTIPLY", time_socket, speed_x, name=name + "_TimeX")
+    time_y = _math(nt, "MULTIPLY", time_socket, speed_y, name=name + "_TimeY")
+    loc_x = _math(nt, "ADD", time_x, off_x, name=name + "_OffX")
+    loc_y = _math(nt, "ADD", time_y, off_y, name=name + "_OffY")
+    offset = _combine_xyz(nt, loc_x, loc_y, 0.0, name=name + "_Offset")
     mapping = _new_node(nt, "ShaderNodeMapping", name=name, loc=loc)
     try:
         mapping.inputs["Scale"].default_value = (tile_x, tile_y, 1.0)
@@ -424,10 +427,13 @@ def _build_wet(nt, spec, base_socket, rough_socket, state):
     drops_sockets = []
     drips_node = tex.get(sp.ROLE_DRIPS_TEX)
     if drips_node is not None and uv is not None:
-        drips_tile = spec.get_vector("Drips Tilling&Offset", (1.0, 1.0, 0.0, 0.0))
-        # Drips scroll vertically with time.
-        speed = _rgba(drips_tile, (1.0, 1.0, 0.0, 0.0))
-        mapping_vec = _add_scroll_mapping(nt, "SP_DripsMapping", uv, (speed[0], speed[1], 0.05, -0.05), time_socket, loc=(-1150, -900))
+        drips_tile = _rgba(spec.get_vector("Drips Tilling&Offset", (1.0, 1.0, 0.0, 0.0)))
+        # Match the UEViewer shader: XY tiling, ZW initial offset, fixed vertical scroll.
+        mapping_vec = _add_scroll_mapping(
+            nt, "SP_DripsMapping", uv,
+            (drips_tile[0], drips_tile[1]), (drips_tile[2], drips_tile[3]),
+            (0.0, -0.05), time_socket, loc=(-1150, -900),
+        )
         try:
             nt.links.new(mapping_vec, drips_node.inputs["Vector"])
         except Exception:
@@ -435,9 +441,14 @@ def _build_wet(nt, spec, base_socket, rough_socket, state):
         drops_sockets.append(_rgb_to_bw(nt, drips_node.outputs["Color"], name="SP_DripsBW", loc=(-900, -900)))
     rain_node = tex.get(sp.ROLE_RAIN_DROP)
     if rain_node is not None and uv is not None:
-        drop_tile = spec.get_vector("Drop Tilling&Offset", (1.0, 1.0, 0.0, 0.0))
-        speed = _rgba(drop_tile, (1.0, 1.0, 0.0, 0.0))
-        mapping_vec = _add_scroll_mapping(nt, "SP_RainMapping", uv, (speed[0], speed[1], 0.02, -0.06), time_socket, loc=(-1150, -1100))
+        drop_tile = _rgba(spec.get_vector("Drop Tilling&Offset", (1.0, 1.0, 0.0, 0.0)))
+        drop_scale = float(spec.get_scalar("Drop Scale", 0.12))
+        scroll = 0.2 + drop_scale
+        mapping_vec = _add_scroll_mapping(
+            nt, "SP_RainMapping", uv,
+            (drop_tile[0], drop_tile[1]), (drop_tile[2], drop_tile[3]),
+            (0.02 * scroll, -0.06 * scroll), time_socket, loc=(-1150, -1100),
+        )
         try:
             nt.links.new(mapping_vec, rain_node.inputs["Vector"])
         except Exception:
@@ -476,12 +487,20 @@ def _build_fire(nt, spec, state):
     fire_tile = _rgba(spec.get_vector("Fire_TillingRG_SpeedBA", (6.0, 4.0, 0.1, 0.1)))
     fire_uv = uv
     if uv is not None and fire_node is not None:
-        fire_uv = _add_scroll_mapping(nt, "SP_FireMapping", uv, fire_tile, time_socket, loc=(-1150, -1350))
+        fire_uv = _add_scroll_mapping(
+            nt, "SP_FireMapping", uv,
+            (fire_tile[0], fire_tile[1]), (0.0, 0.0),
+            (fire_tile[2], fire_tile[3]), time_socket, loc=(-1150, -1350),
+        )
         # Optional distortion map offsets the fire sample.
         distortion_node = tex.get(sp.ROLE_DISTORTION_MAP)
         if distortion_node is not None:
             dist_tile = spec.get_vector("DistortionMap_TillingRG_SpeedBA", (4.0, 2.0, 0.06, 0.15))
-            dist_uv = _add_scroll_mapping(nt, "SP_DistortionMapping", uv, dist_tile, time_socket, loc=(-1150, -1550))
+            dist_uv = _add_scroll_mapping(
+                nt, "SP_DistortionMapping", uv,
+                (dist_tile[0], dist_tile[1]), (0.0, 0.0),
+                (dist_tile[2], dist_tile[3]), time_socket, loc=(-1150, -1550),
+            )
             try:
                 nt.links.new(dist_uv, distortion_node.inputs["Vector"])
             except Exception:
@@ -570,7 +589,8 @@ def _build_glitter(nt, spec, state):
         if uv is not None:
             g_uv = _add_scroll_mapping(
                 nt, "SP_GlitterMapping", uv,
-                (tile[0], tile[1], speed_vector[0], speed_vector[1]),
+                (tile[0], tile[1]), (tile[2], tile[3]),
+                (speed_vector[0], speed_vector[1]),
                 time_socket, loc=(-1150, -1750),
             )
             try:
@@ -951,7 +971,7 @@ def build_silverpalace_material(material, spec, search_dirs, options):
     masked_or_translucent = bool(
         spec.is_masked or spec.blend_mode in (
             "masked", "translucent", "additive", "alpha_composite", "dithered_translucent",
-        ) or spec.master in (sp.MASTER_EYE_LENS, sp.MASTER_EYE, sp.MASTER_EYE_MATCAP, sp.MASTER_IRIS_RING)
+        )
     )
     has_alpha = False
     if alpha_sock is not None and masked_or_translucent:

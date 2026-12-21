@@ -12,6 +12,7 @@ FSPMaterialSpec::FSPMaterialSpec()
 ,	bTwoSided(false)
 ,	bIsMasked(false)
 ,	OpacityMaskClipValue(0.333f)
+,	ShaderFailed(false)
 {
 }
 
@@ -27,12 +28,20 @@ const FSPTextureBinding* FSPMaterialSpec::FindBinding(ESPTextureRole Role) const
 bool FSPMaterialSpec::GetScalar(const char* Name, float& OutValue) const
 {
 	FString Want = SPNormalizeParameterName(Name);
-	for (int i = 0; i < Scalars.Num(); i++)
+	for (int pass = 0; pass < 3; pass++)
 	{
-		if (SPNormalizeParameterName(*Scalars[i].Name) == Want)
+		FString Alias = Want;
+		if (pass == 1) { Alias = "?mobile?"; Alias += Want; }
+		else if (pass == 2) { Alias = "mobile "; Alias += Want; }
+		for (int i = 0; i < Scalars.Num(); i++)
 		{
-			OutValue = Scalars[i].Value;
-			return true;
+			FString Candidate = SPNormalizeParameterName(*Scalars[i].Name);
+			bool Match = (Candidate == Alias);
+			if (Match)
+			{
+				OutValue = Scalars[i].Value;
+				return true;
+			}
 		}
 	}
 	return false;
@@ -41,12 +50,20 @@ bool FSPMaterialSpec::GetScalar(const char* Name, float& OutValue) const
 bool FSPMaterialSpec::GetVector(const char* Name, FLinearColor& OutValue) const
 {
 	FString Want = SPNormalizeParameterName(Name);
-	for (int i = 0; i < Vectors.Num(); i++)
+	for (int pass = 0; pass < 3; pass++)
 	{
-		if (SPNormalizeParameterName(*Vectors[i].Name) == Want)
+		FString Alias = Want;
+		if (pass == 1) { Alias = "?mobile?"; Alias += Want; }
+		else if (pass == 2) { Alias = "mobile "; Alias += Want; }
+		for (int i = 0; i < Vectors.Num(); i++)
 		{
-			OutValue = Vectors[i].Value;
-			return true;
+			FString Candidate = SPNormalizeParameterName(*Vectors[i].Name);
+			bool Match = (Candidate == Alias);
+			if (Match)
+			{
+				OutValue = Vectors[i].Value;
+				return true;
+			}
 		}
 	}
 	return false;
@@ -165,7 +182,7 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	if (HAS(p, "flowmap") || HAS(p, "flow map")) return ESPTextureRole::FlowMap;
 	if (HAS(p, "distortion") || HAS(p, "lava")) return ESPTextureRole::DistortionMap;
 	if (HAS(p, "drips") || HAS(p, "drip")) return ESPTextureRole::DripsTex;
-	if (HAS(p, "rain drop") || HAS(p, "raindrop") || HAS(p, "dropmc") || HAS(p, "rain")) return ESPTextureRole::RainDrop;
+	if (HAS(p, "rain drop") || HAS(p, "raindrop") || HAS(p, "dropmc") || HAS(p, "rainy") || HAS(p, "rain tex") || strcmp(p, "rain") == 0) return ESPTextureRole::RainDrop;
 	if (HAS(p, "wet mask") || HAS(p, "wetmask") || HAS(p, "wet")) return ESPTextureRole::WetMask;
 	if (HAS(p, "anisotropy") || HAS(p, "aniso")) return ESPTextureRole::AnisotropyMask;
 	if (HAS(p, "lighting blend") || HAS(p, "lightingblend") || HAS(p, "lbmask")) return ESPTextureRole::LightingBlendMask;
@@ -174,7 +191,7 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	if (HAS(p, "glitter mask") || HAS(p, "glittermask")) return ESPTextureRole::GlitterMask;
 	if (HAS(p, "glitter")) return ESPTextureRole::GlitterTexture;
 	if (HAS(p, "normal")) return ESPTextureRole::NormalMap;
-	if (HAS(p, "basemap") || HAS(p, "base map") || HAS(p, "basecolor") || HAS(p, "base color") || HAS(p, "maintex") || HAS(p, "main tex") || HAS(p, "diffuse") || HAS(p, "albedo") || HAS(p, "diff")) return ESPTextureRole::BaseMap;
+	if (HAS(p, "basemap") || HAS(p, "base map") || HAS(p, "basecolor") || HAS(p, "base color") || HAS(p, "maintex") || HAS(p, "main tex") || HAS(p, "diffuse") || HAS(p, "albedo") || strcmp(p, "diff") == 0) return ESPTextureRole::BaseMap;
 	// Texture-name fallback when parameter names are generic/empty.
 	if (HAS(t, "fireall") || HAS(t, "fire_all")) return ESPTextureRole::EmissiveFireMask;
 	if (HAS(t, "fire") && HAS(t, "noise")) return ESPTextureRole::DistortionMap;
@@ -202,6 +219,36 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 	return ESPTextureRole::None;
 }
 
+static bool SPIsDistinctiveSignatureRole(ESPTextureRole Role)
+{
+	switch (Role)
+	{
+	case ESPTextureRole::MraMap:
+	case ESPTextureRole::LightingBlendMask:
+	case ESPTextureRole::AnisotropyMask:
+	case ESPTextureRole::WetMask:
+	case ESPTextureRole::EmissiveFireMask:
+	case ESPTextureRole::GlitterMask:
+	case ESPTextureRole::GlitterTexture:
+	case ESPTextureRole::DistortionMap:
+	case ESPTextureRole::DripsTex:
+	case ESPTextureRole::SkinMask:
+	case ESPTextureRole::HairGradient:
+	case ESPTextureRole::HairMask:
+	case ESPTextureRole::CrownLight:
+	case ESPTextureRole::JitterNormal:
+	case ESPTextureRole::HairShadowNoise:
+	case ESPTextureRole::FaceLine:
+	case ESPTextureRole::Matcap:
+	case ESPTextureRole::FlowMap:
+	case ESPTextureRole::LavaNoise:
+	case ESPTextureRole::RainDrop:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArray<FString>& TextureParamNames, ESPMasterKind& OutKind)
 {
 	OutKind = ESPMasterKind::Unknown;
@@ -217,6 +264,7 @@ bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArra
 	bool Seen[(int)ESPTextureRole::Count];
 	memset(Seen, 0, sizeof(Seen));
 	int RoleCount = 0;
+	bool HasDistinctive = false;
 	for (int i = 0; i < TextureParamNames.Num(); i++)
 	{
 		ESPTextureRole Role = SPClassifyTextureRole(*TextureParamNames[i], NULL);
@@ -224,9 +272,12 @@ bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArra
 		{
 			Seen[(int)Role] = true;
 			RoleCount++;
+			if (SPIsDistinctiveSignatureRole(Role)) HasDistinctive = true;
 		}
 	}
-	if (RoleCount >= 2)
+	// BaseMap + NormalMap alone are common in unrelated UE materials; require
+	// at least one Silver Palace-distinctive role in addition to two roles total.
+	if (RoleCount >= 2 && HasDistinctive)
 	{
 		OutKind = ESPMasterKind::Generic;
 		return true;

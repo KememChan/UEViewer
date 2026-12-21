@@ -324,4 +324,38 @@ with tempfile.TemporaryDirectory() as td:
     assert len(mesh_obj.vertex_groups) == 3, [vg.name for vg in mesh_obj.vertex_groups]
     assert mesh_obj.vertex_groups[0].weights.get(0) is not None
     assert len(new_objs) == 2
+
+    # Degenerate triangle in section 0 must not shift section 1 material assignment.
+    vertices = tue.i32(4) + tue.vec3(0, 0, 0) + tue.vec3(1, 0, 0) + tue.vec3(0, 1, 0) + tue.vec3(0, 0, 1)
+    indices = tue.i32(6) + tue.u32(0) + tue.u32(0) + tue.u32(1) + tue.u32(0) + tue.u32(2) + tue.u32(3)
+    materials = tue.i32(2)
+    materials += tue.pstr("MatA") + tue.pstr("") + tue.i32(0) + tue.i32(1)
+    materials += tue.pstr("MatB") + tue.pstr("") + tue.i32(3) + tue.i32(1)
+    deg_attrs = tue.attrset([
+        ("VERTICES", vertices), ("INDICES", indices), ("MATERIALS", materials),
+    ])
+    deg_lod = tue.pstr("LOD0") + deg_attrs
+    deg_body = tue.attrset([("LODS", tue.i32(1) + deg_lod)])
+    deg_data = tue.make_uemodel(name="SK_Deg", path="/Game/SK_Deg", body=deg_body)
+    deg_path = Path(td) / "SK_Deg.uemodel"
+    deg_path.write_bytes(deg_data)
+    _, deg_meshes, _ = ui.import_uemodel_file(ctx, str(deg_path), scale=0.01, auto_setup_materials=False)
+    deg_mesh = deg_meshes[0].data
+    assert len(deg_mesh.polygons) == 1, len(deg_mesh.polygons)
+    assert deg_mesh.polygons[0].material_index == 1, deg_mesh.polygons[0].material_index
+
+    # Non-multiple-of-3 index buffers are rejected cleanly.
+    bad_indices = tue.i32(4) + tue.u32(0) + tue.u32(1) + tue.u32(2) + tue.u32(3)
+    bad_lod = tue.pstr("LOD0") + tue.attrset([
+        ("VERTICES", vertices), ("INDICES", bad_indices), ("MATERIALS", materials),
+    ])
+    bad_data = tue.make_uemodel(name="SK_BadIdx", path="/Game/SK_BadIdx", body=tue.attrset([("LODS", tue.i32(1) + bad_lod)]))
+    bad_path = Path(td) / "SK_BadIdx.uemodel"
+    bad_path.write_bytes(bad_data)
+    try:
+        ui.import_uemodel_file(ctx, str(bad_path), scale=0.01, auto_setup_materials=False)
+        raise AssertionError("expected ValueError for non-multiple-of-3 indices")
+    except ValueError:
+        pass
+
     print("IMPORT STUB SMOKE OK verts=", len(mesh.vertices), "faces=", len(mesh.polygons), "bones=", len(arm.data.edit_bones))

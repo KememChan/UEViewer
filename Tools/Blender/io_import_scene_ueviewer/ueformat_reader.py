@@ -8,7 +8,6 @@ materials, UV sets, vertex colors and morph targets.
 
 from __future__ import annotations
 
-import gzip
 import struct
 import zlib
 
@@ -382,8 +381,27 @@ def parse_uemodel_bytes(data):
                 % (compressed_size, reader.remaining())
             )
         compressed_data = reader.read(compressed_size, "compressed body")
+        if reader.remaining() != 0:
+            raise UEModelFormatError("trailing data after compressed body")
+        # Bounded decompression: never expand beyond the declared size (and with
+        # one extra byte to detect oversized/concatenated streams before OOM).
         try:
-            body = gzip.decompress(compressed_data)
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            output_limit = uncompressed_size + 1
+            body = decompressor.decompress(compressed_data, output_limit)
+            if not decompressor.eof:
+                raise UEModelFormatError(
+                    "GZIP body exceeds declared size or is truncated"
+                )
+            if decompressor.unconsumed_tail:
+                raise UEModelFormatError("GZIP body exceeds declared size")
+            if decompressor.unused_data:
+                raise UEModelFormatError("trailing data after GZIP stream")
+            tail = decompressor.flush()
+            if tail:
+                body += tail
+        except UEModelFormatError:
+            raise
         except (OSError, EOFError, zlib.error) as error:
             raise UEModelFormatError("invalid GZIP body: %s" % error)
         if len(body) != uncompressed_size:
