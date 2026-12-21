@@ -8,10 +8,10 @@ and sets up textures, shaders, and 3-point studio lighting matching UEViewer's m
 bl_info = {
     "name": "UEViewer / UModel Importer & Material Setup",
     "author": "Gildor / UEViewer Team",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (2, 80, 0),
     "location": "3D View > Sidebar > UEViewer & File > Import > Unreal PSK/PSKX (UEViewer)",
-    "description": "Auto-imports ActorX PSK/PSKX models with 1-click automatic material, texture, normal map, and studio lighting setup matching UEViewer's model viewer.",
+    "description": "Auto-imports ActorX PSK/PSKX and UEFormat .uemodel models with 1-click automatic game material, texture, normal map, and studio lighting setup matching UEViewer's model viewer.",
     "category": "Import-Export",
 }
 
@@ -185,6 +185,7 @@ class UEViewerSceneProperties(bpy.types.PropertyGroup):
     )
 
 def menu_func_import(self, context):
+    self.layout.operator(operators.UEVIEWER_OT_import_silverpalace.bl_idname, text="Silver Palace Model (UEViewer with Materials) (.uemodel, .psk, .pskx)")
     self.layout.operator(operators.UEVIEWER_OT_import_psk.bl_idname, text="Unreal PSK/PSKX (UEViewer with Materials) (.psk, .pskx)")
     self.layout.operator(operators.UEVIEWER_OT_import_psa.bl_idname, text="Unreal PSA Animation (UEViewer) (.psa)")
 
@@ -194,6 +195,7 @@ classes = (
     operators.UEVIEWER_OT_open_psk_addon_page,
     operators.UEVIEWER_OT_enable_psk_addon,
     operators.UEVIEWER_OT_missing_psk_dialog,
+    operators.UEVIEWER_OT_import_silverpalace,
     operators.UEVIEWER_OT_import_psk,
     operators.UEVIEWER_OT_import_psa,
     operators.UEVIEWER_OT_auto_detect_anims,

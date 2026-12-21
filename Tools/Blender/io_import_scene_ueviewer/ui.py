@@ -48,11 +48,12 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
 
         col = box.column(align=True)
         col.scale_y = 1.3
+        col.operator("import_scene.ueviewer_silverpalace", text="Import Silver Palace Model (.uemodel / .psk / .pskx)...", icon="MESH_DATA")
         col.operator("import_scene.ueviewer_psk", text="Import Model (.psk / .pskx)", icon="MESH_DATA")
         col.operator("import_scene.ueviewer_psa", text="Import Animation (.psa)...", icon="ACTION")
         col.operator("ueviewer.auto_detect_animations", text="⚡ Auto-Detect Folder Animations", icon="ANIM_DATA")
         col.separator()
-        col.operator("ueviewer.import_folder", text="Import Entire Folder (PSK + PSA)...", icon="FILE_FOLDER")
+        col.operator("ueviewer.import_folder", text="Import Entire Folder (Models + PSA)...", icon="FILE_FOLDER")
 
         box_opts = box.box()
         box_opts.label(text="Auto-Load Settings (1-Click Suite):", icon="CHECKMARK")

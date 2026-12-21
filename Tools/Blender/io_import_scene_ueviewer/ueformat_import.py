@@ -1,0 +1,598 @@
+# -*- coding: utf-8 -*-
+"""Native .uemodel (UEFormat v10) importer for the UEViewer Blender add-on.
+
+Builds Blender mesh objects (LOD0), UV sets, vertex colors, materials, shape
+keys/morph targets, and optional armature/vertex-group skinning using the pure
+Python ueformat_reader module.
+
+Coordinate handling: Unreal (X forward, Y right, Z up) is mapped to Blender
+(X right, -Y forward, Z up) with scale applied, and triangle winding is
+reversed for Blender's counter-clockwise front faces. UV V is flipped for
+Blender image coordinates by default (flip_v=True).
+"""
+
+import os
+
+import bpy
+
+try:
+    from . import material_builder
+    from . import ueformat_reader
+except ImportError:
+    import material_builder
+    import ueformat_reader
+
+
+def _convert_position(pos, scale):
+    """UE (x,y,z) -> Blender (y,-x,z) * scale (rotation, det +1)."""
+    x = float(pos[0]) * scale
+    y = float(pos[1]) * scale
+    z = float(pos[2]) * scale
+    return (y, -x, z)
+
+
+def _convert_vector(vec, scale=1.0):
+    x = float(vec[0]) * scale
+    y = float(vec[1]) * scale
+    z = float(vec[2]) * scale
+    return (y, -x, z)
+
+
+def _link_object(context, obj):
+    collection = getattr(context, "collection", None)
+    if collection is None:
+        scene = getattr(context, "scene", None) or getattr(bpy.context, "scene", None)
+        collection = getattr(scene, "collection", None) if scene else None
+    if collection is None:
+        collection = bpy.context.scene.collection
+    collection.objects.link(obj)
+
+
+def _apply_uvs(mesh, uv_sets, flip_v=True):
+    if not uv_sets:
+        return
+    loops = mesh.loops
+    loop_vertex_indices = [lp.vertex_index for lp in loops]
+    loop_count = len(loop_vertex_indices)
+    created = []
+    for set_index, entry in enumerate(uv_sets):
+        if isinstance(entry, (list, tuple)) and len(entry) == 2:
+            uv_name, uv_values = entry
+        else:
+            uv_name, uv_values = ("UV%d" % set_index), entry
+        name = uv_name or ("UV%d" % set_index)
+        layer = mesh.uv_layers.new(name=name)
+        uv_source = list(uv_values or [])
+        flat = [0.0] * (loop_count * 2)
+        for loop_index, vertex_index in enumerate(loop_vertex_indices):
+            if 0 <= vertex_index < len(uv_source):
+                u, v = uv_source[vertex_index]
+                if flip_v:
+                    v = 1.0 - v
+                flat[loop_index * 2] = float(u)
+                flat[loop_index * 2 + 1] = float(v)
+        try:
+            layer.data.foreach_set("uv", flat)
+        except Exception:
+            for loop_index in range(loop_count):
+                try:
+                    layer.data[loop_index].uv = (
+                        flat[loop_index * 2], flat[loop_index * 2 + 1]
+                    )
+                except Exception:
+                    pass
+        created.append(layer)
+    if created:
+        try:
+            mesh.uv_layers.active = created[0]
+            mesh.uv_layers[0].active_render = True
+        except Exception:
+            try:
+                mesh.uv_layers.active_index = 0
+            except Exception:
+                pass
+
+
+def _apply_vertex_colors(mesh, colors):
+    if not colors or not hasattr(mesh, "color_attributes"):
+        return
+    vertex_count = len(mesh.vertices)
+    for index, entry in enumerate(colors):
+        try:
+            channel_name, values = entry
+        except Exception:
+            continue
+        values = list(values or [])
+        name = channel_name or ("COL%d" % index)
+        flat = [0.0] * (vertex_count * 4)
+        for vi in range(vertex_count):
+            if vi < len(values):
+                rgba = values[vi]
+                if len(rgba) >= 4:
+                    flat[vi * 4:vi * 4 + 4] = [
+                        max(0.0, min(1.0, float(rgba[0]) / 255.0)),
+                        max(0.0, min(1.0, float(rgba[1]) / 255.0)),
+                        max(0.0, min(1.0, float(rgba[2]) / 255.0)),
+                        max(0.0, min(1.0, float(rgba[3]) / 255.0)),
+                    ]
+        attr = None
+        try:
+            attr = mesh.color_attributes.new(name=name, type="FLOAT_COLOR", domain="POINT")
+            attr.data.foreach_set("color", flat)
+        except Exception:
+            try:
+                if attr is not None:
+                    mesh.color_attributes.remove(attr)
+            except Exception:
+                pass
+            try:
+                loop_indices = [lp.vertex_index for lp in mesh.loops]
+                loop_flat = []
+                for vi in loop_indices:
+                    base = vi * 4
+                    loop_flat.extend(flat[base:base + 4])
+                attr = mesh.color_attributes.new(name=name, type="FLOAT_COLOR", domain="CORNER")
+                attr.data.foreach_set("color", loop_flat)
+            except Exception:
+                pass
+        if attr is not None:
+            try:
+                mesh.color_attributes.active_color = attr
+            except Exception:
+                pass
+
+
+def _apply_custom_normals(mesh, normals, scale):
+    if not normals or len(normals) != len(mesh.vertices):
+        return
+    converted = []
+    for entry in normals:
+        if len(entry) >= 4:
+            nx, ny, nz = entry[1], entry[2], entry[3]
+        else:
+            nx, ny, nz = entry[0], entry[1], entry[2]
+        vec = _convert_vector((nx, ny, nz), 1.0)
+        length = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]) ** 0.5
+        if length > 1e-8:
+            vec = (vec[0] / length, vec[1] / length, vec[2] / length)
+        else:
+            vec = (0.0, 0.0, 1.0)
+        converted.append(vec)
+    try:
+        if hasattr(mesh, "create_normals_split"):
+            try:
+                mesh.create_normals_split()
+            except Exception:
+                pass
+        mesh.normals_split_custom_set_from_vertices(converted)
+        return
+    except Exception:
+        pass
+    try:
+        loop_normals = []
+        for lp in mesh.loops:
+            loop_normals.append(converted[lp.vertex_index])
+        mesh.normals_split_custom_set(loop_normals)
+    except Exception:
+        pass
+
+
+def _apply_morph_targets(mesh, mesh_obj, morph_targets, base_vertices, vertex_lookup_vertices, scale):
+    if not morph_targets:
+        return
+    try:
+        mesh_obj.shape_key_add(name="Basis", from_mix=False)
+    except Exception:
+        try:
+            mesh.shape_key_add(name="Basis", from_mix=False)
+        except Exception:
+            return
+    for index, morph in enumerate(morph_targets):
+        name = morph.get("name") or ("Morph_%d" % index)
+        try:
+            key = mesh_obj.shape_key_add(name=name, from_mix=False)
+        except Exception:
+            try:
+                key = mesh.shape_key_add(name=name, from_mix=False)
+            except Exception:
+                continue
+        try:
+            key.value = 0.0
+        except Exception:
+            pass
+        for entry in morph.get("vertices") or []:
+            try:
+                pos_delta, _normal_delta, vertex_index = entry
+            except Exception:
+                continue
+            vi = int(vertex_index)
+            if vi < 0 or vi >= len(base_vertices):
+                continue
+            try:
+                delta = _convert_position(pos_delta, scale)
+                base = base_vertices[vi]
+                key.data[vi].co = (
+                    base[0] + delta[0],
+                    base[1] + delta[1],
+                    base[2] + delta[2],
+                )
+            except Exception:
+                continue
+
+
+def _compute_bone_world_matrices(bones):
+    """Return UE-space world matrices for local skeleton bone transforms."""
+    try:
+        from mathutils import Matrix, Quaternion, Vector
+    except Exception:
+        return None
+    matrices = []
+    for index, bone in enumerate(bones):
+        pos = bone.get("position") or (0.0, 0.0, 0.0)
+        rot = bone.get("rotation") or (0.0, 0.0, 0.0, 1.0)
+        scl = bone.get("scale") or (1.0, 1.0, 1.0)
+        if len(rot) >= 4:
+            w, x, y, z = rot[3], rot[0], rot[1], rot[2]
+        else:
+            w, x, y, z = 1.0, 0.0, 0.0, 0.0
+        try:
+            quat = Quaternion((w, x, y, z))
+            if quat.magnitude > 1e-8:
+                quat.normalize()
+            local = (
+                Matrix.Translation(Vector((float(pos[0]), float(pos[1]), float(pos[2]))))
+                @ quat.to_matrix().to_4x4()
+                @ Matrix.Diagonal((float(scl[0]), float(scl[1]), float(scl[2]), 1.0))
+            )
+        except Exception:
+            local = Matrix.Translation(Vector((float(pos[0]), float(pos[1]), float(pos[2]))))
+        parent_index = int(bone.get("parent_index", -1))
+        if 0 <= parent_index < len(matrices) and parent_index != index:
+            world = matrices[parent_index] @ local
+        else:
+            world = local
+        matrices.append(world)
+    return matrices
+
+
+def _build_armature(context, skeleton, name, scale):
+    bones = (skeleton or {}).get("bones") or []
+    if not bones:
+        return None, []
+    arm_data = bpy.data.armatures.new(name + "_Armature")
+    arm_obj = bpy.data.objects.new(name + "_Armature", arm_data)
+    _link_object(context, arm_obj)
+
+    world_matrices = _compute_bone_world_matrices(bones)
+    world_positions = []
+    world_dirs = []
+    world_z_dirs = []
+    try:
+        from mathutils import Vector
+    except Exception:
+        Vector = None
+    for index, bone in enumerate(bones):
+        pos = [0.0, 0.0, 0.0]
+        direction = [0.0, 1.0, 0.0]
+        zdir = [0.0, 0.0, 1.0]
+        if world_matrices is not None:
+            mat = world_matrices[index]
+            try:
+                pos = list(mat.translation)
+                yv = mat.to_3x3() @ Vector((0.0, 1.0, 0.0))
+                zv = mat.to_3x3() @ Vector((0.0, 0.0, 1.0))
+                direction = [yv[0], yv[1], yv[2]]
+                zdir = [zv[0], zv[1], zv[2]]
+            except Exception:
+                pass
+        world_positions.append(_convert_vector(pos, scale))
+        world_dirs.append(_convert_vector(direction, 1.0))
+        world_z_dirs.append(_convert_vector(zdir, 1.0))
+
+    previous_active = context.view_layer.objects.active if hasattr(context, "view_layer") else None
+    try:
+        if context.view_layer.objects.active and getattr(context.view_layer.objects.active, "mode", "OBJECT") != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for obj in list(getattr(context, "selected_objects", None) or []):
+            try:
+                obj.select_set(False)
+            except Exception:
+                pass
+        arm_obj.select_set(True)
+        context.view_layer.objects.active = arm_obj
+        bpy.ops.object.mode_set(mode="EDIT")
+    except Exception:
+        pass
+
+    edit_bones = arm_data.edit_bones
+    bone_names = []
+    created = []
+    for index, bone in enumerate(bones):
+        raw_name = bone.get("name") or ("Bone_%d" % index)
+        try:
+            eb = edit_bones.new(raw_name)
+        except Exception:
+            eb = None
+        if eb is None:
+            bone_names.append(raw_name)
+            created.append(None)
+            continue
+        try:
+            eb.name = raw_name
+        except Exception:
+            pass
+        bone_names.append(eb.name)
+        created.append(eb)
+        head = world_positions[index]
+        direction = world_dirs[index]
+        dlen = (direction[0] ** 2 + direction[1] ** 2 + direction[2] ** 2) ** 0.5
+        if dlen > 1e-8:
+            direction = (direction[0] / dlen, direction[1] / dlen, direction[2] / dlen)
+        else:
+            direction = (0.0, 0.0, 1.0)
+        children = [
+            j for j, other in enumerate(bones)
+            if int(other.get("parent_index", -1)) == index and j != index
+        ]
+        length = 5.0 * scale
+        if children:
+            cpos = world_positions[children[0]]
+            dist = (
+                (cpos[0] - head[0]) ** 2
+                + (cpos[1] - head[1]) ** 2
+                + (cpos[2] - head[2]) ** 2
+            ) ** 0.5
+            if dist > 1e-6:
+                length = dist
+        eb.head = head
+        eb.tail = (
+            head[0] + direction[0] * length,
+            head[1] + direction[1] * length,
+            head[2] + direction[2] * length,
+        )
+        try:
+            eb.use_connect = False
+        except Exception:
+            pass
+        if Vector is not None:
+            try:
+                zdir = world_z_dirs[index]
+                eb.align_roll(Vector(zdir))
+            except Exception:
+                pass
+
+    for index, bone in enumerate(bones):
+        eb = created[index]
+        if eb is None:
+            continue
+        parent_index = int(bone.get("parent_index", -1))
+        if 0 <= parent_index < len(created) and parent_index != index:
+            parent_eb = created[parent_index]
+            if parent_eb is not None:
+                try:
+                    eb.parent = parent_eb
+                except Exception:
+                    pass
+
+    try:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        pass
+    try:
+        context.view_layer.objects.active = previous_active
+    except Exception:
+        pass
+    return arm_obj, bone_names
+
+
+def _bind_weights(mesh_obj, arm_obj, skeleton, weights, bone_names):
+    if arm_obj is None or not weights:
+        return
+    bones = (skeleton or {}).get("bones") or []
+    groups = {}
+    for entry in weights:
+        try:
+            bone_index, vertex_index, weight = entry
+            bi = int(bone_index)
+            vi = int(vertex_index)
+            w = float(weight)
+        except Exception:
+            continue
+        if bi < 0 or bi >= len(bones):
+            continue
+        name = bone_names[bi] if bi < len(bone_names) else None
+        if not name:
+            continue
+        if name not in groups:
+            try:
+                groups[name] = mesh_obj.vertex_groups.new(name=name)
+            except Exception:
+                groups[name] = mesh_obj.vertex_groups.get(name)
+        vg = groups.get(name)
+        if vg is None:
+            continue
+        try:
+            vg.add([vi], w, "REPLACE")
+        except Exception:
+            continue
+    try:
+        mesh_obj.parent = arm_obj
+        mesh_obj.matrix_parent_inverse = arm_obj.matrix_world.inverted()
+    except Exception:
+        pass
+    try:
+        mod = mesh_obj.modifiers.new(name="Armature", type="ARMATURE")
+        mod.object = arm_obj
+    except Exception:
+        pass
+
+
+def _setup_materials(mesh_obj, filepath, options, search_dirs, custom_dir):
+    if options is None:
+        options = material_builder.MaterialOptions()
+    if search_dirs is None:
+        search_dirs = material_builder.collect_search_directories(filepath, custom_dir=custom_dir)
+    if getattr(mesh_obj.data, "uv_layers", None):
+        try:
+            mesh_obj.data.uv_layers[0].active = True
+            mesh_obj.data.uv_layers[0].active_render = True
+        except Exception:
+            pass
+    try:
+        material_builder.setup_material_for_object(mesh_obj, search_dirs, options)
+    except Exception as exc:
+        print(f"[UEViewer] Material setup failed for {mesh_obj.name}: {exc}")
+    return search_dirs
+
+
+def import_uemodel_file(
+    context,
+    filepath,
+    scale=0.01,
+    auto_setup_materials=True,
+    options=None,
+    search_dirs=None,
+    custom_dir=None,
+    flip_v=True,
+    coordinate_mode="ue_to_blender",
+):
+    """Import a UEFormat v10 .uemodel file into Blender and set up materials.
+
+    Returns (new_objs, mesh_objs, armature_obj) matching import_psk_with_external_addon.
+    """
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError("File not found: %s" % filepath)
+    model = ueformat_reader.read_uemodel(filepath)
+    lods = model.get("lods") or []
+    if not lods:
+        raise ValueError("UEModel contains no LODs: %s" % filepath)
+    lod = lods[0]
+    base_name = model.get("name") or os.path.splitext(os.path.basename(filepath))[0]
+    try:
+        scale = float(scale)
+    except (TypeError, ValueError):
+        scale = 0.01
+
+    created_objects = []
+    created_meshes = []
+    created_armatures = []
+    mesh_obj = None
+    arm_obj = None
+    try:
+        vertices = [
+            _convert_position(v, scale) for v in (lod.get("vertices") or [])
+        ]
+        indices = list(lod.get("indices") or [])
+        faces = []
+        for offset in range(0, len(indices) - 2, 3):
+            a, b, c = int(indices[offset]), int(indices[offset + 1]), int(indices[offset + 2])
+            if a < 0 or b < 0 or c < 0 or a >= len(vertices) or b >= len(vertices) or c >= len(vertices):
+                raise ValueError("UEModel contains an out-of-range triangle index")
+            if a == b or b == c or a == c:
+                continue
+            # Reverse Unreal's clockwise front-face order for Blender.
+            faces.append((a, c, b))
+
+        mesh = bpy.data.meshes.new(base_name + "_Mesh")
+        created_meshes.append(mesh)
+        mesh.from_pydata(vertices, [], faces)
+
+        # Material slots and face assignments.
+        sections = lod.get("materials") or []
+        face_material_indices = [0] * len(faces)
+        if sections:
+            for slot_index, section in enumerate(sections):
+                try:
+                    mat_name, mat_path, first_index, num_faces = section
+                except Exception:
+                    mat_name, mat_path, first_index, num_faces = ("MaterialSlot_%d" % slot_index, "", 0, 0)
+                mat_name = mat_name or ("MaterialSlot_%d" % slot_index)
+                mat = bpy.data.materials.get(mat_name)
+                if mat is None:
+                    mat = bpy.data.materials.new(mat_name)
+                try:
+                    mat["ueviewer_material_path"] = mat_path or ""
+                except Exception:
+                    pass
+                mesh.materials.append(mat)
+                start_face = max(0, int(first_index) // 3)
+                end_face = min(len(faces), start_face + max(0, int(num_faces)))
+                for face_index in range(start_face, end_face):
+                    face_material_indices[face_index] = slot_index
+        elif faces:
+            mat = bpy.data.materials.get(base_name + "_Material")
+            if mat is None:
+                mat = bpy.data.materials.new(base_name + "_Material")
+            mesh.materials.append(mat)
+        if faces:
+            try:
+                mesh.polygons.foreach_set("material_index", face_material_indices)
+            except Exception:
+                pass
+
+        try:
+            mesh.update()
+        except Exception:
+            pass
+        _apply_custom_normals(mesh, lod.get("normals"), scale)
+        _apply_uvs(mesh, lod.get("uv_sets"), flip_v=flip_v)
+        _apply_vertex_colors(mesh, lod.get("colors"))
+        try:
+            mesh.update()
+        except Exception:
+            pass
+
+        mesh_obj = bpy.data.objects.new(base_name, mesh)
+        created_objects.append(mesh_obj)
+        _link_object(context, mesh_obj)
+        try:
+            mesh_obj["ueviewer_uemodel_path"] = model.get("path") or ""
+            mesh_obj["ueviewer_source_file"] = filepath
+        except Exception:
+            pass
+
+        _apply_morph_targets(
+            mesh, mesh_obj, lod.get("morph_targets"), vertices, None, scale
+        )
+
+        skeleton = model.get("skeleton")
+        bone_names = []
+        if skeleton and (skeleton.get("bones") or []):
+            arm_obj, bone_names = _build_armature(context, skeleton, base_name, scale)
+            if arm_obj is not None:
+                created_objects.append(arm_obj)
+                created_armatures.append(arm_obj)
+
+        if arm_obj is not None:
+            _bind_weights(mesh_obj, arm_obj, skeleton, lod.get("weights") or [], bone_names)
+
+        new_objs = []
+        for obj in created_objects:
+            if obj not in new_objs:
+                new_objs.append(obj)
+        mesh_objs = [mesh_obj]
+
+        if auto_setup_materials:
+            _setup_materials(mesh_obj, filepath, options, search_dirs, custom_dir)
+
+        return new_objs, mesh_objs, arm_obj
+    except Exception:
+        # Clean up partially created datablocks before re-raising.
+        for obj in reversed(created_objects):
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        for arm in created_armatures:
+            try:
+                if arm.data is not None and arm.data.users == 0:
+                    bpy.data.armatures.remove(arm.data)
+            except Exception:
+                pass
+        for mesh in created_meshes:
+            try:
+                if mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)
+            except Exception:
+                pass
+        raise

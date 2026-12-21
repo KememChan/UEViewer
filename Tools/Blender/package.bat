@@ -11,7 +11,9 @@ set BLENDER_EXE=C:\Software\blender-4.2.23-windows-x64\blender.exe
 
 if exist "%BLENDER_EXE%" (
     "%BLENDER_EXE%" --command extension build --source-dir "io_import_scene_ueviewer" --output-dir "."
-    if exist "io_import_scene_ueviewer-1.3.0.zip" (
+    if exist "io_import_scene_ueviewer-1.4.0.zip" (
+        copy /y "io_import_scene_ueviewer-1.4.0.zip" "%ZIP_NAME%" >nul
+    ) else if exist "io_import_scene_ueviewer-1.3.0.zip" (
         copy /y "io_import_scene_ueviewer-1.3.0.zip" "%ZIP_NAME%" >nul
     ) else if exist "io_import_scene_ueviewer-1.2.0.zip" (
         copy /y "io_import_scene_ueviewer-1.2.0.zip" "%ZIP_NAME%" >nul

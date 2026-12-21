@@ -1,6 +1,6 @@
 # UEViewer (UModel) Blender Extension / Add-on
 
-An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX models (`.psk`, `.pskx`) and animations (`.psa`), delegating raw parsing to the community-standard [PSK/PSA Add-on (`io_scene_psk_psa`)](https://extensions.blender.org/add-ons/io-scene-psk-psa/) while **automatically setting up materials, textures, shaders, camera framing, and animation sequences to match the UEViewer (UModel) 3D model viewer**.
+An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX models (`.psk`, `.pskx`), UEFormat `.uemodel` models, and `.psa` animations. `.uemodel` files import natively (no external add-on needed); `.psk/.pskx` parsing delegates to the community-standard [PSK/PSA Add-on (`io_scene_psk_psa`)](https://extensions.blender.org/add-ons/io-scene-psk-psa/). The add-on **automatically resolves Silver Palace game materials, sets up textures, shaders, camera framing, and animation sequences to match the UEViewer (UModel) 3D model viewer**.
 
 ---
 
@@ -37,20 +37,23 @@ An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX
      - Automatically skips sequences already imported into Blender to prevent duplicate `.001` actions and wasted time.
    - Fully compatible with Blender 4.2 LTS and 5.x.
 
-5. **1-Click "Auto Load the Rest" Suite**:
-   - **Import Model (.psk / .pskx)**: Automatically loads the mesh, creates the armature, sets up materials/shaders, reconstructs normals, caches the import folder, loads sibling `.psa` animations, and frames the camera.
-   - **Import Entire Folder (PSK + PSA)**: Discovers all models and animation sequences across folders and subdirectories, links animations to their respective skeletons, and sets up materials across all meshes with `SMART` fast deduplication.
+5. **Silver Palace Material Replication & Native `.uemodel` Auto-Import**:
+   - **Resolved Game Specs**: Reads `.spmat.json` sidecars exported by UEViewer, with `.props.txt` parent-chain and `.mat` fallbacks. Resolves BaseMap, NormalMap, MRA/Skin Mask, Lighting Blend Mask, Anisotropy Mask, Wet Mask, Emissive Fire Mask, Glitter Mask/Texture, Drips/RainDrop, Hair Gradient/Mask/Crown/Jitter/Shadow, Face Line and Matcap roles plus game scalar/vector parameters.
+   - **Feature Node Graphs**: Builds PBR Base/Normal/MRA (BC5 Z reconstruction and DirectX green inversion), toon/fresnel tints, animated fire color ramps with distortion, wet/rain/drips modulation, hair/anisotropy and crown/shadow modulation, glitter sparkle, face line, matcap and eye/crystal/alpha handling. Exposes live tuning through the `UEViewer_SP_Tuning` node group and `SP_Time` driver.
+   - **Native UEFormat v10 Importer**: Imports `.uemodel` static/skeletal meshes, LOD0 geometry, skeleton/armature, vertex-group weights, multiple UV sets, vertex colors, morph targets (shape keys), materials, sibling parts, and `.psa` animations. No separate PSK add-on is required for `.uemodel`.
+   - **Silver Palace Model Operator**: `Import Silver Palace Model (.uemodel / .psk / .pskx)` in File > Import and the UEViewer N-Panel; also available through `Import Entire Folder` for mixed `.uemodel/.psk/.pskx/.psa` folders.
+   - **Known Limits**: World/foliage/effects/post-processing/outline passes are out of scope. Cooked game assets do not expose readable UE5 material graphs/HLSL, so shader behavior is reconstructed from real game parameters, texture roles and mask channels; UEViewer/Blender output is not claimed to be pixel-identical to the game's post-processed renderer. `.uemodel` uses UE-to-Blender axis rotation and UV V flip by default.
 
 ---
 
 ## Installation
 
 ### For Blender 4.2+ (Modern Extensions Platform)
-1. Run `package.bat` (Windows) or `bash package.sh` (Linux/macOS) in `Tools/Blender/` to generate `io_import_scene_ueviewer-1.2.0.zip`.
+1. Run `package.bat` (Windows) or `bash package.sh` (Linux/macOS) in `Tools/Blender/` to generate the 1.4.0 package (`io_import_scene_ueviewer-1.4.0.zip` or `ueviewer_blender_plugin.zip`).
 2. In Blender, navigate to **Edit > Preferences > Get Extensions** (or **Add-ons**).
 3. Click the drop-down menu in the top right corner and choose **Install from Disk...**.
-4. Select `io_import_scene_ueviewer-1.2.0.zip`.
-5. Ensure the community add-on **[io_scene_psk_psa](https://extensions.blender.org/add-ons/io-scene-psk-psa/)** is installed and enabled (UEViewer's N-Panel will guide you with a 1-click install link if missing).
+4. Select `io_import_scene_ueviewer-1.4.0.zip` (or the packaged `ueviewer_blender_plugin.zip`).
+5. `.uemodel` files work without extra dependencies. For `.psk/.pskx` files ensure the community add-on **[io_scene_psk_psa](https://extensions.blender.org/add-ons/io-scene-psk-psa/)** is installed and enabled (UEViewer's N-Panel will guide you with a 1-click install link if missing).
 
 ### Manual Installation
 Copy the directory `io_import_scene_ueviewer` into your Blender extensions or add-ons folder:
@@ -62,18 +65,18 @@ Copy the directory `io_import_scene_ueviewer` into your Blender extensions or ad
 ## Usage
 
 ### 1. 1-Click Model Import
-- Go to **File > Import > Unreal PSK/PSKX (UEViewer with Materials)** or use the **UEViewer** tab in the 3D Viewport sidebar (`N` key).
-- Select your `.psk` or `.pskx` file.
-- The model, skeleton, materials, textures, and sibling animations will load instantly.
+- Go to **File > Import > Silver Palace Model (UEViewer with Materials) (.uemodel, .psk, .pskx)** or use the **UEViewer** tab in the 3D Viewport sidebar (`N` key).
+- Select your `.uemodel`, `.psk`, or `.pskx` file. Enable **Auto Import Sibling Meshes** to load hair/face/weapon parts in the same folder; `.psa` animations are detected according to the animation mode.
+- The model, skeleton, materials, textures, and sibling animations will load instantly. Legacy **File > Import > Unreal PSK/PSKX (UEViewer with Materials)** remains available for PSK-only workflows.
 
 ### 2. ⚡ Auto-Detect Folder Animations
 - Select any imported model or armature in the 3D viewport.
 - Click **⚡ Auto-Detect Folder Animations** in the UEViewer N-Panel.
 - All animations in the model's export folder and subdirectories will be detected and loaded in <1–2 seconds!
 
-### 3. Import Entire Folder (PSK + PSA)
-- In the UEViewer N-Panel, click **Import Entire Folder (PSK + PSA)...**.
-- Select the folder containing exported UModel assets. All meshes (including in subfolders), textures, materials, and `.psa` animation sequences will be imported and wired automatically using fast deduplication.
+### 3. Import Entire Folder (Models + PSA)
+- In the UEViewer N-Panel, click **Import Entire Folder (Models + PSA)...**.
+- Select the folder containing exported UModel assets. All `.uemodel`, `.psk/.pskx` meshes (including in subfolders), textures, materials, and `.psa` animation sequences will be imported and wired automatically using fast deduplication. `.uemodel`-only folders do not require the external PSK add-on.
 
 ### 4. Import Animation (.psa)
 - In the 3D Viewport or **File > Import > Unreal PSA Animation (UEViewer)**, select your `.psa` file(s) or folder.

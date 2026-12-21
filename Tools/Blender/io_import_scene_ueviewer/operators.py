@@ -608,6 +608,48 @@ def import_psk_with_external_addon(
     return new_objs, mesh_objs, armature_obj
 
 
+def import_model_file(
+    filepath,
+    context,
+    scale=0.01,
+    auto_setup_materials=True,
+    options=None,
+    custom_dir=None,
+    search_dirs=None,
+):
+    """Dispatches .uemodel to the native UEFormat importer and PSK/PSKX to the external add-on."""
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext == ".uemodel":
+        try:
+            from . import ueformat_import
+        except ImportError:
+            import ueformat_import
+        return ueformat_import.import_uemodel_file(
+            context,
+            filepath,
+            scale=scale,
+            auto_setup_materials=auto_setup_materials,
+            options=options,
+            search_dirs=search_dirs,
+            custom_dir=custom_dir,
+        )
+    if ext in (".psk", ".pskx"):
+        if not ensure_psk_importer_enabled():
+            raise RuntimeError(
+                "Unreal PSK/PSA add-on is required for .psk/.pskx files. Install/enable io_scene_psk_psa."
+            )
+        return import_psk_with_external_addon(
+            filepath,
+            context,
+            scale=scale,
+            auto_setup_materials=auto_setup_materials,
+            options=options,
+            custom_dir=custom_dir,
+            search_dirs=search_dirs,
+        )
+    raise ValueError(f"Unsupported model format: {filepath}")
+
+
 def find_target_armature(context, preferred_name=None):
     """
     Finds the most suitable Armature object from active object, selection, or scene.
@@ -1102,6 +1144,211 @@ class UEVIEWER_OT_import_psk(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
+    """Import a Silver Palace character model (.uemodel, .psk, .pskx) with automatic game materials, textures, sibling parts and animations"""
+    bl_idname = "import_scene.ueviewer_silverpalace"
+    bl_label = "Import Silver Palace Model (UEViewer)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".uemodel;.psk;.pskx"
+    filter_glob: StringProperty(default="*.uemodel;*.psk;*.pskx", options={"HIDDEN"})
+
+    mesh_scale: FloatProperty(
+        name="Scale",
+        description="Scale factor applied to imported geometry (0.01 = Unreal cm to meters)",
+        default=0.01,
+        min=0.001,
+        max=1000.0,
+    )
+    auto_setup_materials: BoolProperty(
+        name="Auto Setup Game Materials",
+        description="Resolve .spmat.json / .props.txt / .mat materials and build Silver Palace material node graphs",
+        default=True,
+    )
+    import_sibling_meshes: BoolProperty(
+        name="Auto Import Sibling Meshes",
+        description="Also import other .uemodel/.psk/.pskx parts in the same folder (hair, face, weapons, gear)",
+        default=False,
+    )
+    auto_frame_view: BoolProperty(
+        name="Auto Frame Viewport",
+        description="Automatically center and frame the 3D viewport on the imported model",
+        default=True,
+    )
+    animation_mode: EnumProperty(
+        name="Animation Import",
+        description="How animations (.psa) should be loaded during import",
+        items=[
+            ("NONE", "None (Fastest - Model Only)", "Skip PSA animations for blazing-fast, lightweight model import"),
+            ("SMART", "Smart / Fast (Deduplicated)", "Auto-detect and import unique sequences, prioritizing individual PSA clips and skipping redundant dumps"),
+            ("FIRST", "First Sequence Only", "Import only the first animation sequence (e.g. idle/reference pose)"),
+            ("LIMIT", "Limit Sequence Count", "Import up to a maximum number of animation sequences"),
+            ("ALL", "All Sequences (Heavy)", "Import every single animation sequence found in the PSA file"),
+        ],
+        default="SMART",
+    )
+    max_animations: IntProperty(
+        name="Max Animations",
+        description="Maximum number of animation sequences to import when in Limit mode",
+        default=5,
+        min=1,
+        max=500,
+    )
+    invert_normal_y: BoolProperty(
+        name="Invert Normal Y (DirectX)",
+        description="Inverts Green channel of normal maps to convert DirectX to OpenGL / Blender tangent space",
+        default=True,
+    )
+    reconstruct_normal_z: BoolProperty(
+        name="Reconstruct Normal Z (BC5)",
+        description="Reconstructs Z normal component from X and Y for 2-channel BC5 / RG Unreal normal maps",
+        default=True,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        box = layout.box()
+        box.label(text="Silver Palace Model Options:", icon="SETTINGS")
+        box.prop(self, "mesh_scale")
+        box.prop(self, "auto_setup_materials")
+        box.prop(self, "import_sibling_meshes")
+        box.label(text=".uemodel imports natively; .psk/.pskx use io_scene_psk_psa", icon="INFO")
+
+        box = layout.box()
+        box.label(text="Animations (.psa):", icon="ACTION")
+        box.prop(self, "animation_mode")
+        if self.animation_mode == "LIMIT":
+            box.prop(self, "max_animations")
+
+        box = layout.box()
+        box.label(text="Normal Maps:", icon="SHADING_RENDERED")
+        box.prop(self, "invert_normal_y")
+        box.prop(self, "reconstruct_normal_z")
+
+        box = layout.box()
+        box.label(text="Viewport Options:", icon="VIEW3D")
+        box.prop(self, "auto_frame_view")
+
+    def invoke(self, context, event):
+        props = getattr(context.scene, "ueviewer_props", None)
+        if props:
+            self.auto_setup_materials = props.auto_setup_materials
+            self.animation_mode = getattr(props, "animation_import_mode", "SMART")
+            self.max_animations = getattr(props, "max_animations", 5)
+            self.auto_frame_view = props.auto_frame_view
+            self.import_sibling_meshes = props.import_sibling_meshes
+            self.mesh_scale = getattr(props, "mesh_scale", 0.01) or 0.01
+            self.invert_normal_y = props.invert_normal_y
+            self.reconstruct_normal_z = getattr(props, "reconstruct_normal_z", True)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        filepath = self.filepath
+        if not os.path.isfile(filepath):
+            self.report({"ERROR"}, f"File not found: {filepath}")
+            return {"CANCELLED"}
+
+        props = getattr(context.scene, "ueviewer_props", None)
+        opts = material_builder.MaterialOptions()
+        opts.invert_normal_y = self.invert_normal_y
+        opts.reconstruct_normal_z = self.reconstruct_normal_z
+        opts.workflow = getattr(props, "workflow", "AUTO") if props else "AUTO"
+        if props:
+            opts.blend_method = props.blend_method
+            opts.emissive_multiplier = props.emissive_mult
+            opts.specular_scale = props.specular_scale
+            opts.roughness_offset = props.roughness_offset
+
+        custom_dir = props.texture_dir if (props and props.texture_dir) else None
+        folder = os.path.dirname(filepath)
+        try:
+            material_builder.clear_caches()
+            try:
+                from . import sp_material_spec
+            except ImportError:
+                import sp_material_spec
+            if hasattr(sp_material_spec, "clear_caches"):
+                sp_material_spec.clear_caches()
+        except Exception:
+            pass
+        search_dirs = material_builder.collect_search_directories(filepath, custom_dir=custom_dir)
+
+        try:
+            imported_objs, mesh_objs, arm_obj = import_model_file(
+                filepath,
+                context,
+                scale=self.mesh_scale,
+                auto_setup_materials=self.auto_setup_materials,
+                options=opts,
+                custom_dir=custom_dir,
+                search_dirs=search_dirs,
+            )
+        except Exception as e:
+            self.report({"ERROR"}, f"Failed to import {os.path.basename(filepath)}: {e}")
+            return {"CANCELLED"}
+
+        if props:
+            props.last_imported_folder = folder
+        if arm_obj:
+            arm_obj["ueviewer_folder"] = folder
+
+        if self.import_sibling_meshes:
+            cur_norm = os.path.normpath(filepath).lower()
+            try:
+                for fname in sorted(os.listdir(folder)):
+                    if not fname.lower().endswith((".uemodel", ".psk", ".pskx")):
+                        continue
+                    full_p = os.path.join(folder, fname)
+                    if os.path.normpath(full_p).lower() == cur_norm:
+                        continue
+                    try:
+                        sib_objs, _, _ = import_model_file(
+                            full_p,
+                            context,
+                            scale=self.mesh_scale,
+                            auto_setup_materials=self.auto_setup_materials,
+                            options=opts,
+                            custom_dir=custom_dir,
+                            search_dirs=search_dirs,
+                        )
+                        imported_objs.extend(sib_objs)
+                    except Exception as ex:
+                        print(f"[UEViewer] Sibling model import failed for {fname}: {ex}")
+            except Exception as ex:
+                print(f"[UEViewer] Failed to scan sibling models in {folder}: {ex}")
+
+        total_actions = 0
+        if self.animation_mode != "NONE" and arm_obj:
+            psa_files = scan_folder_for_psa(folder, recursive=True)
+            if psa_files:
+                try:
+                    act_cnt, _ = import_psa_files_optimized(
+                        psa_files,
+                        arm_obj,
+                        context,
+                        skip_existing=True,
+                        smart_filter=(self.animation_mode == "SMART"),
+                        animation_mode=self.animation_mode if self.animation_mode in ("FIRST", "LIMIT") else "ALL",
+                        max_animations=self.max_animations if self.animation_mode == "LIMIT" else None,
+                    )
+                    total_actions += act_cnt
+                except Exception as ex:
+                    print(f"[UEViewer] Fast PSA import failed: {ex}")
+
+        if self.auto_frame_view and imported_objs:
+            frame_viewport_on_objects(context, imported_objs)
+
+        material_builder.clear_caches()
+        mesh_name = os.path.splitext(os.path.basename(filepath))[0]
+        msg = f"Imported Silver Palace model {mesh_name}"
+        if total_actions > 0:
+            msg += f" and {total_actions} animation(s)"
+        msg += "."
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
 class UEVIEWER_OT_import_psa(bpy.types.Operator, ImportHelper):
     """Import Unreal PSA animation sequences onto selected or active Armature via io_scene_psk_psa"""
     bl_idname = "import_scene.ueviewer_psa"
@@ -1336,7 +1583,7 @@ class UEVIEWER_OT_auto_detect_anims(bpy.types.Operator):
 class UEVIEWER_OT_import_folder(bpy.types.Operator):
     """Import all .psk/.pskx files and .psa animations in a folder via io_scene_psk_psa with auto materials and lighting"""
     bl_idname = "ueviewer.import_folder"
-    bl_label = "Import Entire Folder (PSK + PSA)"
+    bl_label = "Import Entire Folder (Models + PSA)"
     bl_options = {"REGISTER", "UNDO"}
 
     directory: StringProperty(subtype="DIR_PATH")
@@ -1397,10 +1644,6 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
         box.prop(self, "auto_frame_view")
 
     def invoke(self, context, event):
-        if not ensure_psk_importer_enabled():
-            bpy.ops.ueviewer.missing_psk_dialog("INVOKE_DEFAULT")
-            return {"CANCELLED"}
-
         props = getattr(context.scene, "ueviewer_props", None)
         if props:
             self.mesh_scale = props.mesh_scale
@@ -1416,14 +1659,6 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
         import time
         t_start = time.time()
         material_builder.clear_caches()
-
-        if not ensure_psk_importer_enabled():
-            self.report(
-                {"ERROR"},
-                "Unreal PSK/PSA add-on is required! Please install it from https://extensions.blender.org/add-ons/io-scene-psk-psa/ or enable it in Preferences."
-            )
-            bpy.ops.ueviewer.missing_psk_dialog("INVOKE_DEFAULT")
-            return {"CANCELLED"}
 
         folder = self.directory
         if not folder and self.filepath:
@@ -1450,13 +1685,21 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
                 continue
             for fname in sorted(files):
                 low = fname.lower()
-                if low.endswith((".psk", ".pskx")):
+                if low.endswith((".uemodel", ".psk", ".pskx")):
                     psk_files.append(os.path.join(root, fname))
                 elif low.endswith(".psa"):
                     psa_files.append(os.path.join(root, fname))
 
         if not psk_files and not psa_files:
-            self.report({"WARNING"}, f"No .psk, .pskx, or .psa files found in {folder} or its subdirectories.")
+            self.report({"WARNING"}, f"No .uemodel, .psk, .pskx, or .psa files found in {folder} or its subdirectories.")
+            return {"CANCELLED"}
+
+        if any(f.lower().endswith((".psk", ".pskx")) for f in psk_files) and not ensure_psk_importer_enabled():
+            self.report(
+                {"ERROR"},
+                "Unreal PSK/PSA add-on is required for .psk/.pskx files! Install io_scene_psk_psa or import only .uemodel files."
+            )
+            bpy.ops.ueviewer.missing_psk_dialog("INVOKE_DEFAULT")
             return {"CANCELLED"}
 
         # Sort PSA files: individual clips first, composite dumps last
@@ -1497,7 +1740,7 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
 
         for fpath in psk_files:
             try:
-                new_objs, mesh_objs, arm_obj = import_psk_with_external_addon(
+                new_objs, mesh_objs, arm_obj = import_model_file(
                     fpath,
                     context,
                     scale=scale,
