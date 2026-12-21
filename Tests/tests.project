@@ -15,6 +15,7 @@ sources(TEST_MAIN) = {
 	ThreadProbe.cpp
 	UEFormatWriterTests.cpp
 	UEModelTests.cpp
+	CombinedExportTests.cpp
 }
 # MSVC needs /EHs- for the engine's __try guards; GCC keeps exceptions enabled.
 CPP_EXCEPT = 0
@@ -30,6 +31,7 @@ sources(MAIN) = {
 	$R/Core/Core.cpp
 	$R/Core/CoreWin32.cpp
 	$R/Exporters/ExportUEModel.cpp
+	$R/Exporters/ExportCombined.cpp
 	$R/Core/PathUtils.cpp
 	$R/Core/UEFormatWriter.cpp
 	$R/Core/Math3D.cpp

@@ -1752,6 +1752,8 @@ int main()
 	TestUEFormatWriter();
 	printf("[uemodel builder]\n");
 	TestUEModelBuilder();
+	printf("[combined export]\n");
+	TestCombinedExport();
 
 	printf("%d checks, %d failure(s)\n", G_Checks, G_Failures);
 	return G_Failures ? 1 : 0;
