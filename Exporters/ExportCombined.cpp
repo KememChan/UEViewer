@@ -336,6 +336,14 @@ static const CBaseMeshLod* GetPartLod(const FCombinedPart& Part, int Lod)
 	return NULL;
 }
 
+static void CopyCommonVertex(CMeshVertex& Dst, const CMeshVertex& Src)
+{
+	Dst.Position = Src.Position;
+	Dst.Normal = Src.Normal;
+	Dst.Tangent = Src.Tangent;
+	Dst.UV = Src.UV;
+}
+
 } // namespace
 
 bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombinedScenePart>& Extras, bool bExportLods, CSkeletalMesh& Out, FString* OutError)
@@ -717,5 +725,197 @@ bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombined
 		}
 	}
 
+	return true;
+}
+
+bool BuildCombinedStaticMesh(const CStaticMesh& Base, const TArray<FCombinedScenePart>& Extras, bool bExportLods, CStaticMesh& Out, FString* OutError)
+{
+	if (OutError) *OutError = "";
+	if (Base.Lods.Num() == 0)
+	{
+		SetError(OutError, "combined static export: base mesh has no LODs");
+		return false;
+	}
+
+	struct FStaticPart
+	{
+		const CStaticMesh* Stat;
+		const CSkeletalMesh* Skel;
+	};
+
+	TArray<FStaticPart> Parts;
+	FStaticPart BasePart;
+	BasePart.Stat = &Base;
+	BasePart.Skel = NULL;
+	Parts.Add(BasePart);
+	int MaxLod = bExportLods ? Base.Lods.Num() : 1;
+	for (int i = 0; i < Extras.Num(); i++)
+	{
+		const FCombinedScenePart& Extra = Extras[i];
+		if (!Extra.Skel && !Extra.Stat)
+		{
+			SetError(OutError, "combined static export: invalid empty part");
+			return false;
+		}
+		int NumLods = 0;
+		if (Extra.Stat)
+		{
+			NumLods = Extra.Stat->Lods.Num();
+		}
+		else if (Extra.Skel)
+		{
+			NumLods = Extra.Skel->Lods.Num();
+		}
+		if (NumLods == 0)
+		{
+			appPrintf("WARNING: combined static export: skipping empty part %s\n", Extra.Stat ? GetMeshLabel(Extra.Stat) : GetMeshLabel(Extra.Skel));
+			continue;
+		}
+		FStaticPart Part;
+		Part.Stat = Extra.Stat;
+		Part.Skel = Extra.Skel;
+		Parts.Add(Part);
+		if (bExportLods && NumLods > MaxLod) MaxLod = NumLods;
+	}
+
+	auto GetStaticLod = [&Parts](int PartIndex, int Lod) -> const CBaseMeshLod*
+	{
+		if (PartIndex < 0 || PartIndex >= Parts.Num()) return NULL;
+		const FStaticPart& Part = Parts[PartIndex];
+		if (Part.Stat) return Part.Stat->Lods.IsValidIndex(Lod) ? &Part.Stat->Lods[Lod] : NULL;
+		if (Part.Skel) return Part.Skel->Lods.IsValidIndex(Lod) ? &Part.Skel->Lods[Lod] : NULL;
+		return NULL;
+	};
+
+	TArray<UUnrealMaterial*> Materials;
+	for (int lod = 0; lod < MaxLod; lod++)
+	{
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const CBaseMeshLod* Lod = GetStaticLod(p, lod);
+			if (!Lod) continue;
+			for (int s = 0; s < Lod->Sections.Num(); s++)
+				AddMaterialSlot(Materials, Lod->Sections[s].Material);
+		}
+	}
+
+	Out.OriginalMesh = Base.OriginalMesh;
+	for (int lod = 0; lod < MaxLod; lod++)
+	{
+		int TotalVerts = 0;
+		int MaxTexCoords = 1;
+		bool bAnyColors = false;
+		bool bAnyPart = false;
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const CBaseMeshLod* Lod = GetStaticLod(p, lod);
+			if (!Lod || Lod->NumVerts <= 0) continue;
+			bAnyPart = true;
+			TotalVerts += Lod->NumVerts;
+			if (Lod->NumTexCoords > MaxTexCoords) MaxTexCoords = Lod->NumTexCoords;
+			if (Lod->VertexColors) bAnyColors = true;
+		}
+		if (!bAnyPart || TotalVerts <= 0) continue;
+
+		CStaticMeshLod* OutLod = new (Out.Lods) CStaticMeshLod;
+		OutLod->NumTexCoords = MaxTexCoords;
+		const CBaseMeshLod* BaseLod = Base.Lods.IsValidIndex(lod) ? &Base.Lods[lod] : &Base.Lods[0];
+		OutLod->HasNormals = BaseLod->HasNormals;
+		OutLod->HasTangents = BaseLod->HasTangents;
+		OutLod->AllocateVerts(TotalVerts);
+		for (int uv = 0; uv < MaxTexCoords - 1; uv++)
+		{
+			if (OutLod->ExtraUV[uv])
+				memset(OutLod->ExtraUV[uv], 0, sizeof(CMeshUVFloat) * TotalVerts);
+		}
+		if (bAnyColors)
+		{
+			OutLod->AllocateVertexColorBuffer();
+			for (int i = 0; i < TotalVerts; i++)
+				OutLod->VertexColors[i] = FColor(255, 255, 255, 255);
+		}
+
+		int VertexOffset = 0;
+		TArray<int> PartOffsets;
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const FStaticPart& Part = Parts[p];
+			const CBaseMeshLod* PartLod = GetStaticLod(p, lod);
+			PartOffsets.Add(VertexOffset);
+			if (!PartLod || PartLod->NumVerts <= 0) continue;
+			const CStaticMeshLod* StatLod = Part.Stat ? (Part.Stat->Lods.IsValidIndex(lod) ? &Part.Stat->Lods[lod] : NULL) : NULL;
+			const CSkelMeshLod* SkelLod = Part.Skel ? (Part.Skel->Lods.IsValidIndex(lod) ? &Part.Skel->Lods[lod] : NULL) : NULL;
+			for (int i = 0; i < PartLod->NumVerts; i++)
+			{
+				const CMeshVertex* SV = NULL;
+				if (StatLod) SV = static_cast<const CMeshVertex*>(&StatLod->Verts[i]);
+				else SV = static_cast<const CMeshVertex*>(&SkelLod->Verts[i]);
+				CStaticMeshVertex& DV = OutLod->Verts[VertexOffset + i];
+				CopyCommonVertex(DV, *SV);
+				for (int uv = 1; uv < MaxTexCoords; uv++)
+				{
+					if (uv < PartLod->NumTexCoords && PartLod->ExtraUV[uv - 1])
+						OutLod->ExtraUV[uv - 1][VertexOffset + i] = PartLod->ExtraUV[uv - 1][i];
+				}
+				if (OutLod->VertexColors && PartLod->VertexColors)
+					OutLod->VertexColors[VertexOffset + i] = PartLod->VertexColors[i];
+			}
+			VertexOffset += PartLod->NumVerts;
+		}
+
+		TArray<FSlotFaces> SlotFaces;
+		SlotFaces.AddDefaulted(Materials.Num());
+		for (int p = 0; p < Parts.Num(); p++)
+		{
+			const CBaseMeshLod* PartLod = GetStaticLod(p, lod);
+			if (!PartLod || PartLod->NumVerts <= 0) continue;
+			int Offset = PartOffsets[p];
+			CIndexBuffer::IndexAccessor_t SrcAccessor = PartLod->Indices.GetAccessor();
+			for (int s = 0; s < PartLod->Sections.Num(); s++)
+			{
+				const CMeshSection& Sec = PartLod->Sections[s];
+				int Slot = FindMaterialSlot(Materials, Sec.Material);
+				if (Slot < 0) continue;
+				if (Sec.NumFaces < 0 || Sec.FirstIndex < 0 || Sec.FirstIndex + Sec.NumFaces * 3 > PartLod->Indices.Num())
+				{
+					SetError(OutError, "combined static export: invalid section in %s", Parts[p].Stat ? GetMeshLabel(Parts[p].Stat) : GetMeshLabel(Parts[p].Skel));
+					return false;
+				}
+				for (int f = 0; f < Sec.NumFaces * 3; f++)
+				{
+					int SrcIndex = SrcAccessor(Sec.FirstIndex + f);
+					if (SrcIndex < 0 || SrcIndex >= PartLod->NumVerts)
+					{
+						SetError(OutError, "combined static export: vertex index out of range in %s", Parts[p].Stat ? GetMeshLabel(Parts[p].Stat) : GetMeshLabel(Parts[p].Skel));
+						return false;
+					}
+					SlotFaces[Slot].Indices.Add((uint32)(SrcIndex + Offset));
+				}
+			}
+		}
+		bool bUse32 = TotalVerts > 65535;
+		int OutputIndexCount = 0;
+		for (int slot = 0; slot < Materials.Num(); slot++)
+		{
+			const TArray<uint32>& Faces = SlotFaces[slot].Indices;
+			if (Faces.Num() == 0) continue;
+			CMeshSection* Sec = new (OutLod->Sections) CMeshSection;
+			Sec->Material = Materials[slot];
+			Sec->FirstIndex = OutputIndexCount;
+			Sec->NumFaces = Faces.Num() / 3;
+			for (int i = 0; i < Faces.Num(); i++)
+			{
+				if (bUse32) OutLod->Indices.Indices32.Add(Faces[i]);
+				else OutLod->Indices.Indices16.Add((uint16)Faces[i]);
+			}
+			OutputIndexCount += Faces.Num();
+		}
+	}
+
+	if (Out.Lods.Num() == 0)
+	{
+		SetError(OutError, "combined static export: combined mesh has no vertices");
+		return false;
+	}
 	return true;
 }

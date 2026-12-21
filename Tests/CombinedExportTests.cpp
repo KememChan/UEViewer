@@ -548,6 +548,145 @@ static void TestCombinedErrors()
 	CHECK(!Err3.IsEmpty());
 }
 
+
+static void BuildStaticBase(CStaticMesh& Mesh, UUnrealMaterial* Material)
+{
+	CStaticMeshLod* Lod = new (Mesh.Lods) CStaticMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackCommonVertex(Lod->Verts[0], V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackCommonVertex(Lod->Verts[1], V3(1, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackCommonVertex(Lod->Verts[2], V3(0, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].UV.U = 0; Lod->Verts[0].UV.V = 0;
+	Lod->Verts[1].UV.U = 1; Lod->Verts[1].UV.V = 0;
+	Lod->Verts[2].UV.U = 0; Lod->Verts[2].UV.V = 1;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildStaticExtra(CStaticMesh& Mesh, UUnrealMaterial* Material)
+{
+	CStaticMeshLod* Lod = new (Mesh.Lods) CStaticMeshLod;
+	Lod->NumTexCoords = 2;
+	Lod->AllocateVerts(3);
+	PackCommonVertex(Lod->Verts[0], V3(2, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackCommonVertex(Lod->Verts[1], V3(3, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackCommonVertex(Lod->Verts[2], V3(2, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].UV.U = 0.1f; Lod->Verts[0].UV.V = 0.2f;
+	Lod->Verts[1].UV.U = 0.3f; Lod->Verts[1].UV.V = 0.4f;
+	Lod->Verts[2].UV.U = 0.5f; Lod->Verts[2].UV.V = 0.6f;
+	Lod->ExtraUV[0][0].U = 0.7f; Lod->ExtraUV[0][0].V = 0.8f;
+	Lod->ExtraUV[0][1].U = 0.9f; Lod->ExtraUV[0][1].V = 1.0f;
+	Lod->ExtraUV[0][2].U = 1.1f; Lod->ExtraUV[0][2].V = 1.2f;
+	Lod->AllocateVertexColorBuffer();
+	Lod->VertexColors[0] = FColor(1, 2, 3, 4);
+	Lod->VertexColors[1] = FColor(5, 6, 7, 8);
+	Lod->VertexColors[2] = FColor(9, 10, 11, 12);
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void BuildSkeletalExtraForStatic(CStaticMesh& Unused, CSkeletalMesh& Mesh, UUnrealMaterial* Material)
+{
+	Mesh.Anim = NULL;
+	CSkelMeshLod* Lod = new (Mesh.Lods) CSkelMeshLod;
+	Lod->NumTexCoords = 1;
+	Lod->AllocateVerts(3);
+	PackVertex(Lod->Verts[0], V3(4, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[1], V3(5, 0, 0), V3(0, 0, 1), V3(1, 0, 0));
+	PackVertex(Lod->Verts[2], V3(4, 1, 0), V3(0, 0, 1), V3(1, 0, 0));
+	Lod->Verts[0].UV.U = 0.2f; Lod->Verts[0].UV.V = 0.3f;
+	Lod->Verts[1].UV.U = 0.4f; Lod->Verts[1].UV.V = 0.5f;
+	Lod->Verts[2].UV.U = 0.6f; Lod->Verts[2].UV.V = 0.7f;
+	Lod->Verts[0].Bone[0] = 0; Lod->Verts[0].PackedWeights = 255;
+	Lod->Verts[1].Bone[0] = 0; Lod->Verts[1].PackedWeights = 255;
+	Lod->Verts[2].Bone[0] = 0; Lod->Verts[2].PackedWeights = 255;
+	Lod->Indices.Indices16.Add(0); Lod->Indices.Indices16.Add(1); Lod->Indices.Indices16.Add(2);
+	CMeshSection* Sec = new (Lod->Sections) CMeshSection;
+	Sec->Material = Material;
+	Sec->FirstIndex = 0;
+	Sec->NumFaces = 1;
+}
+
+static void TestCombinedStatic()
+{
+	CStaticMesh Base(NULL);
+	BuildStaticBase(Base, (UUnrealMaterial*)0x100);
+	CStaticMesh ExtraStatic(NULL);
+	BuildStaticExtra(ExtraStatic, (UUnrealMaterial*)0x200);
+	CSkeletalMesh ExtraSkel(NULL);
+	BuildSkeletalExtraForStatic(ExtraStatic, ExtraSkel, (UUnrealMaterial*)0x100);
+
+	TArray<FCombinedScenePart> Extras;
+	{
+		FCombinedScenePart P;
+		P.Stat = &ExtraStatic;
+		Extras.Add(P);
+	}
+	{
+		FCombinedScenePart P;
+		P.Skel = &ExtraSkel;
+		Extras.Add(P);
+	}
+	CStaticMesh Out(NULL);
+	FString Err;
+	CHECK(BuildCombinedStaticMesh(Base, Extras, false, Out, &Err));
+	CHECK(Err.IsEmpty());
+	CHECK_INT(Out.Lods.Num(), 1);
+	const CStaticMeshLod& L = Out.Lods[0];
+	CHECK_INT(L.NumVerts, 9);
+	CHECK_INT(L.NumTexCoords, 2);
+	CHECK_INT(L.Sections.Num(), 2);
+	CHECK(L.Sections[0].Material == (UUnrealMaterial*)0x100);
+	CHECK(L.Sections[1].Material == (UUnrealMaterial*)0x200);
+	CHECK_INT(L.Sections[0].FirstIndex, 0); CHECK_INT(L.Sections[0].NumFaces, 2);
+	CHECK_INT(L.Sections[1].FirstIndex, 6); CHECK_INT(L.Sections[1].NumFaces, 1);
+	CIndexBuffer::IndexAccessor_t Accessor = L.Indices.GetAccessor();
+	CHECK_INT(L.Indices.Num(), 9);
+	const int Expect[9] = {0, 1, 2, 6, 7, 8, 3, 4, 5};
+	for (int i = 0; i < 9; i++) CHECK_INT(Accessor(i), Expect[i]);
+	CHECK(L.ExtraUV[0] != NULL);
+	CHECK(L.ExtraUV[0][0].U == 0.0f && L.ExtraUV[0][0].V == 0.0f);
+	CHECK(L.VertexColors != NULL);
+	CHECK_INT(L.VertexColors[0].R, 255); CHECK_INT(L.VertexColors[0].A, 255);
+	CHECK_INT(L.VertexColors[3].R, 1); CHECK_INT(L.VertexColors[3].A, 4);
+	CHECK_INT(L.VertexColors[6].R, 255);
+
+	// UEModel writer dereferences non-null material names; verify bytes with
+	// a NULL-material combined mesh (the builder behavior above already used
+	// distinct material pointers).
+	CStaticMesh BaseNull(NULL);
+	BuildStaticBase(BaseNull, NULL);
+	CStaticMesh ExtraStaticNull(NULL);
+	BuildStaticExtra(ExtraStaticNull, NULL);
+	CSkeletalMesh ExtraSkelNull(NULL);
+	BuildSkeletalExtraForStatic(ExtraStaticNull, ExtraSkelNull, NULL);
+	TArray<FCombinedScenePart> ExtrasNull;
+	{
+		FCombinedScenePart P;
+		P.Stat = &ExtraStaticNull;
+		ExtrasNull.Add(P);
+	}
+	{
+		FCombinedScenePart P;
+		P.Skel = &ExtraSkelNull;
+		ExtrasNull.Add(P);
+	}
+	CStaticMesh OutNull(NULL);
+	FString ErrNull;
+	CHECK(BuildCombinedStaticMesh(BaseNull, ExtrasNull, false, OutNull, &ErrNull));
+	CHECK(ErrNull.IsEmpty());
+	TArray<byte> UEModel;
+	CHECK(BuildStaticMeshUEModelData("CombinedStatic", "/Game/Test/CombinedStatic", &OutNull, false, UEModel));
+	CHECK(UEModel.Num() > 8 && memcmp(UEModel.GetData(), "UEFORMAT", 8) == 0);
+}
+
 void TestCombinedExport()
 {
 	TestCombinedSharedSkeleton();
@@ -556,5 +695,7 @@ void TestCombinedExport()
 	TestCombinedRigidAndIncompatible();
 	TestCombinedLodsAndIndexSize();
 	TestCombinedErrors();
+	TestCombinedStatic();
 }
+
 

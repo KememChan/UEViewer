@@ -28,4 +28,8 @@ struct FCombinedScenePart
 // Returns false and sets *OutError when building fails.
 bool BuildCombinedSkeletalMesh(const CSkeletalMesh& Base, const TArray<FCombinedScenePart>& Extras, bool bExportLods, CSkeletalMesh& Out, FString* OutError = NULL);
 
+// Build a single static mesh from Base plus Extras. Out must be constructed
+// fresh by the caller (for example CStaticMesh Out(Base.OriginalMesh)).
+bool BuildCombinedStaticMesh(const CStaticMesh& Base, const TArray<FCombinedScenePart>& Extras, bool bExportLods, CStaticMesh& Out, FString* OutError = NULL);
+
 #endif // __EXPORT_COMBINED_H__
