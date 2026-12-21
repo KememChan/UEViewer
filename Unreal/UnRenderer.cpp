@@ -6,6 +6,7 @@
 
 #include "UnrealMaterial/UnMaterial2.h"
 #include "UnrealMaterial/UnMaterial3.h"
+#include "UnrealMaterial/SilverPalaceMaterial.h"
 
 #if RENDERING
 
@@ -2167,6 +2168,7 @@ void UMaterial3::GetParams(CMaterialParams &Params) const
 		}
 	}
 #endif // UNREA:4
+	Params.SP = SPResolveMaterial(this);
 
 	unguard;
 }
@@ -2638,6 +2640,7 @@ void UMaterialInstanceConstant::GetParams(CMaterialParams &Params) const
 	if (!Params.Diffuse && TextureParameterValues.Num() == 1)
 		Params.Diffuse = TextureParameterValues[0].ParameterValue;
 
+	Params.SP = SPResolveMaterial(this);
 	unguard;
 }
 

@@ -16,6 +16,7 @@ sources(TEST_MAIN) = {
 	UEFormatWriterTests.cpp
 	UEModelTests.cpp
 	CombinedExportTests.cpp
+	SilverPalaceMaterialTests.cpp
 }
 # MSVC needs /EHs- for the engine's __try guards; GCC keeps exceptions enabled.
 CPP_EXCEPT = 0
@@ -32,6 +33,8 @@ sources(MAIN) = {
 	$R/Core/CoreWin32.cpp
 	$R/Exporters/ExportUEModel.cpp
 	$R/Exporters/ExportCombined.cpp
+	$R/Unreal/UnrealMaterial/SilverPalaceMaterialSpec.cpp
+	$R/Unreal/UnrealMaterial/SilverPalaceMaterial.cpp
 	$R/Core/PathUtils.cpp
 	$R/Core/UEFormatWriter.cpp
 	$R/Core/Math3D.cpp

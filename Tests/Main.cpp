@@ -1754,6 +1754,8 @@ int main()
 	TestUEModelBuilder();
 	printf("[combined export]\n");
 	TestCombinedExport();
+	printf("[silver palace material]\n");
+	TestSilverPalaceMaterial();
 
 	printf("%d checks, %d failure(s)\n", G_Checks, G_Failures);
 	return G_Failures ? 1 : 0;

@@ -4,6 +4,7 @@
 #include "UnObject.h"
 #include "UnPackage.h"
 #include "Parallel.h"
+#include "UnrealMaterial/SilverPalaceMaterial.h"
 
 #include "PackageUtils.h"
 
@@ -50,6 +51,9 @@ void ReleaseAllObjects()
 
 	// It is possible that no objects were loaded, however we have fully loaded packages - always clean up the list
 	GFullyLoadedPackages.Empty();
+	// Material pointers cached by the Silver Palace resolver become invalid when
+	// objects are released.
+	SPResetMaterialCache();
 
 	if (!UObject::GObjObjects.Num()) return;
 

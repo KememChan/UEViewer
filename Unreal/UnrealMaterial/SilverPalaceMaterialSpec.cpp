@@ -1,0 +1,401 @@
+#include "Core.h"
+#include "UnCore.h"
+#include "SilverPalaceMaterialSpec.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+FSPMaterialSpec::FSPMaterialSpec()
+:	MasterKind(ESPMasterKind::Unknown)
+,	BlendMode(BLEND_Opaque)
+,	bTwoSided(false)
+,	bIsMasked(false)
+,	OpacityMaskClipValue(0.333f)
+{
+}
+
+const FSPTextureBinding* FSPMaterialSpec::FindBinding(ESPTextureRole Role) const
+{
+	for (int i = 0; i < Textures.Num(); i++)
+	{
+		if (Textures[i].Role == Role) return &Textures[i];
+	}
+	return NULL;
+}
+
+bool FSPMaterialSpec::GetScalar(const char* Name, float& OutValue) const
+{
+	FString Want = SPNormalizeParameterName(Name);
+	for (int i = 0; i < Scalars.Num(); i++)
+	{
+		if (SPNormalizeParameterName(*Scalars[i].Name) == Want)
+		{
+			OutValue = Scalars[i].Value;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FSPMaterialSpec::GetVector(const char* Name, FLinearColor& OutValue) const
+{
+	FString Want = SPNormalizeParameterName(Name);
+	for (int i = 0; i < Vectors.Num(); i++)
+	{
+		if (SPNormalizeParameterName(*Vectors[i].Name) == Want)
+		{
+			OutValue = Vectors[i].Value;
+			return true;
+		}
+	}
+	return false;
+}
+
+FString SPNormalizeParameterName(const char* Name)
+{
+	FString Result;
+	if (!Name) return Result;
+	const char* p = Name;
+	while (*p && isspace((unsigned char)*p)) p++;
+	// trim trailing
+	const char* end = p + strlen(p);
+	while (end > p && isspace((unsigned char)end[-1])) end--;
+	char Buf[512];
+	int n = 0;
+	bool lastSpace = false;
+	for (const char* q = p; q < end && n < (int)sizeof(Buf) - 1; q++)
+	{
+		unsigned char c = (unsigned char)*q;
+		if (isspace(c))
+		{
+			if (lastSpace) continue;
+			Buf[n++] = ' ';
+			lastSpace = true;
+		}
+		else
+		{
+			Buf[n++] = (char)tolower(c);
+			lastSpace = false;
+		}
+	}
+	Buf[n] = 0;
+	Result = Buf;
+	return Result;
+}
+
+bool SPIsMobileParameterName(const char* Name)
+{
+	FString N = SPNormalizeParameterName(Name);
+	return strstr(*N, "?mobile?") != NULL || strncmp(*N, "mobile ", 7) == 0 || strcmp(*N, "mobile") == 0;
+}
+
+static bool SPMasterTokenMatch(const char* Name, const char* Token)
+{
+	size_t TokenLen = strlen(Token);
+	const char* p = Name;
+	while ((p = strstr(p, Token)) != NULL)
+	{
+		// Require a token boundary before the keyword so unrelated names such as
+		// "Surface" do not activate Silver Palace classification.
+		bool StartOk = (p == Name) || !isalnum((unsigned char)p[-1]);
+		const char* After = p + TokenLen;
+		// Allow a non-alphanumeric suffix or digits (HairFire2), plus the plural
+		// form "EyeLenses" for the lens master.
+		bool EndOk = (*After == 0) || !isalnum((unsigned char)*After) || isdigit((unsigned char)*After);
+		if (!EndOk && strcmp(Token, "eyelens") == 0 && strcmp(After, "es") == 0)
+			EndOk = true;
+		if (StartOk && EndOk) return true;
+		p++;
+	}
+	return false;
+}
+
+bool SPClassifyMasterName(const char* AncestorName, ESPMasterKind& OutKind)
+{
+	FString N = SPNormalizeParameterName(AncestorName);
+	const char* s = *N;
+	struct FMasterRule { const char* Token; ESPMasterKind Kind; };
+	static const FMasterRule Rules[] =
+	{
+		{ "hairfire", ESPMasterKind::HairFire },
+		{ "crystalshoes", ESPMasterKind::CrystalShoes },
+		{ "crystalshoe", ESPMasterKind::CrystalShoes },
+		{ "eyelenses", ESPMasterKind::EyeLens },
+		{ "eyelens", ESPMasterKind::EyeLens },
+		{ "eyematcap", ESPMasterKind::EyeMatcap },
+		{ "irisring", ESPMasterKind::IrisRing },
+		{ "eye", ESPMasterKind::Eye },
+		{ "newhair", ESPMasterKind::NewHair },
+		{ "characterpbr", ESPMasterKind::CharacterPBR },
+		{ "skin", ESPMasterKind::Skin },
+		{ "face", ESPMasterKind::Face },
+	};
+	for (int i = 0; i < (int)(sizeof(Rules) / sizeof(Rules[0])); i++)
+	{
+		if (SPMasterTokenMatch(s, Rules[i].Token))
+		{
+			OutKind = Rules[i].Kind;
+			return true;
+		}
+	}
+	return false;
+}
+
+ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* TextureName)
+{
+	FString P = SPNormalizeParameterName(ParameterName);
+	FString T = SPNormalizeParameterName(TextureName);
+	const char* p = *P;
+	const char* t = *T;
+#define HAS(x, sub) (strstr((x), (sub)) != NULL)
+	// Specific roles first, before generic normal/base aliases.
+	if (HAS(p, "hair gradient") || HAS(p, "hairgradient") || HAS(p, "m_gradient") || strcmp(p, "gradient") == 0)
+		return ESPTextureRole::HairGradient;
+	if (HAS(p, "jitter normal") || HAS(p, "jitternormal")) return ESPTextureRole::JitterNormal;
+	if (HAS(p, "hair shadow noise") || HAS(p, "hairshadownoise")) return ESPTextureRole::HairShadowNoise;
+	if (HAS(p, "hair mask") || HAS(p, "hairmask")) return ESPTextureRole::HairMask;
+	if (HAS(p, "crown light") || HAS(p, "crownlight")) return ESPTextureRole::CrownLight;
+	if (HAS(p, "face line") || HAS(p, "faceline")) return ESPTextureRole::FaceLine;
+	if (HAS(p, "matcap")) return ESPTextureRole::Matcap;
+	if (HAS(p, "flowmap") || HAS(p, "flow map")) return ESPTextureRole::FlowMap;
+	if (HAS(p, "distortion") || HAS(p, "lava")) return ESPTextureRole::DistortionMap;
+	if (HAS(p, "drips") || HAS(p, "drip")) return ESPTextureRole::DripsTex;
+	if (HAS(p, "rain drop") || HAS(p, "raindrop") || HAS(p, "dropmc") || HAS(p, "rain")) return ESPTextureRole::RainDrop;
+	if (HAS(p, "wet mask") || HAS(p, "wetmask") || HAS(p, "wet")) return ESPTextureRole::WetMask;
+	if (HAS(p, "anisotropy") || HAS(p, "aniso")) return ESPTextureRole::AnisotropyMask;
+	if (HAS(p, "lighting blend") || HAS(p, "lightingblend") || HAS(p, "lbmask")) return ESPTextureRole::LightingBlendMask;
+	if (HAS(p, "mra map") || HAS(p, "skin mask") || HAS(p, "mra") || HAS(p, "skinmask")) return ESPTextureRole::MraMap;
+	if (HAS(p, "emissive fire") || HAS(p, "emissivefire") || HAS(p, "emissive mask") || HAS(p, "emissivemask") || HAS(p, "emissive") || HAS(p, "emiss")) return ESPTextureRole::EmissiveFireMask;
+	if (HAS(p, "glitter mask") || HAS(p, "glittermask")) return ESPTextureRole::GlitterMask;
+	if (HAS(p, "glitter")) return ESPTextureRole::GlitterTexture;
+	if (HAS(p, "normal")) return ESPTextureRole::NormalMap;
+	if (HAS(p, "basemap") || HAS(p, "base map") || HAS(p, "basecolor") || HAS(p, "base color") || HAS(p, "maintex") || HAS(p, "main tex") || HAS(p, "diffuse") || HAS(p, "albedo") || HAS(p, "diff")) return ESPTextureRole::BaseMap;
+	// Texture-name fallback when parameter names are generic/empty.
+	if (HAS(t, "hairgradient")) return ESPTextureRole::HairGradient;
+	if (HAS(t, "hairmask")) return ESPTextureRole::HairMask;
+	if (HAS(t, "crownlight")) return ESPTextureRole::CrownLight;
+	if (HAS(t, "jitter")) return ESPTextureRole::JitterNormal;
+	if (HAS(t, "hairshadownoise")) return ESPTextureRole::HairShadowNoise;
+	if (HAS(t, "faceline")) return ESPTextureRole::FaceLine;
+	if (HAS(t, "matcap")) return ESPTextureRole::Matcap;
+	if (HAS(t, "lbmask")) return ESPTextureRole::LightingBlendMask;
+	if (HAS(t, "anisomask")) return ESPTextureRole::AnisotropyMask;
+	if (HAS(t, "wetmask")) return ESPTextureRole::WetMask;
+	if (HAS(t, "efmask")) return ESPTextureRole::EmissiveFireMask;
+	if (HAS(t, "glittermask")) return ESPTextureRole::GlitterMask;
+	if (HAS(t, "glitter")) return ESPTextureRole::GlitterTexture;
+	if (HAS(t, "drip")) return ESPTextureRole::DripsTex;
+	if (HAS(t, "lava") || HAS(t, "distortion")) return ESPTextureRole::DistortionMap;
+	if (HAS(t, "dropmc") || HAS(t, "raindrop")) return ESPTextureRole::RainDrop;
+	if (HAS(t, "mra")) return ESPTextureRole::MraMap;
+	if (HAS(t, "normal") || (strlen(t) > 2 && strcmp(t + strlen(t) - 2, "_n") == 0)) return ESPTextureRole::NormalMap;
+	if (strlen(t) >= 4 && strcmp(t + strlen(t) - 4, "_dif") == 0) return ESPTextureRole::BaseMap;
+	if (strlen(t) >= 2 && strcmp(t + strlen(t) - 2, "_d") == 0) return ESPTextureRole::BaseMap;
+#undef HAS
+	return ESPTextureRole::None;
+}
+
+bool SPIsSilverPalaceSignature(const TArray<FString>& AncestorNames, const TArray<FString>& TextureParamNames, ESPMasterKind& OutKind)
+{
+	OutKind = ESPMasterKind::Unknown;
+	for (int i = 0; i < AncestorNames.Num(); i++)
+	{
+		ESPMasterKind Kind;
+		if (SPClassifyMasterName(*AncestorNames[i], Kind))
+		{
+			OutKind = Kind;
+			return true;
+		}
+	}
+	bool Seen[(int)ESPTextureRole::Count];
+	memset(Seen, 0, sizeof(Seen));
+	int RoleCount = 0;
+	for (int i = 0; i < TextureParamNames.Num(); i++)
+	{
+		ESPTextureRole Role = SPClassifyTextureRole(*TextureParamNames[i], NULL);
+		if (Role != ESPTextureRole::None && Role != ESPTextureRole::Count && !Seen[(int)Role])
+		{
+			Seen[(int)Role] = true;
+			RoleCount++;
+		}
+	}
+	if (RoleCount >= 2)
+	{
+		OutKind = ESPMasterKind::Generic;
+		return true;
+	}
+	return false;
+}
+
+bool SPIsMaskedBlend(EBlendMode Mode)
+{
+	return Mode == BLEND_Masked;
+}
+
+const char* SPMasterKindName(ESPMasterKind Kind)
+{
+	switch (Kind)
+	{
+	case ESPMasterKind::Generic: return "generic";
+	case ESPMasterKind::CharacterPBR: return "character_pbr";
+	case ESPMasterKind::Skin: return "skin";
+	case ESPMasterKind::NewHair: return "new_hair";
+	case ESPMasterKind::Face: return "face";
+	case ESPMasterKind::Eye: return "eye";
+	case ESPMasterKind::EyeMatcap: return "eye_matcap";
+	case ESPMasterKind::EyeLens: return "eye_lens";
+	case ESPMasterKind::IrisRing: return "iris_ring";
+	case ESPMasterKind::CrystalShoes: return "crystal_shoes";
+	case ESPMasterKind::HairFire: return "hair_fire";
+	default: return "unknown";
+	}
+}
+
+const char* SPTextureRoleName(ESPTextureRole Role)
+{
+	switch (Role)
+	{
+	case ESPTextureRole::BaseMap: return "base_map";
+	case ESPTextureRole::NormalMap: return "normal_map";
+	case ESPTextureRole::MraMap: return "mra_map";
+	case ESPTextureRole::LightingBlendMask: return "lighting_blend_mask";
+	case ESPTextureRole::AnisotropyMask: return "anisotropy_mask";
+	case ESPTextureRole::WetMask: return "wet_mask";
+	case ESPTextureRole::EmissiveFireMask: return "emissive_fire_mask";
+	case ESPTextureRole::GlitterMask: return "glitter_mask";
+	case ESPTextureRole::GlitterTexture: return "glitter_texture";
+	case ESPTextureRole::DistortionMap: return "distortion_map";
+	case ESPTextureRole::DripsTex: return "drips_tex";
+	case ESPTextureRole::SkinMask: return "skin_mask";
+	case ESPTextureRole::HairGradient: return "hair_gradient";
+	case ESPTextureRole::HairMask: return "hair_mask";
+	case ESPTextureRole::CrownLight: return "crown_light";
+	case ESPTextureRole::JitterNormal: return "jitter_normal";
+	case ESPTextureRole::HairShadowNoise: return "hair_shadow_noise";
+	case ESPTextureRole::FaceLine: return "face_line";
+	case ESPTextureRole::Matcap: return "matcap";
+	case ESPTextureRole::FlowMap: return "flow_map";
+	case ESPTextureRole::LavaNoise: return "lava_noise";
+	case ESPTextureRole::RainDrop: return "rain_drop";
+	default: return "none";
+	}
+}
+
+const char* SPBlendModeName(EBlendMode Mode)
+{
+	switch (Mode)
+	{
+	case BLEND_Masked: return "masked";
+	case BLEND_Translucent: return "translucent";
+	case BLEND_Additive: return "additive";
+	case BLEND_Modulate: return "modulate";
+	case BLEND_AlphaComposite: return "alpha_composite";
+	case BLEND_DitheredTranslucent: return "dithered_translucent";
+	case BLEND_ModulateAndAdd: return "modulate_and_add";
+	case BLEND_SoftMasked: return "soft_masked";
+	default: return "opaque";
+	}
+}
+
+static void SPAppendJsonString(FString& Out, const char* Str)
+{
+	Out += "\"";
+	if (Str)
+	{
+		for (const char* p = Str; *p; p++)
+		{
+			unsigned char c = (unsigned char)*p;
+			switch (c)
+			{
+			case '\"': Out += "\\\""; break;
+			case '\\': Out += "\\\\"; break;
+			case '\b': Out += "\\b"; break;
+			case '\f': Out += "\\f"; break;
+			case '\n': Out += "\\n"; break;
+			case '\r': Out += "\\r"; break;
+			case '\t': Out += "\\t"; break;
+			default:
+				if (c < 0x20)
+				{
+					char Buf[8];
+					appSprintf(ARRAY_ARG(Buf), "\\u%04x", c);
+					Out += Buf;
+				}
+				else
+				{
+					char Buf[2] = { (char)c, 0 };
+					Out += Buf;
+				}
+				break;
+			}
+		}
+	}
+	Out += "\"";
+}
+
+void SPWriteMaterialJson(const FSPMaterialSpec& Spec, const char* ClassName, const char* ParentPath, FString& OutJson)
+{
+	OutJson = "";
+	char Buf[128];
+	OutJson += "{\"formatVersion\":1,\"name\":";
+	SPAppendJsonString(OutJson, *Spec.Name);
+	OutJson += ",\"className\":";
+	SPAppendJsonString(OutJson, ClassName ? ClassName : "");
+	OutJson += ",\"parentPath\":";
+	SPAppendJsonString(OutJson, ParentPath ? ParentPath : "");
+	OutJson += ",\"master\":";
+	SPAppendJsonString(OutJson, SPMasterKindName(Spec.MasterKind));
+	OutJson += ",\"blendMode\":";
+	SPAppendJsonString(OutJson, SPBlendModeName(Spec.BlendMode));
+	OutJson += ",\"twoSided\":";
+	OutJson += Spec.bTwoSided ? "true" : "false";
+	OutJson += ",\"isMasked\":";
+	OutJson += Spec.bIsMasked ? "true" : "false";
+	appSprintf(ARRAY_ARG(Buf), ",\"opacityMaskClipValue\":%g", Spec.OpacityMaskClipValue);
+	OutJson += Buf;
+	OutJson += ",\"ancestors\":[";
+	for (int i = 0; i < Spec.AncestorNames.Num(); i++)
+	{
+		if (i) OutJson += ",";
+		SPAppendJsonString(OutJson, *Spec.AncestorNames[i]);
+	}
+	OutJson += "],\"textures\":{";
+	for (int i = 0; i < Spec.Textures.Num(); i++)
+	{
+		if (i) OutJson += ",";
+		SPAppendJsonString(OutJson, *Spec.Textures[i].ParameterName);
+		OutJson += ":";
+		SPAppendJsonString(OutJson, *Spec.Textures[i].TextureName);
+	}
+	OutJson += "},\"roles\":{";
+	bool FirstRole = true;
+	for (int r = 1; r < (int)ESPTextureRole::Count; r++)
+	{
+		const FSPTextureBinding* B = Spec.FindBinding((ESPTextureRole)r);
+		if (!B) continue;
+		if (!FirstRole) OutJson += ",";
+		FirstRole = false;
+		SPAppendJsonString(OutJson, SPTextureRoleName((ESPTextureRole)r));
+		OutJson += ":";
+		SPAppendJsonString(OutJson, *B->TextureName);
+	}
+	OutJson += "},\"scalars\":{";
+	for (int i = 0; i < Spec.Scalars.Num(); i++)
+	{
+		if (i) OutJson += ",";
+		SPAppendJsonString(OutJson, *Spec.Scalars[i].Name);
+		appSprintf(ARRAY_ARG(Buf), ":%g", Spec.Scalars[i].Value);
+		OutJson += Buf;
+	}
+	OutJson += "},\"vectors\":{";
+	for (int i = 0; i < Spec.Vectors.Num(); i++)
+	{
+		if (i) OutJson += ",";
+		SPAppendJsonString(OutJson, *Spec.Vectors[i].Name);
+		appSprintf(ARRAY_ARG(Buf), ":[%g,%g,%g,%g]",
+			Spec.Vectors[i].Value.R, Spec.Vectors[i].Value.G, Spec.Vectors[i].Value.B, Spec.Vectors[i].Value.A);
+		OutJson += Buf;
+	}
+	OutJson += "}}";
+}

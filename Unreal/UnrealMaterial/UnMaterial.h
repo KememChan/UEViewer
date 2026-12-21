@@ -19,6 +19,7 @@ enum ETextureCannel
 
 class UUnrealMaterial;
 class UPalette;
+struct FSPMaterialSpec;
 
 
 struct CMaterialParams
@@ -79,6 +80,8 @@ struct CMaterialParams
 	bool					SpecularFromAlpha;
 	bool					OpacityFromAlpha;
 	bool					PBRMaterial;
+	// Silver Palace resolved material spec (owned by the material resolver cache)
+	const FSPMaterialSpec*	SP;
 };
 
 #undef ITERATE_ALL_PARAMS

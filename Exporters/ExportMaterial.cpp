@@ -4,6 +4,7 @@
 #include "UnObject.h"
 #include "UnrealMaterial/UnMaterial.h"
 #include "UnrealMaterial/UnMaterial3.h"
+#include "UnrealMaterial/SilverPalaceMaterial.h"
 
 #include "Exporters.h"
 
@@ -99,6 +100,25 @@ void ExportMaterial(const UUnrealMaterial* Mat)
 		{
 			Mat->GetTypeinfo()->SaveProps(Mat, *PropAr);
 			delete PropAr;
+		}
+	}
+
+	// Write resolved Silver Palace material data for Blender / external consumers.
+	if (GExportMaterials)
+	{
+		const FSPMaterialSpec* SPSpec = SPResolveMaterial(Mat);
+		if (SPSpec)
+		{
+			FArchive* JsonAr = CreateExportArchive(Mat, EFileArchiveOptions::TextFile, "%s.spmat.json", Mat->Name);
+			if (JsonAr)
+			{
+				FString ParentPath;
+				SPGetParentPath(Mat, ParentPath);
+				FString Json;
+				SPWriteMaterialJson(*SPSpec, Mat->GetClassName(), *ParentPath, Json);
+				if (Json.Len() > 0) JsonAr->Serialize((void*)*Json, Json.Len());
+				delete JsonAr;
+			}
 		}
 	}
 
