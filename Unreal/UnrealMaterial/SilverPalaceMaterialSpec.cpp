@@ -13,6 +13,7 @@ FSPMaterialSpec::FSPMaterialSpec()
 ,	bIsMasked(false)
 ,	OpacityMaskClipValue(0.333f)
 ,	ShaderFailed(false)
+,	WuWaFamily(EWuWaFamily::Unknown)
 {
 }
 
@@ -62,6 +63,28 @@ bool FSPMaterialSpec::GetVector(const char* Name, FLinearColor& OutValue) const
 			if (Match)
 			{
 				OutValue = Vectors[i].Value;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool FSPMaterialSpec::GetSwitch(const char* Name, bool& OutValue) const
+{
+	FString Want = SPNormalizeParameterName(Name);
+	for (int pass = 0; pass < 3; pass++)
+	{
+		FString Alias = Want;
+		if (pass == 1) { Alias = "?mobile?"; Alias += Want; }
+		else if (pass == 2) { Alias = "mobile "; Alias += Want; }
+		for (int i = 0; i < Switches.Num(); i++)
+		{
+			FString Candidate = SPNormalizeParameterName(*Switches[i].Name);
+			bool Match = (Candidate == Alias);
+			if (Match)
+			{
+				OutValue = Switches[i].Value;
 				return true;
 			}
 		}
@@ -352,6 +375,7 @@ const char* SPMasterKindName(ESPMasterKind Kind)
 	case ESPMasterKind::IrisRing: return "iris_ring";
 	case ESPMasterKind::CrystalShoes: return "crystal_shoes";
 	case ESPMasterKind::HairFire: return "hair_fire";
+	case ESPMasterKind::Wuwa: return "wuwa";
 	default: return "unknown";
 	}
 }
@@ -386,6 +410,18 @@ const char* SPTextureRoleName(ESPTextureRole Role)
 	case ESPTextureRole::ReactorRefractionMap: return "reactor_refraction_map";
 	case ESPTextureRole::ReactorFlowColor: return "reactor_flow_color";
 	case ESPTextureRole::ReactorFlowMask: return "reactor_flow_mask";
+	case ESPTextureRole::TypeMask: return "type_mask";
+	case ESPTextureRole::RegionId: return "region_id";
+	case ESPTextureRole::Ramp: return "ramp";
+	case ESPTextureRole::SignalMask: return "signal_mask";
+	case ESPTextureRole::HairUv: return "hair_uv";
+	case ESPTextureRole::EyeEm: return "eye_em";
+	case ESPTextureRole::EyeHighlight: return "eye_highlight";
+	case ESPTextureRole::SecondMap: return "second_map";
+	case ESPTextureRole::NoiseMask: return "noise_mask";
+	case ESPTextureRole::FxMap: return "fx_map";
+	case ESPTextureRole::DetailMap: return "detail_map";
+	case ESPTextureRole::DissolveMap: return "dissolve_map";
 	default: return "none";
 	}
 }
@@ -403,6 +439,332 @@ const char* SPBlendModeName(EBlendMode Mode)
 	case BLEND_ModulateAndAdd: return "modulate_and_add";
 	case BLEND_SoftMasked: return "soft_masked";
 	default: return "opaque";
+	}
+}
+
+static FString WuWaCompactName(const char* Name)
+{
+	FString N = SPNormalizeParameterName(Name);
+	FString Out;
+	for (const char* p = *N; *p; p++)
+	{
+		unsigned char c = (unsigned char)*p;
+		if (isalnum(c)) Out.AppendChar((char)c);
+	}
+	return Out;
+}
+
+static bool WuWaEndsWith(const char* Str, const char* Suffix)
+{
+	if (!Str || !Suffix) return false;
+	size_t StrLen = strlen(Str);
+	size_t SuffixLen = strlen(Suffix);
+	return StrLen >= SuffixLen && strcmp(Str + StrLen - SuffixLen, Suffix) == 0;
+}
+
+static bool WuWaHasFxToken(const char* Norm)
+{
+	if (!Norm) return false;
+	if (strstr(Norm, "_fx") != NULL || strstr(Norm, " fx") != NULL) return true;
+	const char* p = Norm;
+	while (*p)
+	{
+		while (*p && !isalnum((unsigned char)*p)) p++;
+		const char* start = p;
+		while (*p && isalnum((unsigned char)*p)) p++;
+		if (p - start >= 2 && start[0] == 'f' && start[1] == 'x') return true;
+	}
+	return false;
+}
+
+bool WuWaIsMaterialSignature(const TArray<FString>& AncestorNames, const TArray<FString>& TextureParamNames)
+{
+	for (int i = 0; i < AncestorNames.Num(); i++)
+	{
+		FString N = SPNormalizeParameterName(*AncestorNames[i]);
+		if (strstr(*N, "charv2") != NULL || strstr(*N, "m_char_eye") != NULL ||
+			strstr(*N, "m_characteroutline") != NULL || strstr(*N, "m_writestencil") != NULL)
+			return true;
+	}
+	bool MarkerMainTex = false;
+	bool MarkerTypeMask = false;
+	bool MarkerRegionId = false;
+	bool MarkerNormal = false;
+	bool MarkerSecond = false;
+	bool MarkerNoise = false;
+	bool HasMainSecondary = false;
+	for (int i = 0; i < TextureParamNames.Num(); i++)
+	{
+		FString C = WuWaCompactName(*TextureParamNames[i]);
+		const char* c = *C;
+		if (strcmp(c, "maintex") == 0) MarkerMainTex = true;
+		else if (strcmp(c, "typemask") == 0) MarkerTypeMask = true;
+		else if (strcmp(c, "regionidtex") == 0) MarkerRegionId = true;
+		else if (strcmp(c, "normalroughnessmetallic") == 0) MarkerNormal = true;
+		else if (strcmp(c, "secondrgb") == 0) MarkerSecond = true;
+		else if (strcmp(c, "rnoiseamask") == 0) MarkerNoise = true;
+		if (strcmp(c, "typemask") == 0 || strcmp(c, "regionidtex") == 0 ||
+			strcmp(c, "normalroughnessmetallic") == 0 || strcmp(c, "secondrgb") == 0 ||
+			strcmp(c, "rnoiseamask") == 0 || strcmp(c, "ramp") == 0 ||
+			strcmp(c, "em") == 0 || strcmp(c, "heightlightmap") == 0 ||
+			strcmp(c, "masktex") == 0 || strcmp(c, "hairuvmap") == 0 ||
+			strstr(c, "detail") != NULL || strstr(c, "dissolve") != NULL)
+			HasMainSecondary = true;
+	}
+	int MarkerCount = 0;
+	if (MarkerMainTex) MarkerCount++;
+	if (MarkerTypeMask) MarkerCount++;
+	if (MarkerRegionId) MarkerCount++;
+	if (MarkerNormal) MarkerCount++;
+	if (MarkerSecond) MarkerCount++;
+	if (MarkerNoise) MarkerCount++;
+	if (MarkerCount >= 2) return true;
+	if (MarkerMainTex && HasMainSecondary) return true;
+	return false;
+}
+
+ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* TextureName)
+{
+	FString P = SPNormalizeParameterName(ParameterName);
+	FString T = SPNormalizeParameterName(TextureName);
+	FString PC = WuWaCompactName(ParameterName);
+	FString TC = WuWaCompactName(TextureName);
+	const char* p = *P;
+	const char* t = *T;
+	const char* pc = *PC;
+	const char* tc = *TC;
+
+	if (strstr(pc, "typemask") != NULL || strcmp(pc, "ftm") == 0 || strstr(pc, "ftmtex") != NULL)
+		return ESPTextureRole::TypeMask;
+	if (strstr(pc, "regionid") != NULL || strstr(pc, "rgid") != NULL)
+		return ESPTextureRole::RegionId;
+	if (strstr(pc, "rnoise") != NULL || strstr(pc, "noisemask") != NULL)
+		return ESPTextureRole::NoiseMask;
+	if (strstr(pc, "hairuv") != NULL)
+		return ESPTextureRole::HairUv;
+	if (strstr(pc, "heightlight") != NULL)
+		return ESPTextureRole::EyeHighlight;
+	if (strstr(pc, "second") != NULL)
+		return ESPTextureRole::SecondMap;
+	if (strcmp(pc, "em") == 0 || strcmp(pc, "eyeem") == 0 || strcmp(pc, "emtex") == 0)
+		return ESPTextureRole::EyeEm;
+	if (strstr(pc, "matcap") != NULL)
+		return ESPTextureRole::Matcap;
+	if (strstr(pc, "ramp") != NULL)
+		return ESPTextureRole::Ramp;
+	if (strstr(pc, "masktex") != NULL || strcmp(pc, "mask") == 0 || strstr(pc, "sdf") != NULL || strcmp(pc, "hairmask") == 0)
+		return ESPTextureRole::SignalMask;
+	if (WuWaHasFxToken(p) || WuWaHasFxToken(t))
+		return ESPTextureRole::FxMap;
+	if (strstr(p, "dissolve") != NULL || strstr(pc, "dissolve") != NULL || strstr(t, "dissolve") != NULL || strstr(tc, "dissolve") != NULL)
+		return ESPTextureRole::DissolveMap;
+	if (strstr(p, "detail") != NULL || strstr(pc, "detail") != NULL || strstr(t, "detail") != NULL || strstr(tc, "detail") != NULL)
+		return ESPTextureRole::DetailMap;
+	if (strstr(pc, "normal") != NULL)
+		return ESPTextureRole::NormalMap;
+	if (strstr(pc, "maintex") != NULL || strstr(pc, "basemap") != NULL || strstr(pc, "basecolor") != NULL ||
+		strstr(pc, "diffuse") != NULL || strstr(pc, "albedo") != NULL || strcmp(pc, "diff") == 0)
+		return ESPTextureRole::BaseMap;
+
+	// Generic parameter names fall back to the texture name suffix.
+	if (WuWaEndsWith(t, "_rgid")) return ESPTextureRole::RegionId;
+	if (WuWaEndsWith(t, "_ftm")) return ESPTextureRole::TypeMask;
+	if (WuWaEndsWith(t, "_sdf")) return ESPTextureRole::SignalMask;
+	if (WuWaEndsWith(t, "_hm")) return ESPTextureRole::SignalMask;
+	if (WuWaEndsWith(t, "_hn")) return ESPTextureRole::HairUv;
+	if (WuWaEndsWith(t, "_em")) return ESPTextureRole::EyeEm;
+	if (WuWaEndsWith(t, "_eg")) return ESPTextureRole::EyeHighlight;
+	if (WuWaEndsWith(t, "_dif")) return ESPTextureRole::BaseMap;
+	if (WuWaEndsWith(t, "_d")) return ESPTextureRole::BaseMap;
+	if (WuWaEndsWith(t, "_n")) return ESPTextureRole::NormalMap;
+	return ESPTextureRole::None;
+}
+
+void WuWaAssignRoles(FSPMaterialSpec& Spec)
+{
+	int Best[(int)ESPTextureRole::Count];
+	bool BestMobile[(int)ESPTextureRole::Count];
+	for (int r = 0; r < (int)ESPTextureRole::Count; r++)
+	{
+		Best[r] = -1;
+		BestMobile[r] = false;
+	}
+	for (int i = 0; i < Spec.Textures.Num(); i++)
+	{
+		FSPTextureBinding& Binding = Spec.Textures[i];
+		Binding.Role = ESPTextureRole::None;
+		if (Binding.TextureName.IsEmpty()) continue;
+		FString TexNorm = SPNormalizeParameterName(*Binding.TextureName);
+		if (strcmp(*TexNorm, "none") == 0) continue;
+		ESPTextureRole Role = WuWaClassifyTextureRole(*Binding.ParameterName, *Binding.TextureName);
+		if (Role == ESPTextureRole::None || Role == ESPTextureRole::Count) continue;
+		int r = (int)Role;
+		bool Mobile = SPIsMobileParameterName(*Binding.ParameterName);
+		if (Best[r] < 0 || !Mobile || BestMobile[r])
+		{
+			Best[r] = i;
+			BestMobile[r] = Mobile;
+		}
+	}
+	for (int r = 1; r < (int)ESPTextureRole::Count; r++)
+	{
+		if (Best[r] >= 0) Spec.Textures[Best[r]].Role = (ESPTextureRole)r;
+	}
+}
+
+static bool WuWaNormContains(const FString& Value, const char* Token)
+{
+	FString N = SPNormalizeParameterName(*Value);
+	return strstr(*N, Token) != NULL;
+}
+
+static bool WuWaAnyLabelContains(const TArray<FString>& Labels, const char* Token)
+{
+	for (int i = 0; i < Labels.Num(); i++)
+	{
+		if (WuWaNormContains(Labels[i], Token)) return true;
+	}
+	return false;
+}
+
+static bool WuWaHasEffectToken(const char* Norm)
+{
+	return strstr(Norm, "effect") != NULL || strstr(Norm, "m_fx") != NULL ||
+		strstr(Norm, "_fx") != NULL || strstr(Norm, "distort") != NULL ||
+		strstr(Norm, "dissolve") != NULL;
+}
+
+EWuWaFamily WuWaClassifyFamily(const FSPMaterialSpec& Spec)
+{
+	TArray<FString> Labels;
+	Labels.Add(Spec.Name);
+	for (int i = 0; i < Spec.AncestorNames.Num(); i++) Labels.Add(Spec.AncestorNames[i]);
+
+	for (int i = 0; i < Labels.Num(); i++)
+	{
+		FString N = SPNormalizeParameterName(*Labels[i]);
+		const char* s = *N;
+		if (strstr(s, "writestencil") != NULL) return EWuWaFamily::Stencil;
+		if (strstr(s, "characteroutline") != NULL || strstr(s, "hairol_default") != NULL) return EWuWaFamily::Outline;
+		if (strstr(s, "char_eye") != NULL) return EWuWaFamily::Eye;
+	}
+
+	if (WuWaAnyLabelContains(Labels, "weapon")) return EWuWaFamily::Weapon;
+
+	bool bHair = (Spec.FindBinding(ESPTextureRole::HairUv) != NULL);
+	if (!bHair && WuWaAnyLabelContains(Labels, "hair")) bHair = true;
+	if (!bHair && WuWaAnyLabelContains(Labels, "bangs")) bHair = true;
+	if (!bHair)
+	{
+		for (int i = 0; i < Spec.Textures.Num(); i++)
+		{
+			if (WuWaNormContains(Spec.Textures[i].ParameterName, "hair") ||
+				WuWaNormContains(Spec.Textures[i].ParameterName, "bangs") ||
+				WuWaNormContains(Spec.Textures[i].TextureName, "hair") ||
+				WuWaNormContains(Spec.Textures[i].TextureName, "bangs"))
+			{
+				bHair = true;
+				break;
+			}
+			FString TN = SPNormalizeParameterName(*Spec.Textures[i].TextureName);
+			if (strstr(*TN, "_hm") != NULL || strstr(*TN, "_hn") != NULL)
+			{
+				bHair = true;
+				break;
+			}
+		}
+	}
+	if (!bHair)
+	{
+		for (int i = 0; i < Spec.Scalars.Num(); i++)
+			if (WuWaNormContains(Spec.Scalars[i].Name, "hair") || WuWaNormContains(Spec.Scalars[i].Name, "bangs")) bHair = true;
+		for (int i = 0; i < Spec.Vectors.Num(); i++)
+			if (WuWaNormContains(Spec.Vectors[i].Name, "hair") || WuWaNormContains(Spec.Vectors[i].Name, "bangs")) bHair = true;
+		for (int i = 0; i < Spec.Switches.Num(); i++)
+			if (WuWaNormContains(Spec.Switches[i].Name, "hair") || WuWaNormContains(Spec.Switches[i].Name, "bangs")) bHair = true;
+	}
+
+	bool bFace = false;
+	bool bSwitchValue = false;
+	if (Spec.GetSwitch("UseSDFShadow", bSwitchValue) && bSwitchValue) bFace = true;
+	if (Spec.GetSwitch("UseFaceRamp", bSwitchValue) && bSwitchValue) bFace = true;
+	if (Spec.GetSwitch("UseOnlySkinRampColor", bSwitchValue) && bSwitchValue) bFace = true;
+	if (!bFace && WuWaAnyLabelContains(Labels, "face")) bFace = true;
+	bool bHasEyeToken = WuWaAnyLabelContains(Labels, "eye");
+	if (!bHasEyeToken)
+	{
+		for (int i = 0; i < Spec.Textures.Num(); i++)
+		{
+			if (WuWaNormContains(Spec.Textures[i].ParameterName, "eye") ||
+				WuWaNormContains(Spec.Textures[i].TextureName, "eye"))
+			{
+				bHasEyeToken = true;
+				break;
+			}
+		}
+	}
+	if (!bFace && !bHasEyeToken)
+	{
+		const FSPTextureBinding* Signal = Spec.FindBinding(ESPTextureRole::SignalMask);
+		if (Signal && WuWaNormContains(Signal->TextureName, "_sdf")) bFace = true;
+	}
+
+	bool bEffectToken = false;
+	for (int i = 0; i < Labels.Num(); i++)
+	{
+		FString N = SPNormalizeParameterName(*Labels[i]);
+		if (WuWaHasEffectToken(*N)) { bEffectToken = true; break; }
+	}
+	if (!bEffectToken)
+	{
+		for (int i = 0; i < Spec.Textures.Num(); i++)
+		{
+			FString PN = SPNormalizeParameterName(*Spec.Textures[i].ParameterName);
+			FString TN = SPNormalizeParameterName(*Spec.Textures[i].TextureName);
+			if (WuWaHasEffectToken(*PN) || WuWaHasEffectToken(*TN)) { bEffectToken = true; break; }
+		}
+	}
+	bool bEffectRole = (Spec.FindBinding(ESPTextureRole::FxMap) != NULL) || (Spec.FindBinding(ESPTextureRole::DissolveMap) != NULL);
+
+	bool bCharacter = false;
+	for (int i = 0; i < Labels.Num(); i++)
+	{
+		FString N = SPNormalizeParameterName(*Labels[i]);
+		if (strstr(*N, "charv2") != NULL || strstr(*N, "m_char_") != NULL ||
+			strstr(*N, "character") != NULL || strstr(*N, "wuwa_char") != NULL)
+		{
+			bCharacter = true;
+			break;
+		}
+	}
+
+	if (!bCharacter)
+	{
+		if (bEffectToken || bEffectRole || Spec.BlendMode != BLEND_Opaque)
+			return EWuWaFamily::Effect;
+		if (bHair) return EWuWaFamily::Hair;
+		if (bFace) return EWuWaFamily::Face;
+		return EWuWaFamily::Generic;
+	}
+	if (bHair) return EWuWaFamily::Hair;
+	if (bFace) return EWuWaFamily::Face;
+	return EWuWaFamily::Body;
+}
+
+const char* WuWaFamilyName(EWuWaFamily Family)
+{
+	switch (Family)
+	{
+	case EWuWaFamily::Generic: return "generic";
+	case EWuWaFamily::Body: return "body";
+	case EWuWaFamily::Hair: return "hair";
+	case EWuWaFamily::Face: return "face";
+	case EWuWaFamily::Eye: return "eye";
+	case EWuWaFamily::Outline: return "outline";
+	case EWuWaFamily::Stencil: return "stencil";
+	case EWuWaFamily::Weapon: return "weapon";
+	case EWuWaFamily::Effect: return "effect";
+	default: return "unknown";
 	}
 }
 
@@ -446,7 +808,8 @@ void SPWriteMaterialJson(const FSPMaterialSpec& Spec, const char* ClassName, con
 {
 	OutJson = "";
 	char Buf[128];
-	OutJson += "{\"formatVersion\":1,\"name\":";
+	bool IsWuwa = (Spec.MasterKind == ESPMasterKind::Wuwa);
+	OutJson += IsWuwa ? "{\"formatVersion\":2,\"name\":" : "{\"formatVersion\":1,\"name\":";
 	SPAppendJsonString(OutJson, *Spec.Name);
 	OutJson += ",\"className\":";
 	SPAppendJsonString(OutJson, ClassName ? ClassName : "");
@@ -454,6 +817,13 @@ void SPWriteMaterialJson(const FSPMaterialSpec& Spec, const char* ClassName, con
 	SPAppendJsonString(OutJson, ParentPath ? ParentPath : "");
 	OutJson += ",\"master\":";
 	SPAppendJsonString(OutJson, SPMasterKindName(Spec.MasterKind));
+	if (IsWuwa)
+	{
+		OutJson += ",\"wuwaFamily\":";
+		EWuWaFamily Family = Spec.WuWaFamily;
+		if (Family == EWuWaFamily::Unknown) Family = WuWaClassifyFamily(Spec);
+		SPAppendJsonString(OutJson, WuWaFamilyName(Family));
+	}
 	OutJson += ",\"blendMode\":";
 	SPAppendJsonString(OutJson, SPBlendModeName(Spec.BlendMode));
 	OutJson += ",\"twoSided\":";
@@ -505,5 +875,21 @@ void SPWriteMaterialJson(const FSPMaterialSpec& Spec, const char* ClassName, con
 			Spec.Vectors[i].Value.R, Spec.Vectors[i].Value.G, Spec.Vectors[i].Value.B, Spec.Vectors[i].Value.A);
 		OutJson += Buf;
 	}
-	OutJson += "}}";
+	OutJson += "}";
+	if (IsWuwa)
+	{
+		OutJson += ",\"switches\":{";
+		bool FirstSwitch = true;
+		for (int i = 0; i < Spec.Switches.Num(); i++)
+		{
+			FString Name = SPNormalizeParameterName(*Spec.Switches[i].Name);
+			if (Name.IsEmpty()) continue;
+			if (!FirstSwitch) OutJson += ",";
+			FirstSwitch = false;
+			SPAppendJsonString(OutJson, *Name);
+			OutJson += Spec.Switches[i].Value ? ":true" : ":false";
+		}
+		OutJson += "}";
+	}
+	OutJson += "}";
 }

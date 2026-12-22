@@ -1756,6 +1756,8 @@ int main()
 	TestCombinedExport();
 	printf("[silver palace material]\n");
 	TestSilverPalaceMaterial();
+	printf("[wuwa material]\n");
+	TestWuWaMaterial();
 	printf("[game detection]\n");
 	TestGameDetection();
 

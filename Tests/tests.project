@@ -18,6 +18,7 @@ sources(TEST_MAIN) = {
 	UEModelTests.cpp
 	CombinedExportTests.cpp
 	SilverPalaceMaterialTests.cpp
+	WuWaMaterialTests.cpp
 	GameDetectionTests.cpp
 }
 # MSVC needs /EHs- for the engine's __try guards; GCC keeps exceptions enabled.

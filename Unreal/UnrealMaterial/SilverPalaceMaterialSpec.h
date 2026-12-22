@@ -24,6 +24,21 @@ enum class ESPMasterKind
 	IrisRing,
 	CrystalShoes,
 	HairFire,
+	Wuwa,
+};
+
+enum class EWuWaFamily
+{
+	Unknown = 0,
+	Generic,
+	Body,
+	Hair,
+	Face,
+	Eye,
+	Outline,
+	Stencil,
+	Weapon,
+	Effect,
 };
 
 enum class ESPTextureRole
@@ -55,6 +70,18 @@ enum class ESPTextureRole
 	ReactorRefractionMap,
 	ReactorFlowColor,
 	ReactorFlowMask,
+	TypeMask,
+	RegionId,
+	Ramp,
+	SignalMask,
+	HairUv,
+	EyeEm,
+	EyeHighlight,
+	SecondMap,
+	NoiseMask,
+	FxMap,
+	DetailMap,
+	DissolveMap,
 	Count,
 };
 
@@ -78,6 +105,12 @@ struct FSPVectorValue
 	FLinearColor Value;
 };
 
+struct FSPBoolValue
+{
+	FString Name;
+	bool Value;
+};
+
 struct FSPMaterialSpec
 {
 	FString Name;
@@ -92,11 +125,14 @@ struct FSPMaterialSpec
 	TArray<FSPTextureBinding> Textures;
 	TArray<FSPParameterValue> Scalars;
 	TArray<FSPVectorValue> Vectors;
+	EWuWaFamily WuWaFamily;
+	TArray<FSPBoolValue> Switches;
 
 	FSPMaterialSpec();
 	const FSPTextureBinding* FindBinding(ESPTextureRole Role) const;
 	bool GetScalar(const char* Name, float& OutValue) const;
 	bool GetVector(const char* Name, FLinearColor& OutValue) const;
+	bool GetSwitch(const char* Name, bool& OutValue) const;
 };
 
 FString SPNormalizeParameterName(const char* Name);
@@ -110,5 +146,11 @@ const char* SPMasterKindName(ESPMasterKind Kind);
 const char* SPTextureRoleName(ESPTextureRole Role);
 const char* SPBlendModeName(EBlendMode Mode);
 void SPWriteMaterialJson(const FSPMaterialSpec& Spec, const char* ClassName, const char* ParentPath, FString& OutJson);
+
+bool WuWaIsMaterialSignature(const TArray<FString>& AncestorNames, const TArray<FString>& TextureParamNames);
+ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* TextureName);
+void WuWaAssignRoles(FSPMaterialSpec& Spec);
+EWuWaFamily WuWaClassifyFamily(const FSPMaterialSpec& Spec);
+const char* WuWaFamilyName(EWuWaFamily Family);
 
 #endif // __SILVER_PALACE_MATERIAL_SPEC_H__

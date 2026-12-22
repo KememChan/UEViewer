@@ -95,6 +95,9 @@ void TestGameDetection();
 // Implemented in SilverPalaceMaterialTests.cpp.
 void TestSilverPalaceMaterial();
 
+// Implemented in WuWaMaterialTests.cpp.
+void TestWuWaMaterial();
+
 // Implemented in ThreadProbe.cpp. Starts one OS thread with its own GError
 // context, writes to it and resets it, then reports what it observed. Returns
 // a combination of the TLEC_* flags; the main thread's history is left intact.
