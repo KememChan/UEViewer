@@ -87,3 +87,6 @@ Core/umodel_core.lib
 exported/
 exported_*/
 keys.json.bak
+
+# Isolated development worktrees
+.worktrees/
