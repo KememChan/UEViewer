@@ -88,8 +88,11 @@ NODE_SOCKETS = {
     "ShaderNodeVectorMath": (["Vector", "Vector", "Vector"], ["Vector", "Value"]),
     "ShaderNodeTexWhiteNoise": (["Vector", "W"], ["Value", "Color"]),
     "ShaderNodeVectorTransform": (["Vector", "Vector"], ["Vector"]),
-    "ShaderNodeNewGeometry": ([], ["Normal"]),
+    "ShaderNodeNewGeometry": ([], ["Position", "Normal", "Backfacing"]),
     "ShaderNodeMapRange": (["Value", "From Min", "From Max", "To Min", "To Max"], ["Result"]),
+    "ShaderNodeBsdfTransparent": (["Color"], ["BSDF"]),
+    "ShaderNodeEmission": (["Color", "Strength"], ["Emission"]),
+    "ShaderNodeMixShader": (["Fac", "Shader", "Shader"], ["Shader"]),
 }
 NODE_SOCKETS["ShaderNodeSeparateRGB"] = NODE_SOCKETS["ShaderNodeSeparateColor"]
 NODE_SOCKETS["ShaderNodeCombineRGB"] = (["R", "G", "B"], ["Image"])
@@ -251,10 +254,155 @@ class FakeNodeGroups:
     def get(self, name, default=None):
         return self._groups.get(name, default)
 
+class FakeMesh:
+    def __init__(self, name="Mesh", version=0, verts=None):
+        self.name = name
+        self.version = version
+        self.verts = list(verts or [])
+        self.polygons = [types.SimpleNamespace(material_index=0)]
+        self.materials = []
+        self.uv_layers = []
+    def copy(self):
+        new = FakeMesh(self.name, self.version, list(self.verts))
+        new.polygons = [
+            types.SimpleNamespace(material_index=p.material_index) for p in self.polygons
+        ]
+        new.materials = list(self.materials)
+        return new
+
+class FakeModifier:
+    def __init__(self, name, mod_type):
+        self.name = name
+        self.type = mod_type
+
+class FakeModifiers(list):
+    def __init__(self, owner=None):
+        super().__init__()
+        self.owner = owner
+    def new(self, name="", type="ARMATURE"):
+        mod = FakeModifier(name, type)
+        self.append(mod)
+        return mod
+    def remove(self, mod):
+        try:
+            list.remove(self, mod)
+        except ValueError:
+            pass
+    def clear(self):
+        list.clear(self)
+    def move(self, from_index, to_index):
+        mod = self.pop(from_index)
+        self.insert(to_index, mod)
+
+class FakeCollectionObjects(list):
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+    def link(self, obj):
+        if obj not in self:
+            list.append(self, obj)
+        if self.owner not in obj.users_collection:
+            obj.users_collection.append(self.owner)
+    def unlink(self, obj):
+        if obj in self:
+            list.remove(self, obj)
+        if self.owner in obj.users_collection:
+            obj.users_collection.remove(self.owner)
+    def __contains__(self, item):
+        if isinstance(item, str):
+            return any(getattr(o, "name", None) == item for o in self)
+        return list.__contains__(self, item)
+
+class FakeCollection:
+    def __init__(self, name):
+        self.name = name
+        self.objects = FakeCollectionObjects(self)
+
+class FakeVertexGroup:
+    def __init__(self, name):
+        self.name = name
+
+class FakeVertexGroups(list):
+    def new(self, name=""):
+        group = FakeVertexGroup(name)
+        self.append(group)
+        return group
+    def remove(self, group):
+        try:
+            list.remove(self, group)
+        except ValueError:
+            pass
+    def clear(self):
+        list.clear(self)
+
+class FakeObject(dict):
+    def __init__(self, name, data=None):
+        super().__init__()
+        self.name = name
+        self.type = "MESH"
+        self.data = data if data is not None else FakeMesh(name + "_Mesh")
+        self.modifiers = FakeModifiers(self)
+        self.vertex_groups = FakeVertexGroups()
+        self.parent = None
+        self.parent_type = "OBJECT"
+        self.parent_bone = ""
+        self.matrix_parent_inverse = [[1.0, 0.0], [0.0, 1.0]]
+        self.matrix_world = [[1.0, 0.0], [0.0, 1.0]]
+        self.users_collection = []
+        self.use_nodes = False
+    def __bool__(self):
+        return True
+    @property
+    def material_slots(self):
+        mats = getattr(self.data, "materials", [])
+        return [types.SimpleNamespace(material=m, link="DATA") for m in mats]
+    def copy(self):
+        new = FakeObject(self.name, self.data)
+        new.type = self.type
+        new.parent = self.parent
+        new.parent_type = self.parent_type
+        new.parent_bone = self.parent_bone
+        new.matrix_parent_inverse = [list(row) for row in self.matrix_parent_inverse]
+        new.matrix_world = [list(row) for row in self.matrix_world]
+        new.modifiers = FakeModifiers(new)
+        for mod in self.modifiers:
+            copied = new.modifiers.new(mod.name, mod.type)
+            for key, value in vars(mod).items():
+                if key in ("name", "type"):
+                    continue
+                setattr(copied, key, value)
+        new.vertex_groups = FakeVertexGroups()
+        for vg in self.vertex_groups:
+            new.vertex_groups.new(vg.name)
+        for key, value in dict(self).items():
+            new[key] = value
+        bpy.data.objects.append(new)
+        return new
+
+class FakeObjects(list):
+    def get(self, name, default=None):
+        for obj in self:
+            if getattr(obj, "name", None) == name:
+                return obj
+        return default
+
+class FakeMaterials(list):
+    def get(self, name, default=None):
+        for mat in self:
+            if getattr(mat, "name", None) == name:
+                return mat
+        return default
+    def new(self, name):
+        mat = FakeMaterial(name)
+        self.append(mat)
+        return mat
+
 class FakeData:
     def __init__(self):
         self.images = FakeImages()
         self.node_groups = FakeNodeGroups()
+        self.objects = FakeObjects()
+        self.materials = FakeMaterials()
 
 class FakeTypes:
     pass
@@ -1097,4 +1245,207 @@ with tempfile.TemporaryDirectory() as wd:
     assert generic_emit_bsdf.inputs["Emission Strength"].is_linked
     assert abs(float(generic_emit_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
 
-print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))
+# ---------------------------------------------------------------------------
+# Task 7 outline shell tests (backfacing shader, safe reuse, modifier syncing)
+# ---------------------------------------------------------------------------
+
+def _outline_options():
+    return Options()
+
+# Critical 1: outline material wiring (front faces transparent, back faces dark).
+rig1 = FakeObject("ShellRig1")
+rig1.type = "ARMATURE"
+rig2 = FakeObject("ShellRig2")
+rig2.type = "ARMATURE"
+
+source_mesh = FakeMesh("HeroSourceMesh", version=1, verts=[1, 2, 3])
+source_mesh.polygons = [types.SimpleNamespace(material_index=1) for _ in range(3)]
+source = FakeObject("Hero", source_mesh)
+source.data.materials.append(FakeMaterial("HeroBaseMat"))
+source.vertex_groups.new("Root")
+source.parent = FakeObject("HeroRigParent")
+source.parent_type = "ARMATURE"
+source.matrix_parent_inverse = [[0.5, 0.0], [0.0, 0.5]]
+source.matrix_world = [[1.0, 0.0], [0.0, 2.0]]
+
+arm_src = source.modifiers.new("Armature", "ARMATURE")
+arm_src.object = rig1
+arm_src.use_deform_preserve_volume = True
+arm_src.use_vertex_groups = True
+sub_src = source.modifiers.new("Subdivision", "SUBSURF")
+sub_src.levels = 1
+sub_src.render_levels = 2
+mirror_src = source.modifiers.new("Mirror", "MIRROR")
+mirror_src.use_axis = (True, False, False)
+mask_src = source.modifiers.new("Mask", "MASK")
+mask_src.vertex_group = "HeroMask"
+
+col_a = FakeCollection("HeroCollectionA")
+col_b = FakeCollection("HeroCollectionB")
+col_a.objects.link(source)
+col_b.objects.link(source)
+bpy.data.objects.append(source)
+
+shell = wn.ensure_wuwa_outline_shell(source, _outline_options())
+assert shell is not None, "outline shell not created"
+assert shell.name == "Hero_WUWA_Outline", shell.name
+assert shell is not source
+assert shell.get("ueviewer_wuwa_outline") == 1
+assert shell.get("ueviewer_wuwa_outline_source") == "Hero"
+assert shell.get("ueviewer_wuwa_outline_skip") is True
+assert shell.data is not source.data
+assert shell.data.version == 1 and shell.data.verts == [1, 2, 3]
+assert [vg.name for vg in shell.vertex_groups] == ["Root"]
+assert set(shell.users_collection) == {col_a, col_b}
+assert shell.parent is source.parent and shell.parent_type == "ARMATURE"
+assert shell.matrix_parent_inverse == [[0.5, 0.0], [0.0, 0.5]]
+assert shell.matrix_world == [[1.0, 0.0], [0.0, 2.0]]
+assert all(p.material_index == 0 for p in shell.data.polygons)
+
+mod_names = [m.name for m in shell.modifiers]
+assert mod_names == ["Armature", "Subdivision", "Mirror", "Mask", "WUWA_Outline"], mod_names
+shell_arm = next(m for m in shell.modifiers if m.name == "Armature")
+assert shell_arm.object is rig1 and shell_arm.use_deform_preserve_volume is True
+shell_sub = next(m for m in shell.modifiers if m.name == "Subdivision")
+assert shell_sub.levels == 1 and shell_sub.render_levels == 2
+shell_mirror = next(m for m in shell.modifiers if m.name == "Mirror")
+assert tuple(shell_mirror.use_axis) == (True, False, False)
+shell_mask = next(m for m in shell.modifiers if m.name == "Mask")
+assert shell_mask.vertex_group == "HeroMask"
+solid = next(m for m in shell.modifiers if m.name == "WUWA_Outline")
+assert solid.type == "SOLIDIFY"
+assert abs(solid.thickness - 0.0015) < 1e-9
+assert abs(solid.offset - 1.0) < 1e-9
+assert solid.use_rim is False
+assert solid.use_flip_normals is True
+assert solid.material_offset == 0
+
+assert len(shell.data.materials) == 1
+outline_mat = shell.data.materials[0]
+assert outline_mat.name == "UEViewer_WuWa_Outline"
+assert outline_mat.use_backface_culling is False
+assert outline_mat.blend_method == "BLEND"
+assert outline_mat.surface_render_method == "BLENDED"
+assert outline_mat.get("ueviewer_wuwa_outline_shell") == 1
+outline_nodes = {n.name: n for n in outline_mat.node_tree.nodes}
+for expected in ("WUWA_OutlineGeometry", "WUWA_OutlineTransparent",
+                 "WUWA_OutlineEmission", "WUWA_OutlineMix", "WUWA_OutlineOutput"):
+    assert expected in outline_nodes, "missing outline node " + expected
+geom_node = outline_nodes["WUWA_OutlineGeometry"]
+trans_node = outline_nodes["WUWA_OutlineTransparent"]
+emis_node = outline_nodes["WUWA_OutlineEmission"]
+mix_node = outline_nodes["WUWA_OutlineMix"]
+out_node = outline_nodes["WUWA_OutlineOutput"]
+assert geom_node.node_type == "ShaderNodeNewGeometry"
+assert trans_node.node_type == "ShaderNodeBsdfTransparent"
+assert emis_node.node_type == "ShaderNodeEmission"
+assert mix_node.node_type == "ShaderNodeMixShader"
+assert mix_node.inputs[0].links and mix_node.inputs[0].links[0].from_node is geom_node
+assert mix_node.inputs[0].links[0].from_socket.name == "Backfacing"
+assert mix_node.inputs[1].links and mix_node.inputs[1].links[0].from_node is trans_node
+assert mix_node.inputs[2].links and mix_node.inputs[2].links[0].from_node is emis_node
+assert out_node.inputs["Surface"].links
+assert out_node.inputs["Surface"].links[0].from_node is mix_node
+assert all(abs(float(v) - 0.02) < 1e-6 for v in emis_node.inputs["Color"].default_value[:3])
+assert abs(float(emis_node.inputs["Strength"].default_value) - 1.0) < 1e-6
+
+# Important 3 + 2: reuse refreshes mesh data, updates armature, copies missing
+# source modifiers, preserves user modifiers/edits and stays idempotent.
+user_mod = shell.modifiers.new("UserBevel", "BEVEL")
+user_mod.width = 0.25
+shell_sub.levels = 4
+source.data = FakeMesh("HeroSourceMesh", version=2, verts=[4, 5, 6])
+source.data.polygons = [types.SimpleNamespace(material_index=1) for _ in range(2)]
+source.data.materials.append(FakeMaterial("HeroBaseMat2"))
+source.vertex_groups.clear()
+source.vertex_groups.new("Root")
+source.vertex_groups.new("Spine")
+source.matrix_world = [[3.0, 0.0], [0.0, 4.0]]
+arm_src.object = rig2
+arm_src.use_deform_preserve_volume = False
+displace_src = source.modifiers.new("Displace", "DISPLACE")
+displace_src.strength = 0.5
+stale_arm = shell.modifiers.new("StaleArmature", "ARMATURE")
+stale_arm.object = rig1
+
+shell_again = wn.ensure_wuwa_outline_shell(source, _outline_options())
+assert shell_again is shell
+assert shell.data is not source.data
+assert shell.data.version == 2 and shell.data.verts == [4, 5, 6]
+assert [vg.name for vg in shell.vertex_groups] == ["Root", "Spine"]
+assert all(m.name != "StaleArmature" for m in shell.modifiers), "stale armature modifier was not removed"
+assert all(p.material_index == 0 for p in shell.data.polygons)
+assert shell.matrix_world == [[3.0, 0.0], [0.0, 4.0]]
+assert len(shell.data.materials) == 1 and shell.data.materials[0] is outline_mat
+assert any(m.name == "UserBevel" and getattr(m, "width", None) == 0.25
+           for m in shell.modifiers), "user modifier was removed on reuse"
+assert next(m for m in shell.modifiers if m.name == "Subdivision").levels == 4, \
+    "user edit to non-armature modifier was overwritten"
+shell_arm = next(m for m in shell.modifiers if m.name == "Armature")
+assert shell_arm.object is rig2 and shell_arm.use_deform_preserve_volume is False
+assert next(m for m in shell.modifiers if m.name == "Displace").strength == 0.5
+solid_mods = [m for m in shell.modifiers if m.name == "WUWA_Outline"]
+assert len(solid_mods) == 1 and solid_mods[0].type == "SOLIDIFY"
+assert [m.name for m in shell.modifiers][-1] == "WUWA_Outline", mod_names
+hero_outlines = [o for o in bpy.data.objects
+                 if o.get("ueviewer_wuwa_outline_source") == "Hero"]
+assert len(hero_outlines) == 1, [o.name for o in hero_outlines]
+
+# Important 2: never hijack an unrelated object occupying the outline name.
+coll_unrelated = FakeCollection("UnrelatedCollection")
+unrelated_mesh = FakeMesh("UnrelatedMesh", version=9)
+unrelated = FakeObject("Victim_WUWA_Outline", unrelated_mesh)
+unrelated.parent = FakeObject("UnrelatedParent")
+unrelated_keep = unrelated.modifiers.new("KeepMe", "BEVEL")
+unrelated_keep.width = 0.7
+unrelated_mat = FakeMaterial("UnrelatedMat")
+unrelated.data.materials.append(unrelated_mat)
+coll_unrelated.objects.link(unrelated)
+bpy.data.objects.append(unrelated)
+
+victim = FakeObject("Victim", FakeMesh("VictimMesh", version=1))
+victim_col = FakeCollection("VictimCollection")
+victim_col.objects.link(victim)
+bpy.data.objects.append(victim)
+victim_shell = wn.ensure_wuwa_outline_shell(victim, _outline_options())
+assert victim_shell is not None
+assert victim_shell is not unrelated
+assert victim_shell.name == "Victim_WUWA_Outline.001", victim_shell.name
+assert victim_shell.parent is None
+assert unrelated.parent is not None and unrelated.parent.name == "UnrelatedParent"
+assert [m.name for m in unrelated.modifiers] == ["KeepMe"]
+assert unrelated.modifiers[0].width == 0.7
+assert unrelated.data is unrelated_mesh
+assert len(unrelated.data.materials) == 1 and unrelated.data.materials[0] is unrelated_mat
+assert victim_shell.get("ueviewer_wuwa_outline_source") == "Victim"
+assert victim_shell.data is not victim.data
+assert any(m.name == "WUWA_Outline" for m in victim_shell.modifiers)
+victim_shell_again = wn.ensure_wuwa_outline_shell(victim, _outline_options())
+assert victim_shell_again is victim_shell
+victim_outlines = [o for o in bpy.data.objects
+                   if o.get("ueviewer_wuwa_outline_source") == "Victim"]
+assert len(victim_outlines) == 1, [o.name for o in victim_outlines]
+
+# Marker with a different source name is also not reused.
+impostor = FakeObject("Impostor_WUWA_Outline", FakeMesh("ImpostorMesh", version=3))
+impostor["ueviewer_wuwa_outline"] = 1
+impostor["ueviewer_wuwa_outline_source"] = "SomeOtherMesh"
+bpy.data.objects.append(impostor)
+impostor_src = FakeObject("Impostor", FakeMesh("ImpostorSrcMesh", version=1))
+bpy.data.objects.append(impostor_src)
+impostor_shell = wn.ensure_wuwa_outline_shell(impostor_src, _outline_options())
+assert impostor_shell is not None and impostor_shell is not impostor
+assert impostor_shell.name == "Impostor_WUWA_Outline.001", impostor_shell.name
+assert impostor.data.name == "ImpostorMesh"
+assert impostor.data.materials == []
+assert impostor.modifiers == []
+
+# Skip marker still prevents shell creation.
+skipper = FakeObject("Skipper", FakeMesh("SkipperMesh", version=1))
+skipper["ueviewer_wuwa_outline_skip"] = True
+bpy.data.objects.append(skipper)
+assert wn.ensure_wuwa_outline_shell(skipper, _outline_options()) is None
+assert bpy.data.objects.get("Skipper_WUWA_Outline") is None
+
+print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes),
+      "outline_nodes=", len(outline_mat.node_tree.nodes))

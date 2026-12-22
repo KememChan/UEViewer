@@ -1311,12 +1311,42 @@ def update_wuwa_material_tuning(material, options):
 
 _WUWA_OUTLINE_SUFFIX = "_WUWA_Outline"
 _WUWA_OUTLINE_MATERIAL_NAME = "UEViewer_WuWa_Outline"
+_WUWA_OUTLINE_MODIFIER_NAME = "WUWA_Outline"
 _WUWA_OUTLINE_COLOR = (0.02, 0.02, 0.02, 1.0)
 _WUWA_OUTLINE_THICKNESS = 0.0015
+_WUWA_OUTLINE_PROP = "ueviewer_wuwa_outline"
+_WUWA_OUTLINE_SOURCE_PROP = "ueviewer_wuwa_outline_source"
+_WUWA_OUTLINE_SKIP_PROP = "ueviewer_wuwa_outline_skip"
+
+
+def _wuwa_socket(node, collection_name, index, name=None):
+    collection = getattr(node, collection_name, None)
+    if collection is None:
+        return None
+    if name:
+        try:
+            return collection[name]
+        except Exception:
+            pass
+        try:
+            for sock in collection:
+                if getattr(sock, "name", None) == name:
+                    return sock
+        except Exception:
+            pass
+    try:
+        return collection[index]
+    except Exception:
+        return None
 
 
 def _get_or_create_wuwa_outline_material():
-    """Return the shared flat dark emission material used by outline shells."""
+    """Return the shared backfacing-driven transparent/dark outline material.
+
+    Geometry.Backfacing drives a Mix Shader so front faces use a Transparent
+    BSDF and back faces use flat dark emission. This works in Cycles and EEVEE
+    without relying on EEVEE-only backface culling.
+    """
     materials = getattr(getattr(bpy, "data", None), "materials", None)
     if materials is None:
         return None
@@ -1330,56 +1360,66 @@ def _get_or_create_wuwa_outline_material():
     nt = getattr(material, "node_tree", None)
     if nt is not None:
         nt.nodes.clear()
-        output_node = spn._new_node(
-            nt, "ShaderNodeOutputMaterial", name="WUWA_OutlineOutput", loc=(240, 0),
+        geometry = spn._new_node(
+            nt, "ShaderNodeNewGeometry", name="WUWA_OutlineGeometry", loc=(-460, 200),
+        )
+        transparent = spn._new_node(
+            nt, "ShaderNodeBsdfTransparent", name="WUWA_OutlineTransparent", loc=(-200, 220),
         )
         emission = spn._new_node(
-            nt, "ShaderNodeEmission", name="WUWA_OutlineEmission", loc=(-40, 0),
+            nt, "ShaderNodeEmission", name="WUWA_OutlineEmission", loc=(-200, 20),
         )
-        color_socket = None
-        try:
-            color_socket = emission.inputs["Color"]
-        except Exception:
-            try:
-                color_socket = emission.inputs[0]
-            except Exception:
-                color_socket = None
+        mix = spn._new_node(
+            nt, "ShaderNodeMixShader", name="WUWA_OutlineMix", loc=(80, 120),
+        )
+        output_node = spn._new_node(
+            nt, "ShaderNodeOutputMaterial", name="WUWA_OutlineOutput", loc=(320, 120),
+        )
+        color_socket = _wuwa_socket(emission, "inputs", 0, "Color")
         if color_socket is not None:
             try:
                 color_socket.default_value = _WUWA_OUTLINE_COLOR
             except Exception:
                 pass
-        strength_socket = None
-        try:
-            strength_socket = emission.inputs["Strength"]
-        except Exception:
-            try:
-                strength_socket = emission.inputs[1]
-            except Exception:
-                strength_socket = None
+        strength_socket = _wuwa_socket(emission, "inputs", 1, "Strength")
         if strength_socket is not None:
             try:
                 strength_socket.default_value = 1.0
             except Exception:
                 pass
-        surface_socket = None
-        try:
-            surface_socket = output_node.inputs["Surface"]
-        except Exception:
+        backfacing_socket = _wuwa_socket(geometry, "outputs", 1, "Backfacing")
+        mix_fac_socket = _wuwa_socket(mix, "inputs", 0, "Fac")
+        mix_front_socket = _wuwa_socket(mix, "inputs", 1)
+        mix_back_socket = _wuwa_socket(mix, "inputs", 2)
+        surface_socket = _wuwa_socket(output_node, "inputs", 0, "Surface")
+        if backfacing_socket is not None and mix_fac_socket is not None:
             try:
-                surface_socket = output_node.inputs[0]
+                nt.links.new(backfacing_socket, mix_fac_socket)
             except Exception:
-                surface_socket = None
-        if surface_socket is not None:
+                pass
+        transparent_output = _wuwa_socket(transparent, "outputs", 0, "BSDF")
+        if transparent_output is not None and mix_front_socket is not None:
             try:
-                nt.links.new(emission.outputs[0], surface_socket)
+                nt.links.new(transparent_output, mix_front_socket)
+            except Exception:
+                pass
+        emission_output = _wuwa_socket(emission, "outputs", 0, "Emission")
+        if emission_output is not None and mix_back_socket is not None:
+            try:
+                nt.links.new(emission_output, mix_back_socket)
+            except Exception:
+                pass
+        mix_output = _wuwa_socket(mix, "outputs", 0, "Shader")
+        if mix_output is not None and surface_socket is not None:
+            try:
+                nt.links.new(mix_output, surface_socket)
             except Exception:
                 pass
     for attr, value in (
-        ("use_backface_culling", True),
-        ("blend_method", "OPAQUE"),
-        ("shadow_method", "OPAQUE"),
-        ("surface_render_method", "DITHERED"),
+        ("use_backface_culling", False),
+        ("blend_method", "BLEND"),
+        ("shadow_method", "BLEND"),
+        ("surface_render_method", "BLENDED"),
     ):
         if hasattr(material, attr):
             try:
@@ -1416,41 +1456,157 @@ def _copy_wuwa_outline_parent_and_transform(source, outline_obj):
         pass
 
 
-def _sync_wuwa_outline_modifiers(outline_obj, source):
-    """Copy source armature modifiers and add the inverted-hull solidify."""
+_MODIFIER_COPY_SKIP = {"rna_type", "name", "type", "execution_time", "persistent_uid"}
+
+
+def _copy_wuwa_modifier_props(source_mod, target_mod):
+    """Copy writable modifier settings from source_mod into target_mod."""
+    props = getattr(getattr(source_mod, "bl_rna", None), "properties", None)
+    if props is not None:
+        for prop in props:
+            ident = getattr(prop, "identifier", None)
+            if not ident or ident in _MODIFIER_COPY_SKIP:
+                continue
+            if getattr(prop, "is_readonly", False):
+                continue
+            try:
+                value = getattr(source_mod, ident)
+            except Exception:
+                continue
+            try:
+                setattr(target_mod, ident, value)
+            except Exception:
+                pass
+        return
     try:
-        outline_obj.modifiers.clear()
+        items = list(vars(source_mod).items())
     except Exception:
+        items = []
+    for ident, value in items:
+        if ident in _MODIFIER_COPY_SKIP or ident.startswith("_"):
+            continue
         try:
-            while len(outline_obj.modifiers):
-                outline_obj.modifiers.remove(outline_obj.modifiers[0])
+            setattr(target_mod, ident, value)
         except Exception:
             pass
-    for mod in list(getattr(source, "modifiers", []) or []):
-        if getattr(mod, "type", None) != "ARMATURE":
-            continue
-        try:
-            copied = outline_obj.modifiers.new(name=getattr(mod, "name", "Armature"), type="ARMATURE")
-        except Exception:
-            continue
-        for attr in (
-            "object",
-            "use_vertex_groups",
-            "use_bone_envelopes",
-            "use_deform_preserve_volume",
-            "vertex_group",
-            "invert_vertex_group",
-            "use_multi_modifier",
-        ):
-            if hasattr(mod, attr) and hasattr(copied, attr):
-                try:
-                    setattr(copied, attr, getattr(mod, attr))
-                except Exception:
-                    pass
+
+
+def _new_wuwa_modifier_copy(outline_obj, source_mod):
     try:
-        solidify = outline_obj.modifiers.new(name="WUWA_Outline", type="SOLIDIFY")
+        copied = outline_obj.modifiers.new(
+            name=getattr(source_mod, "name", ""), type=getattr(source_mod, "type", ""),
+        )
     except Exception:
         return None
+    _copy_wuwa_modifier_props(source_mod, copied)
+    return copied
+
+
+def _sync_wuwa_outline_vertex_groups(outline_obj, source):
+    """Mirror source object vertex-group names/order onto the outline object."""
+    source_groups = getattr(source, "vertex_groups", None)
+    if source_groups is None:
+        return
+    try:
+        names = [getattr(vg, "name", "") for vg in source_groups]
+    except Exception:
+        return
+    target_groups = getattr(outline_obj, "vertex_groups", None)
+    if target_groups is None:
+        return
+    try:
+        target_names = [getattr(vg, "name", "") for vg in target_groups]
+    except Exception:
+        target_names = []
+    if target_names == names:
+        return
+    try:
+        target_groups.clear()
+    except Exception:
+        try:
+            while len(target_groups):
+                target_groups.remove(target_groups[0])
+        except Exception:
+            return
+    for name in names:
+        if not name:
+            continue
+        try:
+            target_groups.new(name=name)
+        except Exception:
+            pass
+
+
+def _sync_wuwa_outline_modifiers(outline_obj, source):
+    """Sync source modifiers by name without discarding outline modifier edits.
+
+    Armature modifier copies are refreshed from the source every call. Other
+    source modifiers are copied when missing and preserved (including user
+    edits) when already present. Exactly one WUWA_Outline SOLIDIFY modifier is
+    kept with the fixed inverted-hull settings.
+    """
+    try:
+        existing_mods = list(outline_obj.modifiers)
+    except Exception:
+        existing_mods = []
+    source_mods = list(getattr(source, "modifiers", []) or [])
+    source_armature_names = {
+        getattr(mod, "name", None) for mod in source_mods
+        if getattr(mod, "type", None) == "ARMATURE"
+    }
+    by_name = {}
+    for mod in existing_mods:
+        by_name.setdefault(getattr(mod, "name", ""), []).append(mod)
+    for src_mod in source_mods:
+        src_name = getattr(src_mod, "name", None)
+        if not src_name or src_name == _WUWA_OUTLINE_MODIFIER_NAME:
+            continue
+        src_type = getattr(src_mod, "type", None)
+        matches = by_name.get(src_name, [])
+        target = matches[0] if matches else None
+        if target is not None and getattr(target, "type", None) != src_type:
+            try:
+                outline_obj.modifiers.remove(target)
+            except Exception:
+                pass
+            target = None
+        if target is not None:
+            if src_type == "ARMATURE":
+                _copy_wuwa_modifier_props(src_mod, target)
+            continue
+        target = _new_wuwa_modifier_copy(outline_obj, src_mod)
+        if target is not None:
+            by_name.setdefault(src_name, []).append(target)
+    try:
+        for mod in list(outline_obj.modifiers):
+            if (getattr(mod, "type", None) == "ARMATURE" and
+                    getattr(mod, "name", "") not in source_armature_names):
+                try:
+                    outline_obj.modifiers.remove(mod)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    solid_mods = [
+        mod for mod in list(getattr(outline_obj, "modifiers", []) or [])
+        if getattr(mod, "name", "") == _WUWA_OUTLINE_MODIFIER_NAME
+    ]
+    solid = None
+    for mod in solid_mods:
+        if solid is None and getattr(mod, "type", None) == "SOLIDIFY":
+            solid = mod
+        else:
+            try:
+                outline_obj.modifiers.remove(mod)
+            except Exception:
+                pass
+    if solid is None:
+        try:
+            solid = outline_obj.modifiers.new(
+                name=_WUWA_OUTLINE_MODIFIER_NAME, type="SOLIDIFY",
+            )
+        except Exception:
+            return None
     for attr, value in (
         ("thickness", _WUWA_OUTLINE_THICKNESS),
         ("offset", 1.0),
@@ -1459,10 +1615,64 @@ def _sync_wuwa_outline_modifiers(outline_obj, source):
         ("material_offset", 0),
     ):
         try:
-            setattr(solidify, attr, value)
+            setattr(solid, attr, value)
         except Exception:
             pass
-    return solidify
+    try:
+        mods = outline_obj.modifiers
+        solid_index = None
+        for idx, mod in enumerate(mods):
+            if getattr(mod, "name", "") == _WUWA_OUTLINE_MODIFIER_NAME:
+                solid_index = idx
+                break
+        if solid_index is not None and solid_index != len(mods) - 1 and hasattr(mods, "move"):
+            mods.move(solid_index, len(mods) - 1)
+    except Exception:
+        pass
+    return solid
+
+
+def _is_wuwa_outline_shell(candidate, source_name):
+    try:
+        if getattr(candidate, "type", None) != "MESH":
+            return False
+        if not candidate.get(_WUWA_OUTLINE_PROP):
+            return False
+        return str(candidate.get(_WUWA_OUTLINE_SOURCE_PROP, "")) == str(source_name)
+    except Exception:
+        return False
+
+
+def _unique_object_name(objects, base_name):
+    name = base_name
+    suffix = 1
+    while suffix <= 10000:
+        try:
+            if objects.get(name) is None:
+                return name
+        except Exception:
+            return name
+        name = "%s.%03d" % (base_name, suffix)
+        suffix += 1
+    return name
+
+
+def _find_wuwa_outline_shell(objects, source_name, outline_name):
+    try:
+        exact = objects.get(outline_name)
+    except Exception:
+        exact = None
+    if exact is not None and _is_wuwa_outline_shell(exact, source_name):
+        return exact
+    try:
+        for candidate in objects:
+            if candidate is exact:
+                continue
+            if _is_wuwa_outline_shell(candidate, source_name):
+                return candidate
+    except Exception:
+        pass
+    return None
 
 
 def ensure_wuwa_outline_shell(obj, options):
@@ -1473,7 +1683,7 @@ def ensure_wuwa_outline_shell(obj, options):
     if obj is None:
         return None
     try:
-        if obj.get("ueviewer_wuwa_outline_skip"):
+        if obj.get(_WUWA_OUTLINE_SKIP_PROP):
             return None
     except Exception:
         pass
@@ -1487,27 +1697,30 @@ def ensure_wuwa_outline_shell(obj, options):
     if not source_name:
         return None
     outline_name = source_name + _WUWA_OUTLINE_SUFFIX
-    outline_obj = objects.get(outline_name)
+    outline_obj = _find_wuwa_outline_shell(objects, source_name, outline_name)
     if outline_obj is None:
         try:
             outline_obj = obj.copy()
         except Exception:
             return None
         try:
-            outline_obj.name = outline_name
+            outline_obj.name = _unique_object_name(objects, outline_name)
         except Exception:
             pass
+
+    # Refresh mesh data from the current source on both create and reuse.
+    source_mesh = getattr(obj, "data", None)
+    if source_mesh is not None:
         try:
-            if getattr(outline_obj, "data", None) is not None:
-                outline_obj.data = outline_obj.data.copy()
+            outline_obj.data = source_mesh.copy()
         except Exception:
             pass
-        try:
-            outline_obj["ueviewer_wuwa_outline"] = 1
-            outline_obj["ueviewer_wuwa_outline_source"] = source_name
-            outline_obj["ueviewer_wuwa_outline_skip"] = True
-        except Exception:
-            pass
+    try:
+        outline_obj[_WUWA_OUTLINE_PROP] = 1
+        outline_obj[_WUWA_OUTLINE_SOURCE_PROP] = source_name
+        outline_obj[_WUWA_OUTLINE_SKIP_PROP] = True
+    except Exception:
+        pass
 
     material = _get_or_create_wuwa_outline_material()
     mesh = getattr(outline_obj, "data", None)
@@ -1549,5 +1762,6 @@ def ensure_wuwa_outline_shell(obj, options):
             pass
 
     _copy_wuwa_outline_parent_and_transform(obj, outline_obj)
+    _sync_wuwa_outline_vertex_groups(outline_obj, obj)
     _sync_wuwa_outline_modifiers(outline_obj, obj)
     return outline_obj
