@@ -417,8 +417,9 @@ def apply_shader_tuning_live(context):
         target_mats = set(bpy.data.materials)
 
     # 3. Update BSDF sockets on materials
+    opts = material_builder.options_from_props(props)
     for mat in target_mats:
-        material_builder.update_material_shader_params(mat, props)
+        material_builder.update_material_shader_params(mat, opts)
 
 
 
@@ -446,6 +447,22 @@ def apply_material_features_live(context=None, props=None):
             material_builder.setup_material(mat, search_dirs, opts)
         except Exception as exc:
             print(f"[UEViewer] Material feature update failed for {mat.name}: {exc}")
+    # WuWa outline shells live on mesh objects rather than materials, so the
+    # outline checkbox needs an object-level create/remove pass as well.
+    try:
+        try:
+            from . import wuwa_material_nodes
+        except ImportError:
+            import wuwa_material_nodes
+        for obj in list(getattr(bpy.data, "objects", []) or []):
+            if getattr(obj, "type", None) != "MESH":
+                continue
+            try:
+                wuwa_material_nodes.update_wuwa_outline_shell(obj, opts)
+            except Exception as exc:
+                print(f"[UEViewer] WuWa outline update failed for {getattr(obj, 'name', '?')}: {exc}")
+    except Exception as exc:
+        print(f"[UEViewer] WuWa outline sync failed: {exc}")
 
 
 def frame_viewport_on_objects(context, objects):
@@ -1909,16 +1926,17 @@ class UEVIEWER_OT_update_shader_settings(bpy.types.Operator):
             props.reconstruct_normal_z
         )
 
-        # 2. Collect materials to update
+        # 2. Collect materials/objects to update
         mats_to_update = set()
         if self.all_materials:
             mats_to_update = set(bpy.data.materials)
+            target_objects = [o for o in bpy.data.objects if o.type == "MESH"]
         else:
-            for obj in context.selected_objects:
-                if obj.type == "MESH":
-                    for slot in obj.material_slots:
-                        if slot.material:
-                            mats_to_update.add(slot.material)
+            target_objects = [o for o in context.selected_objects if o.type == "MESH"]
+            for obj in target_objects:
+                for slot in obj.material_slots:
+                    if slot.material:
+                        mats_to_update.add(slot.material)
 
         if not mats_to_update:
             self.report({"WARNING"}, "No materials found to update.")
@@ -1944,6 +1962,19 @@ class UEVIEWER_OT_update_shader_settings(bpy.types.Operator):
                 count += 1
             elif material_builder.update_material_shader_params(mat, opts):
                 count += 1
+
+        try:
+            try:
+                from . import wuwa_material_nodes
+            except ImportError:
+                import wuwa_material_nodes
+            for obj in target_objects:
+                try:
+                    wuwa_material_nodes.update_wuwa_outline_shell(obj, opts)
+                except Exception as exc:
+                    print(f"[UEViewer] WuWa outline update failed for {getattr(obj, 'name', '?')}: {exc}")
+        except Exception as exc:
+            print(f"[UEViewer] WuWa outline sync failed: {exc}")
 
         self.report({"INFO"}, f"Updated shader tuning on {count} material(s).")
         return {"FINISHED"}

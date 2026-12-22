@@ -782,6 +782,11 @@ with tempfile.TemporaryDirectory() as wd:
     wuwa_options = Options()
     wuwa_options.invert_normal_y = True
     wuwa_options.blend_method = "CLIP"
+    # WuWa full game-style graph assertions: enable the optional feature groups.
+    wuwa_options.enable_emission = True
+    wuwa_options.enable_pbr_maps = True
+    wuwa_options.enable_toon_fresnel = True
+    wuwa_options.enable_matcap = True
     mat_wuwa = FakeMaterial("MI_WuWaBody")
     obj_wuwa = types.SimpleNamespace(type="MESH", material_slots=[types.SimpleNamespace(material=mat_wuwa)])
     count_wuwa = mb.setup_material_for_object(obj_wuwa, [wd], wuwa_options)
@@ -877,6 +882,38 @@ with tempfile.TemporaryDirectory() as wd:
                 "WUWA_NormalReconstruct", "WUWA_PbrSeparate"))
     assert bsdf_wuwa.inputs["Base Color"].is_linked
     assert not bsdf_wuwa.inputs["Alpha"].is_linked
+
+    # Optional feature checkboxes rebuild WuWa graphs just like Silver Palace.
+    minimal_options = Options()
+    minimal_options.invert_normal_y = True
+    minimal_options.blend_method = "CLIP"
+    mat_min = FakeMaterial("MI_WuWaBody")
+    assert mb.setup_material(mat_min, [wd], minimal_options)
+    min_nodes = {n.name: n for n in mat_min.node_tree.nodes}
+    min_bsdf = min_nodes["WUWA_Principled"]
+    assert min_bsdf.inputs["Base Color"].is_linked
+    assert min_bsdf.inputs["Normal"].is_linked
+    assert not min_bsdf.inputs["Metallic"].is_linked
+    assert not min_bsdf.inputs["Roughness"].is_linked
+    for absent in ("WUWA_RampMix", "WUWA_MatcapMix", "WUWA_HairHighlight", "WUWA_FaceShadow"):
+        assert absent not in min_nodes, "minimal WuWa graph unexpectedly has " + absent
+    minimal_options.enable_pbr_maps = True
+    assert mb.setup_material(mat_min, [wd], minimal_options)
+    min_nodes = {n.name: n for n in mat_min.node_tree.nodes}
+    min_bsdf = min_nodes["WUWA_Principled"]
+    assert min_bsdf.inputs["Metallic"].is_linked
+    assert min_bsdf.inputs["Roughness"].is_linked
+    assert "WUWA_RampMix" not in min_nodes and "WUWA_MatcapMix" not in min_nodes
+    minimal_options.enable_toon_fresnel = True
+    assert mb.setup_material(mat_min, [wd], minimal_options)
+    min_nodes = {n.name: n for n in mat_min.node_tree.nodes}
+    assert "WUWA_RampMix" in min_nodes and "WUWA_LightDirection" in min_nodes
+    assert "WUWA_MatcapMix" not in min_nodes
+    minimal_options.enable_matcap = True
+    assert mb.setup_material(mat_min, [wd], minimal_options)
+    min_nodes = {n.name: n for n in mat_min.node_tree.nodes}
+    assert "WUWA_MatcapMix" in min_nodes
+    assert min_nodes["WUWA_Principled"].inputs["Base Color"].links[0].from_node.name == "WUWA_MatcapMix"
 
     param_json = {
         "formatVersion": 2,
@@ -1043,17 +1080,37 @@ with tempfile.TemporaryDirectory() as wd:
     }
     mat_eye, eye_nodes = build_json_material("MI_WuWaEye.spmat.json", eye_json)
     assert mat_eye["ueviewer_wuwa_family"] == "eye"
-    for expected in ("WUWA_EyeEM", "WUWA_EyeHighlight", "WUWA_EyeEmission",
+    for expected in ("WUWA_EyeEMSeparate", "WUWA_EyeEMMask", "WUWA_EyeEMGreenKey",
+                     "WUWA_EyeEM", "WUWA_EyeHighlightSeparate", "WUWA_EyeHighlightMask",
+                     "WUWA_EyeHighlight", "WUWA_EyeEmission",
                      "WUWA_Tex_eye_em", "WUWA_Tex_eye_highlight", "WUWA_Tex_base"):
         assert expected in eye_nodes, "missing WuWa eye node " + expected
     assert eye_nodes["WUWA_Tex_eye_em"].image.colorspace_settings.name == "Non-Color"
-    assert eye_nodes["WUWA_Tex_eye_highlight"].image.colorspace_settings.name == "sRGB"
+    assert eye_nodes["WUWA_Tex_eye_highlight"].image.colorspace_settings.name == "Non-Color"
     eye_bsdf = eye_nodes["WUWA_Principled"]
     assert eye_bsdf.inputs["Emission Color"].is_linked
     assert eye_bsdf.inputs["Emission Strength"].is_linked
     assert eye_bsdf.inputs["Base Color"].is_linked
     assert eye_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_Tex_base"
     assert abs(float(eye_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
+    # Eye emission is gated by the Emission/Glow toggle; when disabled the
+    # eye renders from the natural base texture without neon mask RGB.
+    eye_min_opts = Options()
+    eye_min_opts.invert_normal_y = True
+    eye_min_opts.blend_method = "CLIP"
+    assert mb.setup_material(mat_eye, [wd], eye_min_opts)
+    eye_min_nodes = {n.name: n for n in mat_eye.node_tree.nodes}
+    eye_min_bsdf = eye_min_nodes["WUWA_Principled"]
+    assert eye_min_bsdf.inputs["Base Color"].is_linked
+    assert not eye_min_bsdf.inputs["Emission Color"].is_linked
+    assert "WUWA_Tex_eye_em" not in eye_min_nodes
+    assert "WUWA_EyeEmission" not in eye_min_nodes
+    eye_min_opts.enable_emission = True
+    assert mb.setup_material(mat_eye, [wd], eye_min_opts)
+    eye_min_nodes = {n.name: n for n in mat_eye.node_tree.nodes}
+    assert eye_min_nodes["WUWA_Principled"].inputs["Emission Color"].is_linked
+    assert "WUWA_EyeEMGreenKey" in eye_min_nodes
+    assert "WUWA_EyeHighlightMask" in eye_min_nodes
 
     effect_json = {
         "formatVersion": 2,
@@ -1556,6 +1613,26 @@ assert impostor_shell is not None and impostor_shell is not impostor
 assert impostor_shell.name == "Impostor_WUWA_Outline.001", impostor_shell.name
 assert impostor.data.name == "ImpostorMesh"
 assert impostor.data.materials == []
+
+# Outline toggle removes existing shells and recreates them when re-enabled.
+toggle_mesh = FakeMesh("ToggleHeroMesh", version=1)
+toggle_mat = FakeMaterial("MI_ToggleHero")
+toggle_mat["ueviewer_wuwa_family"] = "body"
+toggle_mesh.materials.append(toggle_mat)
+toggle_src = FakeObject("ToggleHero", toggle_mesh)
+bpy.data.objects.append(toggle_src)
+toggle_on = Options()
+toggle_on.enable_wuwa_outline = True
+toggle_off = Options()
+toggle_off.enable_wuwa_outline = False
+toggle_shell = wn.update_wuwa_outline_shell(toggle_src, toggle_on)
+assert toggle_shell is not None and toggle_shell.name == "ToggleHero_WUWA_Outline"
+assert wn.update_wuwa_outline_shell(toggle_src, toggle_on) is toggle_shell
+assert wn.update_wuwa_outline_shell(toggle_src, toggle_off) is None
+assert not any(o.get("ueviewer_wuwa_outline_source") == "ToggleHero" for o in bpy.data.objects)
+toggle_shell2 = wn.update_wuwa_outline_shell(toggle_src, toggle_on)
+assert toggle_shell2 is not None and toggle_shell2 is not toggle_shell
+assert toggle_shell2.name == "ToggleHero_WUWA_Outline"
 assert impostor.modifiers == []
 
 # Skip marker still prevents shell creation.

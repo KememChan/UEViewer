@@ -184,7 +184,7 @@ def _build_wuwa_base_color(nt, bsdf, spec, search_dirs):
     return None, spn._rgba(base_value, (0.8, 0.8, 0.8, 1.0))
 
 
-def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
+def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options, enable_pbr=True):
     normal_tex = _wuwa_texture(
         nt, sp.ROLE_NORMAL_MAP, spec, search_dirs, False, loc=(-1120, -320),
     )
@@ -231,30 +231,31 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
     if normal_sock is not None:
         spn._set_or_link(nt, normal_sock, normal_map.outputs["Normal"])
 
-    metal_sock = material_builder.get_principled_socket(bsdf, ["Metallic"])
-    if metal_sock is not None:
-        pbr_rate = spec.get_scalar("PBRRateIntensity", None)
-        if pbr_rate is not None:
-            metal_sig = spn._math(
-                nt, "MULTIPLY", b_sock, float(pbr_rate), clamp=True,
-                name="WUWA_PBRRateIntensity", loc=(140, -220),
-            )
-        else:
-            metal_sig = b_sock
-        spn._set_or_link(nt, metal_sock, metal_sig)
+    if enable_pbr:
+        metal_sock = material_builder.get_principled_socket(bsdf, ["Metallic"])
+        if metal_sock is not None:
+            pbr_rate = spec.get_scalar("PBRRateIntensity", None)
+            if pbr_rate is not None:
+                metal_sig = spn._math(
+                    nt, "MULTIPLY", b_sock, float(pbr_rate), clamp=True,
+                    name="WUWA_PBRRateIntensity", loc=(140, -220),
+                )
+            else:
+                metal_sig = b_sock
+            spn._set_or_link(nt, metal_sock, metal_sig)
 
-    rough_sock = material_builder.get_principled_socket(bsdf, ["Roughness"])
-    if rough_sock is not None:
-        # Shared WuWa formula: roughness = clamp(A, 0.05, 1.0).
-        rough_min = spn._math(
-            nt, "MAXIMUM", a_sock, 0.05,
-            name="WUWA_RoughnessClampMin", loc=(140, -500),
-        )
-        rough_sig = spn._math(
-            nt, "MINIMUM", rough_min, 1.0,
-            name="WUWA_RoughnessClampMax", loc=(300, -500),
-        )
-        spn._set_or_link(nt, rough_sock, rough_sig)
+        rough_sock = material_builder.get_principled_socket(bsdf, ["Roughness"])
+        if rough_sock is not None:
+            # Shared WuWa formula: roughness = clamp(A, 0.05, 1.0).
+            rough_min = spn._math(
+                nt, "MAXIMUM", a_sock, 0.05,
+                name="WUWA_RoughnessClampMin", loc=(140, -500),
+            )
+            rough_sig = spn._math(
+                nt, "MINIMUM", rough_min, 1.0,
+                name="WUWA_RoughnessClampMax", loc=(300, -500),
+            )
+            spn._set_or_link(nt, rough_sock, rough_sig)
     # Normal Map output is the reconstructed world-space normal used by BSDF;
     # toon/ramp/hair/face lighting must evaluate N from this same post-map normal.
     return normal_map.outputs["Normal"]
@@ -859,29 +860,71 @@ def _build_wuwa_face(nt, spec, base_socket, state):
 
 
 def _build_wuwa_eye(nt, spec, base_socket, state):
-    """Build eye emissive map contribution and connect Principled emission."""
+    """Build eye emission from channel-packed EM/HeightLight masks.
+
+    The shared WuWa eye textures are masks, not additive RGB colors: the EM
+    sheet is green-screen keyed with iris detail in R/B and the highlight sheet
+    stores its shape in R/B with an empty green channel. Adding raw RGB turns
+    the eyes neon green/magenta, so chroma-key the green background and keep the
+    highlight as a tinted grayscale mask.
+    """
     recipe = sp.build_wuwa_feature_recipe(spec)
     if not recipe.get("eye"):
         return base_socket
     em_tex = _wuwa_state_texture(
-        nt, sp.ROLE_EYE_EM, spec, state, False, loc=(220, -520),
+        nt, sp.ROLE_EYE_EM, spec, state, False, loc=(-200, -520),
     )
     hi_tex = _wuwa_state_texture(
-        nt, sp.ROLE_EYE_HIGHLIGHT, spec, state, True, loc=(220, -680),
+        nt, sp.ROLE_EYE_HIGHLIGHT, spec, state, False, loc=(-200, -760),
     )
-    em_source = em_tex.outputs["Color"] if em_tex is not None else (0.0, 0.0, 0.0, 1.0)
-    hi_source = hi_tex.outputs["Color"] if hi_tex is not None else (0.0, 0.0, 0.0, 1.0)
-    em_color = spn._mix_color(
-        nt, 1.0, (0.0, 0.0, 0.0, 1.0), em_source, blend_type="MIX",
-        name="WUWA_EyeEM", loc=(440, -520),
-    )
-    hi_color = spn._mix_color(
-        nt, 1.0, (0.0, 0.0, 0.0, 1.0), hi_source, blend_type="MIX",
-        name="WUWA_EyeHighlight", loc=(440, -680),
-    )
+    if em_tex is not None:
+        _em_sep, em_r, em_g, em_b = spn._separate_color(
+            nt, em_tex.outputs["Color"], name="WUWA_EyeEMSeparate", loc=(20, -480),
+        )
+        em_mask = spn._math(
+            nt, "MAXIMUM", em_r, em_b, name="WUWA_EyeEMMask", loc=(200, -420),
+        )
+        em_g_keyed = spn._math(
+            nt, "MINIMUM", em_g, em_mask,
+            name="WUWA_EyeEMGreenKey", loc=(380, -560),
+        )
+        em_color = spn._combine_xyz(
+            nt, em_r, em_g_keyed, em_b,
+            name="WUWA_EyeEM", loc=(560, -500),
+        )
+    else:
+        em_color = (0.0, 0.0, 0.0, 1.0)
+    if hi_tex is not None:
+        _hi_sep, hi_r, hi_g, hi_b = spn._separate_color(
+            nt, hi_tex.outputs["Color"], name="WUWA_EyeHighlightSeparate", loc=(20, -740),
+        )
+        hi_mask = spn._math(
+            nt, "MAXIMUM", hi_r, hi_b, name="WUWA_EyeHighlightMask", loc=(200, -700),
+        )
+        height_max = spec.get_scalar("HeightLightMax", 0.45)
+        try:
+            height_max = float(height_max)
+        except (TypeError, ValueError):
+            height_max = 0.45
+        hi_level = spn._math(
+            nt, "MULTIPLY", hi_mask, height_max,
+            name="WUWA_EyeHighlightLevel", loc=(380, -700),
+        )
+        hi_vector = _wuwa_scalar_vec3(
+            nt, hi_level, name="WUWA_EyeHighlightVector", loc=(560, -700),
+        )
+        hi_warm = spn._rgba(
+            spec.get_vector("HeightLightColor", None), (0.745, 0.563, 0.533, 1.0),
+        )
+        hi_color = spn._mix_color(
+            nt, 1.0, hi_vector, hi_warm, blend_type="MULTIPLY",
+            name="WUWA_EyeHighlight", loc=(740, -700),
+        )
+    else:
+        hi_color = (0.0, 0.0, 0.0, 1.0)
     em_sum = spn._mix_color(
         nt, 1.0, em_color, hi_color, blend_type="ADD",
-        name="WUWA_EyeEmissionSum", loc=(640, -600),
+        name="WUWA_EyeEmissionSum", loc=(980, -600),
     )
     light_emissive = spec.get_scalar("LightEmissiveInt", 1.0)
     try:
@@ -890,18 +933,18 @@ def _build_wuwa_eye(nt, spec, base_socket, state):
         light_emissive = 1.0
     emissive_min = spn._math(
         nt, "MAXIMUM", light_emissive, 1.0,
-        name="WUWA_EyeEmissiveMin", loc=(640, -760),
+        name="WUWA_EyeEmissiveMin", loc=(980, -780),
     )
     emission_scale = spn._math(
         nt, "MULTIPLY", emissive_min, 0.35,
-        name="WUWA_EyeEmissionScale", loc=(820, -760),
+        name="WUWA_EyeEmissionScale", loc=(1160, -780),
     )
     emission_vec = _wuwa_scalar_vec3(
-        nt, emission_scale, name="WUWA_EyeEmissionScaleVec", loc=(1000, -760),
+        nt, emission_scale, name="WUWA_EyeEmissionScaleVec", loc=(1340, -780),
     )
     eye_emission = spn._mix_color(
         nt, 1.0, em_sum, emission_vec, blend_type="MULTIPLY",
-        name="WUWA_EyeEmission", loc=(1180, -640),
+        name="WUWA_EyeEmission", loc=(1520, -640),
     )
     emission_color = spec.get_vector("EmissionColor", None)
     if emission_color is not None:
@@ -912,7 +955,7 @@ def _build_wuwa_eye(nt, spec, base_socket, state):
         if extra_nonzero:
             eye_emission = spn._mix_color(
                 nt, 1.0, eye_emission, spn._rgba(emission_color, (0.0, 0.0, 0.0, 1.0)),
-                blend_type="ADD", name="WUWA_EyeEmissionColorAdd", loc=(1380, -640),
+                blend_type="ADD", name="WUWA_EyeEmissionColorAdd", loc=(1720, -640),
             )
     bsdf = state.get("bsdf")
     if bsdf is not None:
@@ -928,7 +971,7 @@ def _build_wuwa_eye(nt, spec, base_socket, state):
             except Exception:
                 pass
             strength_value = spn._value_node(
-                nt, "WUWA_EyeEmissionStrength", 1.0, loc=(1380, -900),
+                nt, "WUWA_EyeEmissionStrength", 1.0, loc=(1720, -900),
             )
             spn._set_or_link(nt, strength_sock, strength_value)
     state.setdefault("emission_sockets", []).append(eye_emission)
@@ -969,7 +1012,7 @@ def _wuwa_emissive_vector(spec):
     return value
 
 
-def _build_wuwa_effect(nt, spec, base_socket, state):
+def _build_wuwa_effect(nt, spec, base_socket, state, enable_emission=True):
     """Build the WuWa effect base/emission graph with optional UV scrolling."""
     base_node = state.get("base_node")
     if base_node is not None:
@@ -984,6 +1027,8 @@ def _build_wuwa_effect(nt, spec, base_socket, state):
             result_base = spn._rgba(base_color, (0.8, 0.8, 0.8, 1.0))
         else:
             result_base = (0.8, 0.8, 0.8, 1.0)
+    if not enable_emission:
+        return result_base
 
     fx_map = _wuwa_state_texture(
         nt, sp.ROLE_FX_MAP, spec, state, True, loc=(-1120, 260),
@@ -1204,6 +1249,10 @@ def build_wuwa_material(material, spec, search_dirs, options):
     material_builder.disable_principled_emission(nt, bsdf)
 
     family = getattr(spec, "wuwa_family", sp.WUWA_FAMILY_UNKNOWN)
+    enable_emission = bool(getattr(options, "enable_emission", False))
+    enable_pbr = bool(getattr(options, "enable_pbr_maps", False))
+    enable_toon = bool(getattr(options, "enable_toon_fresnel", False))
+    enable_matcap = bool(getattr(options, "enable_matcap", False))
     state = {
         "textures": {},
         "base_node": None,
@@ -1243,7 +1292,9 @@ def build_wuwa_material(material, spec, search_dirs, options):
         return True
 
     if family == sp.WUWA_FAMILY_EFFECT:
-        base_socket = _build_wuwa_effect(nt, spec, base_socket, state)
+        base_socket = _build_wuwa_effect(
+            nt, spec, base_socket, state, enable_emission=enable_emission,
+        )
         base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
         if base_sock is not None and base_socket is not None:
             spn._set_or_link(nt, base_sock, base_socket)
@@ -1254,15 +1305,19 @@ def build_wuwa_material(material, spec, search_dirs, options):
         return True
 
     normal_map_normal = _build_wuwa_normal_and_pbr(
-        nt, bsdf, spec, search_dirs, options,
+        nt, bsdf, spec, search_dirs, options, enable_pbr=enable_pbr,
     )
     state["normal_map_normal"] = normal_map_normal
-    base_socket = _build_wuwa_ramp(nt, spec, base_socket, state)
-    base_socket = _build_wuwa_matcap(nt, spec, base_socket, state)
-    base_socket = _build_wuwa_hair(nt, spec, base_socket, state)
-    base_socket = _build_wuwa_face(nt, spec, base_socket, state)
-    base_socket = _build_wuwa_eye(nt, spec, base_socket, state)
-    base_socket = _build_wuwa_generic_emission(nt, spec, base_socket, state)
+    if enable_toon:
+        base_socket = _build_wuwa_ramp(nt, spec, base_socket, state)
+    if enable_matcap:
+        base_socket = _build_wuwa_matcap(nt, spec, base_socket, state)
+    if enable_toon:
+        base_socket = _build_wuwa_hair(nt, spec, base_socket, state)
+        base_socket = _build_wuwa_face(nt, spec, base_socket, state)
+    if enable_emission:
+        base_socket = _build_wuwa_eye(nt, spec, base_socket, state)
+        base_socket = _build_wuwa_generic_emission(nt, spec, base_socket, state)
     base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
     if base_sock is not None and base_socket is not None:
         spn._set_or_link(nt, base_sock, base_socket)
@@ -1700,6 +1755,72 @@ def _find_wuwa_outline_shell(objects, source_name, outline_name):
                 return candidate
     except Exception:
         pass
+    return None
+
+
+def remove_wuwa_outline_shells_for_source(source):
+    """Remove any generated outline shells belonging to source."""
+    if source is None:
+        return 0
+    source_name = getattr(source, "name", None)
+    if not source_name:
+        return 0
+    objects = getattr(getattr(bpy, "data", None), "objects", None)
+    if objects is None:
+        return 0
+    removed = 0
+    try:
+        candidates = list(objects)
+    except Exception:
+        return 0
+    for candidate in candidates:
+        if candidate is source:
+            continue
+        if not _is_wuwa_outline_shell(candidate, source_name):
+            continue
+        try:
+            try:
+                objects.remove(candidate, do_unlink=True)
+            except TypeError:
+                objects.remove(candidate)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def update_wuwa_outline_shell(obj, options):
+    """Create/refresh or remove the outline shell according to options."""
+    if obj is None or getattr(obj, "type", None) != "MESH":
+        return None
+    has_character_family = False
+    try:
+        for slot in obj.material_slots:
+            mat = getattr(slot, "material", None)
+            if mat is None:
+                continue
+            try:
+                family = mat.get("ueviewer_wuwa_family", None)
+            except Exception:
+                family = None
+            if family in ("body", "hair", "face"):
+                has_character_family = True
+                break
+    except Exception:
+        return None
+    if not has_character_family:
+        return None
+    if bool(getattr(options, "enable_wuwa_outline", True)):
+        objects = getattr(getattr(bpy, "data", None), "objects", None)
+        if objects is not None:
+            source_name = getattr(obj, "name", None)
+            if source_name:
+                outline_name = source_name + _WUWA_OUTLINE_SUFFIX
+                existing = _find_wuwa_outline_shell(objects, source_name, outline_name)
+                if existing is not None:
+                    return existing
+        return ensure_wuwa_outline_shell(obj, options)
+    remove_wuwa_outline_shells_for_source(obj)
     return None
 
 

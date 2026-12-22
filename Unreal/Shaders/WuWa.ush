@@ -396,12 +396,19 @@ void PixelShaderMain()
 
 #if WUWA_IS_EYE
 	// Eye: EM + HeightLight emission scaled by LightEmissiveInt, plus EmissionColor.
+	// EM/HeightLight are channel-packed masks: the EM sheet is green-screen
+	// keyed and the highlight sheet encodes shape in R/B. Sample them as masks
+	// instead of adding raw RGB, which would paint the eyes neon green/magenta.
 	vec3 eyeEmission = vec3(0.0);
 #if WUWA_HAS_EYEEM
-	eyeEmission += texture2D(wuwaEyeEmTex, uv).rgb;
+	vec4 emSample = texture2D(wuwaEyeEmTex, uv);
+	float emKey = max(emSample.r, emSample.b);
+	eyeEmission += vec3(emSample.r, min(emSample.g, emKey), emSample.b);
 #endif
 #if WUWA_HAS_EYEHI
-	eyeEmission += texture2D(wuwaEyeHiTex, uv).rgb;
+	vec3 hiSample = texture2D(wuwaEyeHiTex, uv).rgb;
+	float hiMask = max(hiSample.r, hiSample.b);
+	eyeEmission += vec3(hiMask) * vec3(0.745, 0.563, 0.533) * 0.45;
 #endif
 	eyeEmission *= max(wuwaLightEmissive, 1.0) * 0.35;
 	eyeEmission += wuwaEmissionColor.rgb;
