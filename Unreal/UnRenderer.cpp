@@ -1254,12 +1254,23 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	const FSPMaterialSpec* Spec = Params.SP;
 	if (!Spec || Spec->ShaderFailed) return false;
 
+	EWuWaFamily Family = Spec->WuWaFamily;
+	if (Family == EWuWaFamily::Unknown) Family = WuWaClassifyFamily(*Spec);
+	// Effect materials mirror the Blender effect graph: no normal map, PBR, ramp,
+	// matcap, hair or face features; only base color, FxMap emission and scrolling.
+	bool bEffect = (Family == EWuWaFamily::Effect);
+
 	int MaxUnits = SPGetMaxTextureImageUnits();
 	FSPTexturePlan Plan;
 	SPPlanFixedRole(Plan, Spec, ESPTextureRole::BaseMap, 0, MaxUnits);
-	SPPlanFixedRole(Plan, Spec, ESPTextureRole::NormalMap, 1, MaxUnits);
+	if (!bEffect)
+		SPPlanFixedRole(Plan, Spec, ESPTextureRole::NormalMap, 1, MaxUnits);
 
-	int NextUnit = 2;
+	int NextUnit = bEffect ? 1 : 2;
+	static const ESPTextureRole EffectRoles[] =
+	{
+		ESPTextureRole::FxMap, ESPTextureRole::DetailMap, ESPTextureRole::NoiseMask,
+	};
 	static const ESPTextureRole OptionalRoles[] =
 	{
 		ESPTextureRole::Ramp, ESPTextureRole::RegionId, ESPTextureRole::TypeMask,
@@ -1268,10 +1279,12 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 		ESPTextureRole::SecondMap, ESPTextureRole::NoiseMask, ESPTextureRole::DetailMap,
 		ESPTextureRole::DissolveMap,
 	};
-	for (int i = 0; i < ARRAY_COUNT(OptionalRoles); i++)
+	const ESPTextureRole* Roles = bEffect ? EffectRoles : OptionalRoles;
+	int RoleCount = bEffect ? ARRAY_COUNT(EffectRoles) : ARRAY_COUNT(OptionalRoles);
+	for (int i = 0; i < RoleCount; i++)
 	{
 		if (NextUnit >= MaxUnits) break;
-		SPPlanOptionalRole(Plan, Spec, OptionalRoles[i], NextUnit, MaxUnits);
+		SPPlanOptionalRole(Plan, Spec, Roles[i], NextUnit, MaxUnits);
 	}
 
 #define WUWA_UNIT(role) (Plan.Unit[(int)ESPTextureRole::role])
@@ -1309,14 +1322,17 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	SPBindRoleTexture(Plan, Spec, ESPTextureRole::DissolveMap, SPFB_White);
 	glActiveTexture(GL_TEXTURE0);
 
-	EWuWaFamily Family = Spec->WuWaFamily;
-	if (Family == EWuWaFamily::Unknown) Family = WuWaClassifyFamily(*Spec);
 	bool bMasked = Spec->bIsMasked || Spec->BlendMode == BLEND_Masked;
 	bool bTranslucent = !bMasked && Spec->BlendMode != BLEND_Opaque;
 	bool bUsePBR = WuWaGetSwitch(Spec, "UsePBR", false);
 	bool bRamp = WuWaGetSwitch(Spec, "UseRampColor", true);
 	bool bMatcap = WuWaGetSwitch(Spec, "UseMatCap", true);
 	bool bTypeMask = WuWaGetSwitch(Spec, "UseTypeMask", false);
+	bool bUseSDFShadow = WuWaGetSwitch(Spec, "UseSDFShadow", false);
+	// Shared formula gating: hair features for hair family or HairUv + SignalMask;
+	// face features for face family or SignalMask + UseSDFShadow.
+	bool bHairFeatures = !bEffect && (Family == EWuWaFamily::Hair || (HasHairUv && HasSignal));
+	bool bFaceFeatures = !bEffect && (Family == EWuWaFamily::Face || (HasSignal && bUseSDFShadow));
 
 	FLinearColor Emissive;
 	Emissive.Set(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1349,6 +1365,8 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 		WUWA_DEFINE(Family == EWuWaFamily::Hair, "WUWA_IS_HAIR");
 		WUWA_DEFINE(Family == EWuWaFamily::Face, "WUWA_IS_FACE");
 		WUWA_DEFINE(Family == EWuWaFamily::Eye, "WUWA_IS_EYE");
+		WUWA_DEFINE(bHairFeatures, "WUWA_HAIR_FEATURES");
+		WUWA_DEFINE(bFaceFeatures, "WUWA_FACE_FEATURES");
 		WUWA_DEFINE(Family == EWuWaFamily::Effect, "WUWA_IS_EFFECT");
 		WUWA_DEFINE(Family == EWuWaFamily::Outline, "WUWA_IS_OUTLINE");
 		WUWA_DEFINE(Family == EWuWaFamily::Stencil, "WUWA_IS_STENCIL");
@@ -1417,6 +1435,13 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	Spec->GetScalar("Roughness", Roughness);
 	if (!Spec->GetScalar("Ambient Occlusion", AO)) Spec->GetScalar("AO", AO);
 	float Specular = SPGetScalar(Spec, "Specular", 0.2f);
+	if (bEffect)
+	{
+		// Blender effect graphs leave Principled Metallic/Roughness/AO at defaults.
+		Metallic = 0.0f;
+		Roughness = 0.5f;
+		AO = 1.0f;
+	}
 	shader.SetUniform("wuwaPbrFallback", SPVec4(Metallic, Roughness, AO, Specular * 5.0f));
 
 	shader.SetUniform("wuwaRampInt", SPGetScalar(Spec, "RampInt", 0.3f));
@@ -1444,7 +1469,16 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 
 	shader.SetUniform("wuwaBaseColorTint", SPVec4(SPGetVector(Spec, "BaseColorTint", 1.0f, 1.0f, 1.0f, 1.0f)));
 	FLinearColor BaseFallback;
-	if (!Spec->GetVector("BaseColorTint", BaseFallback))
+	if (bEffect)
+	{
+		// Effect base fallback order: EmissiveColor -> BaseColor -> neutral 0.8.
+		if (!Spec->GetVector("EmissiveColor", BaseFallback))
+		{
+			if (!Spec->GetVector("BaseColor", BaseFallback))
+				BaseFallback.Set(0.8f, 0.8f, 0.8f, 1.0f);
+		}
+	}
+	else if (!Spec->GetVector("BaseColorTint", BaseFallback))
 	{
 		if (!Spec->GetVector("BaseColor", BaseFallback))
 			BaseFallback.Set(0.8f, 0.8f, 0.8f, 1.0f);

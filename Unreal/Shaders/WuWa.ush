@@ -269,7 +269,9 @@ void PixelShaderMain()
 	vec3 nRimDir = normalize(tbn * rimDirEye);
 	vec3 worldNormal = normalize(tangentToWorld * normal);
 	vec3 worldViewDir = normalize(objectViewDir);
-	float worldNdotL = dot(worldNormal, normalize(wuwaLightDir));
+	// Shared WuWa light: L is the normalized default/world light direction.
+	vec3 wuwaLightN = normalize(wuwaLightDir);
+	float worldNdotL = dot(worldNormal, wuwaLightN);
 	float uLit = clamp(worldNdotL * 0.5 + 0.5, 0.0, 1.0);
 
 #if WUWA_HAS_RAMP
@@ -309,11 +311,47 @@ void PixelShaderMain()
 #endif
 #endif
 
-#if WUWA_IS_HAIR
-	// Secondary hair features (HM/HN flow highlight and gradient) are added in Task 9.
+#if WUWA_HAIR_FEATURES
+	// Hair: HM (SignalMask) / HN (HairUv) flow streak highlight, AO shade and gradient tint.
+#if WUWA_HAS_SIGNAL
+	vec3 hairHM = texture2D(wuwaSignalTex, uv).rgb;
+#else
+	vec3 hairHM = vec3(1.0);
 #endif
-#if WUWA_IS_FACE
-	// Secondary face SDF shadow features are added in Task 9.
+#if WUWA_HAS_HAIRUV
+	vec3 hairHN = texture2D(wuwaHairUvTex, uv).rgb;
+#else
+	vec3 hairHN = vec3(0.5, 0.5, 0.0);
+#endif
+	vec2 hairFlow = hairHN.rg * 2.0 - 1.0;
+	vec2 hairFlowN = worldNormal.xy + hairFlow * 0.35;
+	hairFlowN = hairFlowN / max(length(hairFlowN), 0.0001);
+	vec2 hairFlowL = wuwaLightN.xy + vec2(0.0001);
+	hairFlowL = hairFlowL / max(length(hairFlowL), 0.0001);
+	float hairStreak = clamp(0.5 + 0.5 * dot(hairFlowN, hairFlowL), 0.0, 1.0);
+	float hairHighlight = clamp(hairHM.r * (0.35 + 0.65 * smoothstep(0.45, 0.75, hairStreak)), 0.0, 1.0);
+	baseColor *= mix(1.0, 0.65 + 0.35 * hairHM.b, 0.5);
+	baseColor = mix(baseColor, baseColor * 1.35 + hairHM.r * 0.20, hairHighlight * 0.60);
+	if (wuwaHairGradient > 0.0)
+	{
+		vec3 hairTint = mix(wuwaExtraShadowColor.rgb, wuwaBaseColorTint.rgb, uLit);
+		baseColor = mix(baseColor, baseColor * hairTint, clamp(wuwaHairGradient, 0.0, 1.0));
+	}
+#endif
+
+#if WUWA_FACE_FEATURES
+	// Face: SDF threshold shadow and optional SDF color tint.
+#if WUWA_HAS_SIGNAL
+	float faceSdf = texture2D(wuwaSignalTex, uv).r;
+#else
+	float faceSdf = 0.5;
+#endif
+	float faceThreshold = mix(0.35, 0.65, faceSdf);
+	float faceWidth = clamp(0.08 + wuwaSdfSmoothness * 4.0, 0.03, 0.25);
+	float faceShadow = smoothstep(faceThreshold - faceWidth, faceThreshold + faceWidth, uLit);
+	baseColor *= mix(0.75, 1.0, faceShadow);
+	// wuwaSdfColor is zero when the vector is absent or zero, so this add is a no-op then.
+	baseColor += wuwaSdfColor.rgb * (1.0 - faceShadow) * 0.25;
 #endif
 
 	vec3 keyColor = diffuse.rgb;
@@ -352,6 +390,31 @@ void PixelShaderMain()
 	vec3 envF0 = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - worldNdotV, 5.0);
 	float envSpecLevel = mix(0.15, 1.0, metallic) * pow(1.0 - roughness * 0.82, 2.0);
 	color += hdriSpecular * envF0 * envSpecLevel * mix(1.0, ao, 0.35);
+#endif
+
+#if WUWA_IS_EYE
+	// Eye: EM + HeightLight emission scaled by LightEmissiveInt, plus EmissionColor.
+	vec3 eyeEmission = vec3(0.0);
+#if WUWA_HAS_EYEEM
+	eyeEmission += texture2D(wuwaEyeEmTex, uv).rgb;
+#endif
+#if WUWA_HAS_EYEHI
+	eyeEmission += texture2D(wuwaEyeHiTex, uv).rgb;
+#endif
+	eyeEmission *= max(wuwaLightEmissive, 1.0) * 0.35;
+	eyeEmission += wuwaEmissionColor.rgb;
+	color += eyeEmission;
+#endif
+
+#if WUWA_IS_EFFECT
+	// Effect: FxMap (scrolling) or EmissiveColor emission scaled by EmissiveStrength.
+	vec2 effectUV = uv + wuwaTimeScale.xy * wuwaTime;
+#if WUWA_HAS_FX
+	vec3 effectEmission = texture2D(wuwaFxTex, effectUV).rgb;
+#else
+	vec3 effectEmission = wuwaEmissionColor.rgb;
+#endif
+	color += effectEmission * max(wuwaEmissiveStrength, 0.0);
 #endif
 
 #if WUWA_HAS_EMISSIVE && !WUWA_IS_OUTLINE && !WUWA_IS_STENCIL && !WUWA_IS_EYE && !WUWA_IS_EFFECT
