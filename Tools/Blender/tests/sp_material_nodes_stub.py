@@ -72,7 +72,7 @@ NODE_SOCKETS = {
     "ShaderNodeMix": (["Factor", "FactorVec", "A_Float", "B_Float", "A_Vec", "B_Vec", "A_Color", "B_Color"], ["ResultFloat", "ResultVec", "ResultColor"]),
     "ShaderNodeMixRGB": (["Fac", "Color1", "Color2"], ["Color"]),
     "ShaderNodeRGBToBW": (["Color"], ["Val"]),
-    "ShaderNodeSeparateColor": (["Color"], ["Red", "Green", "Blue"]),
+    "ShaderNodeSeparateColor": (["Color"], ["Red", "Green", "Blue", "Alpha"]),
     "ShaderNodeSeparateXYZ": (["Vector"], ["X", "Y", "Z"]),
     "ShaderNodeCombineXYZ": (["X", "Y", "Z"], ["Vector"]),
     "ShaderNodeMapping": (["Vector", "Location", "Rotation", "Scale"], ["Vector"]),
@@ -82,6 +82,9 @@ NODE_SOCKETS = {
     "ShaderNodeTexNoise": (["Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity", "Distortion"], ["Fac", "Color"]),
     "ShaderNodeVectorMath": (["Vector", "Vector", "Vector"], ["Vector", "Value"]),
     "ShaderNodeTexWhiteNoise": (["Vector", "W"], ["Value", "Color"]),
+    "ShaderNodeVectorTransform": (["Vector", "Vector"], ["Vector"]),
+    "ShaderNodeNewGeometry": ([], ["Normal"]),
+    "ShaderNodeMapRange": (["Value", "From Min", "From Max", "To Min", "To Max"], ["Result"]),
 }
 NODE_SOCKETS["ShaderNodeSeparateRGB"] = NODE_SOCKETS["ShaderNodeSeparateColor"]
 NODE_SOCKETS["ShaderNodeCombineRGB"] = (["R", "G", "B"], ["Image"])
@@ -98,6 +101,8 @@ class FakeNode:
         self.operation = ""
         self.blend_type = ""
         self.data_type = "FLOAT"
+        self.extension = "REPEAT"
+        self.interpolation = "Linear"
         self.use_clamp = False
         ins, outs = NODE_SOCKETS.get(node_type, (["Input"], ["Output"]))
         self.inputs = FakeSockets(self, list(ins), False)
@@ -274,6 +279,7 @@ class FakeMaterial(dict):
         self.blend_method = "OPAQUE"
         self.shadow_method = "OPAQUE"
         self.surface_render_method = "DITHERED"
+        self.alpha_threshold = 0.5
         self.use_backface_culling = False
 
     def __bool__(self):
@@ -579,4 +585,119 @@ with tempfile.TemporaryDirectory() as td:
     assert float(bsdf_pbr_generic.inputs["Emission Strength"].default_value) == 0.0
     reset_features()
 
-    print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))
+with tempfile.TemporaryDirectory() as wd:
+    for tex_name in ("T_Body_D", "T_Body_N", "T_Ramp", "T_RGID", "T_FTM", "T_MC"):
+        Path(wd, tex_name + ".png").write_bytes(b"png")
+    body_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaBody",
+        "master": "wuwa",
+        "blendMode": "masked",
+        "twoSided": True,
+        "isMasked": True,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "body",
+        "ancestors": ["M_CharV2_Com", "MI_WuWaBody"],
+        "textures": {
+            "MainTex": "T_Body_D",
+            "Normal_Roughness_Metallic": "T_Body_N",
+            "TypeMask": "T_FTM",
+            "RegionIDTex": "T_RGID",
+            "Ramp": "T_Ramp",
+            "MatCapTex": "T_MC",
+        },
+        "roles": {
+            "base_map": "T_Body_D", "normal_map": "T_Body_N",
+            "type_mask": "T_FTM", "region_id": "T_RGID",
+            "ramp": "T_Ramp", "matcap": "T_MC",
+        },
+        "scalars": {},
+        "vectors": {},
+        "switches": {},
+    }
+    with open(Path(wd) / "MI_WuWaBody.spmat.json", "w", encoding="utf-8") as f:
+        json.dump(body_json, f)
+    wuwa_options = Options()
+    wuwa_options.invert_normal_y = True
+    wuwa_options.blend_method = "CLIP"
+    mat_wuwa = FakeMaterial("MI_WuWaBody")
+    obj_wuwa = types.SimpleNamespace(type="MESH", material_slots=[types.SimpleNamespace(material=mat_wuwa)])
+    count_wuwa = mb.setup_material_for_object(obj_wuwa, [wd], wuwa_options)
+    assert count_wuwa == 1, count_wuwa
+    assert mat_wuwa["ueviewer_wuwa_material"] == 1
+    assert mat_wuwa["ueviewer_wuwa_family"] == "body"
+    assert mat_wuwa["ueviewer_wuwa_has_alpha"] is True
+    wuwa_nodes = {n.name: n for n in mat_wuwa.node_tree.nodes}
+    for expected in ("WUWA_Output", "WUWA_Principled", "WUWA_Tex_base", "WUWA_Tex_normal",
+                     "WUWA_NormalReconstruct", "WUWA_PbrSeparate", "WUWA_AlphaClip"):
+        assert expected in wuwa_nodes, "missing WuWa node " + expected
+    bsdf_wuwa = wuwa_nodes["WUWA_Principled"]
+    assert bsdf_wuwa.inputs["Metallic"].is_linked
+    assert bsdf_wuwa.inputs["Roughness"].is_linked
+    assert bsdf_wuwa.inputs["Base Color"].is_linked
+    assert bsdf_wuwa.inputs["Normal"].is_linked
+    assert bsdf_wuwa.inputs["Alpha"].is_linked
+    assert not bsdf_wuwa.inputs["Emission Color"].is_linked
+    alpha_link = bsdf_wuwa.inputs["Alpha"].links[0]
+    clip_node = alpha_link.from_node
+    assert clip_node.name == "WUWA_AlphaClip"
+    assert clip_node.operation == "GREATER_THAN"
+    assert abs(float(clip_node.inputs[1].default_value) - 0.333) < 1e-6
+    assert mat_wuwa.blend_method == "CLIP", mat_wuwa.blend_method
+    assert mat_wuwa.surface_render_method == "DITHERED"
+    assert mat_wuwa.use_backface_culling is False
+    assert abs(float(mat_wuwa.alpha_threshold) - 0.333) < 1e-6
+    base_image = wuwa_nodes["WUWA_Tex_base"].image
+    normal_image = wuwa_nodes["WUWA_Tex_normal"].image
+    assert base_image.colorspace_settings.name == "sRGB"
+    assert normal_image.colorspace_settings.name == "Non-Color"
+    assert base_image.alpha_mode == "CHANNEL_PACKED"
+    assert normal_image.alpha_mode == "CHANNEL_PACKED"
+    sep_wuwa = wuwa_nodes["WUWA_PbrSeparate"]
+    b_sock = sep_wuwa.outputs["Blue"] if "Blue" in sep_wuwa.outputs else sep_wuwa.outputs["B"]
+    a_sock = sep_wuwa.outputs["Alpha"] if "Alpha" in sep_wuwa.outputs else sep_wuwa.outputs["A"]
+    reconstruct = wuwa_nodes["WUWA_NormalReconstruct"]
+    assert not any(link.from_socket is b_sock for link in reconstruct.inputs["Z"].links), \
+        "normal B channel must not feed reconstructed Z"
+    assert bsdf_wuwa.inputs["Metallic"].links[0].from_socket is b_sock
+    assert bsdf_wuwa.inputs["Roughness"].links[0].from_socket is a_sock
+    count_before_tuning = len(mat_wuwa.node_tree.nodes)
+    assert mb.update_material_shader_params(mat_wuwa, wuwa_options)
+    assert len(mat_wuwa.node_tree.nodes) == count_before_tuning
+    assert all(name in {n.name for n in mat_wuwa.node_tree.nodes} for name in
+               ("WUWA_Output", "WUWA_Principled", "WUWA_Tex_base", "WUWA_Tex_normal",
+                "WUWA_NormalReconstruct", "WUWA_PbrSeparate", "WUWA_AlphaClip"))
+    assert bsdf_wuwa.inputs["Base Color"].is_linked
+    assert bsdf_wuwa.inputs["Alpha"].is_linked
+
+    param_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaParamOnly",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "generic",
+        "ancestors": ["M_WuWaGeneric", "MI_WuWaParamOnly"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {"BaseColorTint": [0.2, 0.4, 0.6, 1.0]},
+        "switches": {},
+    }
+    with open(Path(wd) / "MI_WuWaParamOnly.spmat.json", "w", encoding="utf-8") as f:
+        json.dump(param_json, f)
+    mat_param = FakeMaterial("MI_WuWaParamOnly")
+    obj_param = types.SimpleNamespace(type="MESH", material_slots=[types.SimpleNamespace(material=mat_param)])
+    assert mb.setup_material_for_object(obj_param, [wd], wuwa_options) == 1
+    param_nodes = {n.name: n for n in mat_param.node_tree.nodes}
+    assert "WUWA_Principled" in param_nodes
+    assert mat_param["ueviewer_wuwa_material"] == 1
+    assert mat_param["ueviewer_wuwa_family"] == "generic"
+    assert not any(n.type == "TEXIMAGE" for n in mat_param.node_tree.nodes)
+    param_base = param_nodes["WUWA_Principled"].inputs["Base Color"]
+    assert not param_base.is_linked
+    assert tuple(round(float(v), 4) for v in param_base.default_value[:3]) == (0.2, 0.4, 0.6)
+
+print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))

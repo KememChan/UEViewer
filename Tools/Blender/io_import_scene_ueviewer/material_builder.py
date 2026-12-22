@@ -61,6 +61,7 @@ class MaterialOptions:
         self.enable_fire_glitter = False
         self.enable_matcap = False
         self.enable_reactor = False
+        self.enable_wuwa_outline = True
 
 
 def options_from_props(props, base=None):
@@ -82,6 +83,7 @@ def options_from_props(props, base=None):
     opts.enable_fire_glitter = bool(getattr(props, "enable_fire_glitter", opts.enable_fire_glitter))
     opts.enable_matcap = bool(getattr(props, "enable_matcap", opts.enable_matcap))
     opts.enable_reactor = bool(getattr(props, "enable_reactor", opts.enable_reactor))
+    opts.enable_wuwa_outline = bool(getattr(props, "enable_wuwa_outline", opts.enable_wuwa_outline))
     return opts
 
 
@@ -843,19 +845,34 @@ def setup_material(mat, search_dirs, options):
     except Exception:
         sp_spec = None
     if sp_spec is not None and sp_spec.is_recognized():
-        try:
+        if getattr(sp_spec, "is_wuwa", False):
             try:
-                from . import sp_material_nodes
-            except ImportError:
-                import sp_material_nodes
-            if sp_material_nodes.build_silverpalace_material(mat, sp_spec, search_dirs, options):
                 try:
-                    mat["ueviewer_search_dirs"] = json.dumps(list(search_dirs or []))
-                except Exception:
-                    pass
-                return True
-        except Exception as exc:
-            print(f"[UEViewer] Silver Palace material setup failed for {mat.name}: {exc}; using legacy path")
+                    from . import wuwa_material_nodes
+                except ImportError:
+                    import wuwa_material_nodes
+                if wuwa_material_nodes.build_wuwa_material(mat, sp_spec, search_dirs, options):
+                    try:
+                        mat["ueviewer_search_dirs"] = json.dumps(list(search_dirs or []))
+                    except Exception:
+                        pass
+                    return True
+            except Exception as exc:
+                print(f"[UEViewer] WuWa material setup failed for {mat.name}: {exc}; using legacy path")
+        else:
+            try:
+                try:
+                    from . import sp_material_nodes
+                except ImportError:
+                    import sp_material_nodes
+                if sp_material_nodes.build_silverpalace_material(mat, sp_spec, search_dirs, options):
+                    try:
+                        mat["ueviewer_search_dirs"] = json.dumps(list(search_dirs or []))
+                    except Exception:
+                        pass
+                    return True
+            except Exception as exc:
+                print(f"[UEViewer] Silver Palace material setup failed for {mat.name}: {exc}; using legacy path")
 
     mat_info = MaterialInfo(mat.name)
     mat_path = find_mat_file(mat.name, search_dirs)
@@ -897,6 +914,18 @@ def update_material_shader_params(material, options):
     """
     if not material or not material.use_nodes or not material.node_tree:
         return False
+
+    # WuWa materials use a dedicated candidate graph and live-tuning path.
+    if material.get("ueviewer_wuwa_material", 0):
+        try:
+            try:
+                from . import wuwa_material_nodes
+            except ImportError:
+                import wuwa_material_nodes
+            return wuwa_material_nodes.update_wuwa_material_tuning(material, options)
+        except Exception as exc:
+            print(f"[UEViewer] WuWa material tuning failed for {material.name}: {exc}")
+            return False
 
     # Silver Palace materials use an explicit SP tuning node group.
     is_sp_material = bool(material.get("ueviewer_sp_material", 0))
