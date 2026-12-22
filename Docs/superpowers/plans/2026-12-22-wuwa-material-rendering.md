@@ -74,7 +74,10 @@ Both wuwa_material_nodes.py (Task 5/6) and Unreal/Shaders/WuWa.ush (Task 8/9) im
   - emission = (FxMap.rgb if present else EmissiveColor.rgb if present else black) * max(EmissiveStrength, 0.0) (default 1.0).
   - Scroll UV for FxMap/DetailMap/NoiseMask by vec2(timeScaleR, timeScaleG) * time when those scalars are non-zero; Blender uses Mapping nodes + frame driver, viewer uses wuwaTime.
 - **Outline (family == outline):** flat output: base = BaseMap.rgb if present else vec3(0.02,0.02,0.02); emission = black; ignore PBR/ramp. Stencil (family == stencil): visible output alpha 0 / fully transparent, not an opaque surface.
-- **Generic fallback:** base color from BaseMap/vector BaseColorTint/BaseColor/neutral 0.8, emission from EmissiveColor/vector if present; no node crash when no textures/params exist. Opaque materials ignore MainTex alpha; masked uses OpacityIntensity (default OpacityStrength, default 1) then clip; translucent/additive use blend state.
+- **Generic fallback:** base color from BaseMap/vector BaseColorTint/BaseColor/neutral 0.8, emission from EmissiveColor (Emissive alias if EmissiveColor absent)/vector if present; no node crash when no textures/params exist. Opaque materials ignore MainTex alpha; masked uses OpacityIntensity (default OpacityStrength, default 1) then clip; translucent/additive use blend state.
+- **Hair feature gating:** Hair family always gets hair shading. Body/Generic/Unknown may use the role-pair fallback only when HairUv is a real non-placeholder binding AND SignalMask is a genuine hair mask (_HM/HairMask, never _SDF/placeholder). Face/Eye/Outline/Stencil/Effect/Weapon never get hair features from inherited root-default roles.
+- **Matcap normal:** matcap UV uses the post-normal-map world normal when a normal map exists, matching the viewer.
+- **Deferred scope (documented in Tools/Blender/README.md for user acceptance):** SecondMap base blending, DissolveMap cutoff/alpha, DetailMap/NoiseMask visual sampling, Fresnel/rim terms, flow/distortion/rotation/tiling beyond FxMap scroll (timeScaleR/G), vertex-color outline mask/width, and the viewer auto outline shell pass. Roles for these maps are still exported/parsed, but they have no visual effect unless listed as supported above.
 
 ---
 
