@@ -834,11 +834,11 @@ with tempfile.TemporaryDirectory() as wd:
     clip_node = alpha_link.from_node
     assert clip_node.name == "WUWA_AlphaClip"
     assert clip_node.operation == "GREATER_THAN"
-    assert abs(float(clip_node.inputs[1].default_value) - 0.333) < 1e-6
+    assert abs(float(clip_node.inputs[1].default_value) - 0.02) < 1e-6
     assert mat_wuwa.blend_method == "CLIP", mat_wuwa.blend_method
     assert mat_wuwa.surface_render_method == "DITHERED"
     assert mat_wuwa.use_backface_culling is False
-    assert abs(float(mat_wuwa.alpha_threshold) - 0.333) < 1e-6
+    assert abs(float(mat_wuwa.alpha_threshold) - 0.02) < 1e-6
     base_image = wuwa_nodes["WUWA_Tex_base"].image
     normal_image = wuwa_nodes["WUWA_Tex_normal"].image
     assert base_image.colorspace_settings.name == "sRGB"

@@ -1420,6 +1420,11 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	float Clip = Spec->OpacityMaskClipValue;
 	if (Clip < 0.0f) Clip = 0.0f;
 	if (Clip > 1.0f) Clip = 1.0f;
+	// WuWa _D alpha content is often ~0.4 (with 0 in UV padding). Clipping at the
+	// nominal 0.333 threshold makes bilinear/mipmap edge samples transparent and
+	// erodes garment/collar edges. Keep only a near-zero cutoff so real padding
+	// stays hidden without clipping opaque texels.
+	if (Clip > 0.02f) Clip = 0.02f;
 	shader.SetUniform("wuwaClip", Clip);
 
 	float Opacity;

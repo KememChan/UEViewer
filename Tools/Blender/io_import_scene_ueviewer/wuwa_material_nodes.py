@@ -96,6 +96,15 @@ def _wuwa_texture(nt, role, spec, search_dirs, is_color, loc=(0, 0)):
     return node
 
 
+WUWA_MASK_EDGE_CLIP = 0.02
+
+
+def _wuwa_effective_mask_clip(spec):
+    """Cap the nominal WuWa mask threshold so ~0.4-alpha texel edges do not erode."""
+    raw = max(0.0, min(1.0, float(getattr(spec, "opacity_mask_clip", 0.333))))
+    return min(raw, WUWA_MASK_EDGE_CLIP)
+
+
 def _resolve_wuwa_blend(spec, options):
     """Return (masked, translucent, blend_mode) for a WuWa spec."""
     blend_mode = getattr(spec, "blend_mode", "opaque") or "opaque"
@@ -118,7 +127,7 @@ def _apply_wuwa_material_state(material, spec, options, has_alpha):
         # Stencil materials are always fully transparent and never occlude.
         masked = False
         translucent = True
-    clip = max(0.0, min(1.0, float(getattr(spec, "opacity_mask_clip", 0.333))))
+    clip = _wuwa_effective_mask_clip(spec)
     if masked:
         blend = getattr(options, "blend_method", "CLIP") or "CLIP"
         render_method = "DITHERED"
@@ -272,7 +281,7 @@ def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):
             name="WUWA_OpacityStrength", loc=(-40, 540),
         )
     if masked:
-        threshold = max(0.0, min(1.0, float(getattr(spec, "opacity_mask_clip", 0.333))))
+        threshold = _wuwa_effective_mask_clip(spec)
         # Explicit greater-than clip keeps masked cloth crisp under Blender 4.2's
         # DITHERED render method instead of letting fractional alpha ghost through.
         alpha_source = spn._math(
