@@ -15,6 +15,7 @@ from collections import OrderedDict
 # Master kinds (mirror Unreal/UnrealMaterial/SilverPalaceMaterialSpec.h).
 MASTER_UNKNOWN = "unknown"
 MASTER_GENERIC = "generic"
+MASTER_WUWA = "wuwa"
 MASTER_REACTOR = "reactor"
 MASTER_CHARACTER_PBR = "character_pbr"
 MASTER_SKIN = "skin"
@@ -29,6 +30,7 @@ MASTER_HAIR_FIRE = "hair_fire"
 
 MASTER_NAMES = (
     MASTER_GENERIC,
+    MASTER_WUWA,
     MASTER_REACTOR,
     MASTER_CHARACTER_PBR,
     MASTER_SKIN,
@@ -248,6 +250,15 @@ def classify_texture_role(param_name, texture_name=None):
         "backface" in p
         or p in ("normalmap2", "normal map2", "basemap2", "mra map2")
     ):
+        return ROLE_NONE
+
+    # Generic auxiliary/secondary slots (including Wuthering Waves' Second_RGB,
+    # TypeMask, RegionIDTex, Ramp and R_Noise_A_Mask) must not fall through to
+    # the texture-name suffix heuristic and steal BaseMap/NormalMap roles.
+    if any(token in p for token in (
+        "second", "typemask", "type mask", "regionid", "region id",
+        "ramp", "rnoise", "r noise",
+    )):
         return ROLE_NONE
 
     # HairFire short parameter/texture names.
@@ -611,6 +622,72 @@ class SPMaterialSpec:
         )
 
 
+def is_wuwa_material_textures(textures):
+    """Return True when texture parameter names match Wuthering Waves materials."""
+    if not isinstance(textures, dict) or not textures:
+        return False
+    keys = {normalize_param_name(key) for key in textures.keys()}
+    markers = {
+        "maintex", "typemask", "regionidtex",
+        "normal_roughness_metallic", "second_rgb", "r_noise_a_mask",
+    }
+    if len(keys & markers) >= 2:
+        return True
+    return "maintex" in keys and bool(keys & {
+        "typemask", "normal_roughness_metallic", "second_rgb",
+        "regionidtex", "r_noise_a_mask", "ramp", "em",
+        "heightlightmap", "masktex",
+    })
+
+
+def is_wuwa_material_spec(spec):
+    if spec is None:
+        return False
+    if is_wuwa_material_textures(getattr(spec, "textures", None)):
+        return True
+    for ancestor in getattr(spec, "ancestors", None) or []:
+        if "charv2" in normalize_param_name(ancestor):
+            return True
+    return False
+
+
+def derive_wuwa_roles(textures):
+    """Resolve only Wuthering Waves' primary base/normal/matcap texture slots."""
+    normalized = OrderedDict()
+    for key, value in (textures or {}).items():
+        nk = normalize_param_name(key)
+        tv = _texture_name_from_value(value)
+        if nk and tv:
+            normalized[nk] = tv
+
+    def pick(keys):
+        for key in keys:
+            value = normalized.get(key)
+            if value:
+                return value
+        return None
+
+    roles = OrderedDict()
+    base = pick(("maintex", "main tex", "diffuse", "basemap", "base_map", "basecolor", "base color"))
+    normal = pick(("normal_roughness_metallic", "normalmap", "normal map", "normal_map", "normal", "normaltex"))
+    matcap = pick(("matcaptex", "matcap", "matcap map"))
+    if base:
+        roles[ROLE_BASE_MAP] = base
+    if normal:
+        roles[ROLE_NORMAL_MAP] = normal
+    if matcap:
+        roles[ROLE_MATCAP] = matcap
+    return roles
+
+
+def finalize_wuwa_spec(spec):
+    if spec is None:
+        return None
+    spec.master = MASTER_WUWA
+    spec.roles = derive_wuwa_roles(spec.textures)
+    return spec
+
+
 def parse_spmat_json(path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -680,6 +757,8 @@ def parse_spmat_json(path):
         spec.format_version = int(data.get("formatVersion", 1))
     except (TypeError, ValueError):
         spec.format_version = 1
+    if is_wuwa_material_spec(spec):
+        finalize_wuwa_spec(spec)
     return spec
 
 
@@ -1089,6 +1168,8 @@ def _load_material_spec(name, search_dirs, seen):
             if own.get("parent_name"):
                 parent_spec = _load_material_spec(own["parent_name"], search_dirs, seen)
             spec = _build_props_spec(name, own, parent_spec)
+            if is_wuwa_material_spec(spec):
+                finalize_wuwa_spec(spec)
             if spec.is_recognized():
                 return spec
 

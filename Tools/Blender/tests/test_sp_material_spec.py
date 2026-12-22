@@ -75,6 +75,14 @@ class TestNormalizationAndClassification(unittest.TestCase):
             ("BaseMap_Backface", "T_Back_D", "none"),
             ("MRA Map_Backface", "T_Back_MRA", "none"),
             ("NormalMap2", "T_Extra_N", "none"),
+            # Wuthering Waves auxiliary params must not steal roles via _D/_N suffixes.
+            ("MainTex", "T_R2T1AnnaMd10011Cloth01_D", "base_map"),
+            ("Normal_Roughness_Metallic", "T_R2T1AnnaMd10011Cloth01_N", "normal_map"),
+            ("Second_RGB", "T_DefaultColorWhite_D", "none"),
+            ("TypeMask", "T_R2T1AnnaMd10011Cloth01_FTM", "none"),
+            ("RegionIDTex", "T_R2T1AnnaMd10011Cloth01_RGID", "none"),
+            ("Ramp", "T_R2T1AnnaMd10011_Skin", "none"),
+            ("R_Noise_A_Mask", "T_DefaultMaskGreen_M", "none"),
         ]
         for param, tex, expected in cases:
             with self.subTest(param=param, tex=tex):
@@ -574,6 +582,111 @@ BasePropertyOverrides =
         self.assertFalse(rr["fresnel"] or rr["hair"] or rr["eye"])
         self.assertIn("tuning", r)
         self.assertIn("specular_scale", r["tuning"])
+
+    def test_wuwa_material_roles_and_props(self):
+        self.assertEqual(sp.MASTER_WUWA, "wuwa")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharV2_Com.props.txt").write_text(
+                "BlendMode = BLEND_Opaque (0)\nTwoSided = false\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "MI_R2T1AnnaMd10011Cloth01.props.txt").write_text("""Parent = Material3'/Game/Aki/Render/Shaders/Character/M_CharV2_Com.M_CharV2_Com'
+BasePropertyOverrides =
+{
+    bOverride_BlendMode = true
+    BlendMode = BLEND_Masked (1)
+    bOverride_TwoSided = true
+    TwoSided = true
+    bOverride_OpacityMaskClipValue = true
+    OpacityMaskClipValue = 0.3
+}
+TextureParameterValues[8] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Cloth01_D.T_Cloth01_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=TypeMask }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Cloth01_FTM.T_Cloth01_FTM'
+        ParameterName = None
+    }
+    TextureParameterValues[2] =
+    {
+        ParameterInfo = { Name=RegionIDTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Cloth01_RGID.T_Cloth01_RGID'
+        ParameterName = None
+    }
+    TextureParameterValues[3] =
+    {
+        ParameterInfo = { Name=Ramp }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Skin.T_Skin'
+        ParameterName = None
+    }
+    TextureParameterValues[4] =
+    {
+        ParameterInfo = { Name=Normal_Roughness_Metallic }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Cloth01_N.T_Cloth01_N'
+        ParameterName = None
+    }
+    TextureParameterValues[5] =
+    {
+        ParameterInfo = { Name=MatCapTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_MC_premake25_D.T_MC_premake25_D'
+        ParameterName = None
+    }
+    TextureParameterValues[6] =
+    {
+        ParameterInfo = { Name=R_Noise_A_Mask }
+        ParameterValue = Texture2D'/Game/Aki/T_DefaultMaskGreen_M.T_DefaultMaskGreen_M'
+        ParameterName = None
+    }
+    TextureParameterValues[7] =
+    {
+        ParameterInfo = { Name=Second_RGB }
+        ParameterValue = Texture2D'/Game/Aki/T_DefaultColorWhite_D.T_DefaultColorWhite_D'
+        ParameterName = None
+    }
+    TextureParameterValues[8] =
+    {
+        ParameterInfo = { Name=d }
+        ParameterValue = Texture2D'/Game/Aki/T_3XingStar_D.T_3XingStar_D'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            spec = sp.load_sp_material_spec("MI_R2T1AnnaMd10011Cloth01", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "wuwa")
+            self.assertEqual(spec.blend_mode, "masked")
+            self.assertTrue(spec.is_masked)
+            self.assertTrue(spec.two_sided)
+            self.assertAlmostEqual(spec.opacity_mask_clip, 0.3)
+            self.assertEqual(spec.find_texture("base_map"), "T_Cloth01_D")
+            self.assertEqual(spec.find_texture("normal_map"), "T_Cloth01_N")
+            self.assertEqual(spec.find_texture("matcap"), "T_MC_premake25_D")
+
+            # A stale pre-fix WuWa .spmat.json sidecar must still re-derive correct roles.
+            with open(Path(td) / "MI_WuWaStale.spmat.json", "w", encoding="utf-8") as handle:
+                json.dump({
+                    "formatVersion": 1, "name": "MI_WuWaStale", "master": "generic",
+                    "blendMode": "opaque", "twoSided": False,
+                    "textures": {
+                        "maintex": "T_Cloth01_D", "typemask": "T_Cloth01_FTM",
+                        "normal_roughness_metallic": "T_Cloth01_N",
+                        "second_rgb": "T_DefaultColorWhite_D", "d": "T_3XingStar_D",
+                    },
+                    "roles": {"base_map": "T_3XingStar_D"},
+                    "scalars": {}, "vectors": {}, "ancestors": ["M_CharV2_Com", "MI_WuWaStale"],
+                }, handle)
+            stale = sp.load_sp_material_spec("MI_WuWaStale", [td])
+            self.assertIsNotNone(stale)
+            self.assertEqual(stale.master, "wuwa")
+            self.assertEqual(stale.find_texture("base_map"), "T_Cloth01_D")
+            self.assertEqual(stale.find_texture("normal_map"), "T_Cloth01_N")
 
     def test_pure_module_does_not_import_bpy(self):
         self.assertNotIn("bpy", sys.modules)

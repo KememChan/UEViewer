@@ -955,6 +955,11 @@ def _apply_material_state(material, spec, options, has_alpha):
             material.surface_render_method = "BLENDED" if blend == "BLEND" else "DITHERED"
         except Exception:
             pass
+    if masked and hasattr(material, "alpha_threshold"):
+        try:
+            material.alpha_threshold = max(0.0, min(1.0, float(spec.opacity_mask_clip)))
+        except Exception:
+            pass
     try:
         material["ueviewer_sp_default_blend"] = "BLEND" if translucent and not masked else ("CLIP" if masked else "OPAQUE")
         material["ueviewer_sp_has_alpha"] = bool(has_alpha)
