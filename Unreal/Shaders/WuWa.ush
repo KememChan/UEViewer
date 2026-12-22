@@ -81,7 +81,7 @@ uniform vec4 wuwaBaseFallback;
 uniform float wuwaShadowWidth;
 uniform float wuwaShadowProcess;
 uniform vec4 wuwaEmissiveColor;
-// Scaffolding uniforms for secondary family features.
+// Secondary family feature uniforms (hair, face, eye, effect).
 uniform float wuwaSdfSmoothness;
 uniform vec4 wuwaSdfColor;
 uniform vec4 wuwaExtraShadowColor;
@@ -412,7 +412,8 @@ void PixelShaderMain()
 #if WUWA_HAS_FX
 	vec3 effectEmission = texture2D(wuwaFxTex, effectUV).rgb;
 #else
-	vec3 effectEmission = wuwaEmissionColor.rgb;
+	// Effect emission fallback is EmissiveColor (not the eye EmissionColor vector).
+	vec3 effectEmission = wuwaEmissiveColor.rgb;
 #endif
 	color += effectEmission * max(wuwaEmissiveStrength, 0.0);
 #endif

@@ -1489,7 +1489,7 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	shader.SetUniform("wuwaShadowProcess", SPGetScalar(Spec, "ShadowProcess", 0.5f));
 	shader.SetUniform("wuwaEmissiveColor", SPVec4(Emissive));
 
-	// Scaffolding for secondary features (hair, face, eye, effects).
+	// Secondary family features (hair, face, eye, effects).
 	shader.SetUniform("wuwaSdfSmoothness", SPGetScalar(Spec, "SDFSmoothness", 0.001f));
 	shader.SetUniform("wuwaSdfColor", SPVec4(SPGetVector(Spec, "SDFColor", 0.0f, 0.0f, 0.0f, 1.0f)));
 	shader.SetUniform("wuwaExtraShadowColor", SPVec4(SPGetVector(Spec, "ExtraShadowColor", 0.4f, 0.4f, 0.4f, 1.0f)));
