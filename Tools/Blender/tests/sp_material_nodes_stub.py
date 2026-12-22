@@ -350,6 +350,11 @@ class FakeObject(dict):
         self.matrix_world = [[1.0, 0.0], [0.0, 1.0]]
         self.users_collection = []
         self.use_nodes = False
+        self.visible_shadow = True
+        self.visible_diffuse = True
+        self.visible_glossy = True
+        self.visible_transmission = True
+        self.visible_volume_scatter = True
     def __bool__(self):
         return True
     @property
@@ -435,6 +440,7 @@ class FakeMaterial(dict):
         self.surface_render_method = "DITHERED"
         self.alpha_threshold = 0.5
         self.use_backface_culling = False
+        self.use_transparent_shadow = False
 
     def __bool__(self):
         return True
@@ -1409,6 +1415,8 @@ assert set(shell.users_collection) == {col_a, col_b}
 assert shell.parent is source.parent and shell.parent_type == "ARMATURE"
 assert shell.matrix_parent_inverse == [[0.5, 0.0], [0.0, 0.5]]
 assert shell.matrix_world == [[1.0, 0.0], [0.0, 2.0]]
+for vis_attr in ("visible_shadow", "visible_diffuse", "visible_glossy", "visible_transmission"):
+    assert getattr(shell, vis_attr) is False, vis_attr
 assert all(p.material_index == 0 for p in shell.data.polygons)
 
 mod_names = [m.name for m in shell.modifiers]
@@ -1424,15 +1432,16 @@ assert shell_mask.vertex_group == "HeroMask"
 solid = next(m for m in shell.modifiers if m.name == "WUWA_Outline")
 assert solid.type == "SOLIDIFY"
 assert abs(solid.thickness - 0.0015) < 1e-9
-assert abs(solid.offset - 1.0) < 1e-9
+assert abs(solid.offset - 0.0) < 1e-9
 assert solid.use_rim is False
-assert solid.use_flip_normals is True
+assert solid.use_flip_normals is False
 assert solid.material_offset == 0
 
 assert len(shell.data.materials) == 1
 outline_mat = shell.data.materials[0]
 assert outline_mat.name == "UEViewer_WuWa_Outline"
 assert outline_mat.use_backface_culling is False
+assert outline_mat.use_transparent_shadow is True
 assert outline_mat.blend_method == "BLEND"
 assert outline_mat.surface_render_method == "BLENDED"
 assert outline_mat.get("ueviewer_wuwa_outline_shell") == 1

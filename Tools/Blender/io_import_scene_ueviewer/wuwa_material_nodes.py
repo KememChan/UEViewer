@@ -1439,6 +1439,7 @@ def _get_or_create_wuwa_outline_material():
                 pass
     for attr, value in (
         ("use_backface_culling", False),
+        ("use_transparent_shadow", True),
         ("blend_method", "BLEND"),
         ("shadow_method", "BLEND"),
         ("surface_render_method", "BLENDED"),
@@ -1631,9 +1632,14 @@ def _sync_wuwa_outline_modifiers(outline_obj, source):
             return None
     for attr, value in (
         ("thickness", _WUWA_OUTLINE_THICKNESS),
-        ("offset", 1.0),
+        # Straddle the source surface instead of keeping an unshifted inner
+        # layer. The Backfacing shader makes the outer front faces transparent
+        # and outer back faces dark; with offset=1 the inner layer stayed
+        # coincident with the source mesh and its backfaces painted the whole
+        # character black in Eevee.
+        ("offset", 0.0),
         ("use_rim", False),
-        ("use_flip_normals", True),
+        ("use_flip_normals", False),
         ("material_offset", 0),
     ):
         try:
@@ -1743,6 +1749,18 @@ def ensure_wuwa_outline_shell(obj, options):
         outline_obj[_WUWA_OUTLINE_SKIP_PROP] = True
     except Exception:
         pass
+    # Keep the transparent/dark hull out of shadow and indirect-light paths so
+    # Cycles (and Eevee shadow maps) do not let its dark backfaces black out
+    # the character behind it.
+    for attr in (
+        "visible_shadow", "visible_diffuse", "visible_glossy",
+        "visible_transmission", "visible_volume_scatter",
+    ):
+        if hasattr(outline_obj, attr):
+            try:
+                setattr(outline_obj, attr, False)
+            except Exception:
+                pass
 
     material = _get_or_create_wuwa_outline_material()
     mesh = getattr(outline_obj, "data", None)
