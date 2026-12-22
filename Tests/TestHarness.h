@@ -90,6 +90,7 @@ void TestUEModelBuilder();
 
 // Implemented in CombinedExportTests.cpp.
 void TestCombinedExport();
+void TestGameDetection();
 
 // Implemented in SilverPalaceMaterialTests.cpp.
 void TestSilverPalaceMaterial();

@@ -23,11 +23,114 @@ UIStartupDialog* UIStartupDialog::GetActive()
 
 UIStartupDialog::UIStartupDialog(CStartupSettings& settings)
 :	Opt(settings)
-,	bOverrideGame(settings.GameOverride != GAME_UNKNOWN)
+,	bOverrideGame(false)
 ,	SelectedEngineIndex(3) // Default to UE4
 ,	SelectedGameEnum(settings.GameOverride != GAME_UNKNOWN ? settings.GameOverride : GAME_UE4(27))
-,	CurrentProfileGame(settings.GameOverride)
+,	DetectedGame(GAME_UNKNOWN)
 {}
+
+static void GetProfileDisplayLabel(const CGameProfile& Profile, char* Out, int OutSize)
+{
+	const char* Base = *Profile.GamePath;
+	const char* Slash = strrchr(Base, '/');
+	const char* BackSlash = strrchr(Base, '\\');
+	if (BackSlash && (!Slash || BackSlash > Slash)) Slash = BackSlash;
+	if (Slash) Base = Slash + 1;
+	appSprintf(Out, OutSize, "%s  [%s]", Base, GetGameDisplayName(Profile.GameId));
+}
+
+void UIStartupDialog::SetSelectedGame(int Game)
+{
+	if (Game == GAME_UNKNOWN) return;
+	SelectedGameEnum = Game;
+	const char* EngineName = GetEngineName(Game);
+	for (int i = 0; i < engineNames.Num(); i++)
+	{
+		if (!strcmp(engineNames[i], EngineName))
+		{
+			SelectedEngineIndex = i;
+			break;
+		}
+	}
+}
+
+void UIStartupDialog::RefreshDetectedGame()
+{
+	const FString CurPath = Opt.GamePath;
+	if (CurPath != DetectedPath)
+	{
+		DetectedPath = CurPath;
+		DetectedGame = appDetectGameFromDirectory(*CurPath);
+	}
+	if (!bOverrideGame && DetectedGame != GAME_UNKNOWN)
+	{
+		SetSelectedGame(DetectedGame);
+	}
+}
+
+void UIStartupDialog::SyncOptionsState()
+{
+	DetectedPath.Empty();
+	RefreshDetectedGame();
+	if (!bOverrideGame && DetectedGame != GAME_UNKNOWN)
+		SetSelectedGame(DetectedGame);
+}
+
+void UIStartupDialog::OnGamePathEdited(const char* NewPath)
+{
+	Opt.SetPath(NewPath ? NewPath : "");
+	const CGameProfile* Profile = Opt.FindGameProfile(*Opt.GamePath);
+	if (Profile)
+	{
+		Opt.AesKeyUrl = Profile->AesKeyUrl;
+		bOverrideGame = Profile->bOverrideGame && Profile->GameId != GAME_UNKNOWN;
+		if (Profile->GameId != GAME_UNKNOWN)
+			SetSelectedGame(Profile->GameId);
+	}
+	else
+	{
+		Opt.AesKeyUrl.Empty();
+		bOverrideGame = false;
+	}
+	DetectedPath.Empty();
+	RefreshDetectedGame();
+}
+
+void UIStartupDialog::SaveCurrentProfile()
+{
+	if (Opt.GamePath.IsEmpty()) return;
+	RefreshDetectedGame();
+	bool bManual = bOverrideGame && SelectedGameEnum != GAME_UNKNOWN;
+	int StoredGame;
+	if (bManual)
+		StoredGame = SelectedGameEnum;
+	else if (DetectedGame != GAME_UNKNOWN)
+		StoredGame = DetectedGame;
+	else
+	{
+		const CGameProfile* Existing = Opt.FindGameProfile(*Opt.GamePath);
+		StoredGame = Existing ? Existing->GameId : GAME_UNKNOWN;
+	}
+	Opt.SetGameProfile(*Opt.GamePath, StoredGame, *Opt.AesKeyUrl, bManual);
+}
+
+void UIStartupDialog::SelectSavedProfile(int Index)
+{
+	if (Index < 0 || Index >= Opt.GameProfiles.Num()) return;
+	FString NewPath = Opt.GameProfiles[Index].GamePath;
+	FString NewUrl = Opt.GameProfiles[Index].AesKeyUrl;
+	int NewGame = Opt.GameProfiles[Index].GameId;
+	bool bNewOverride = Opt.GameProfiles[Index].bOverrideGame;
+
+	SaveCurrentProfile();
+	Opt.GamePath = NewPath;
+	Opt.AesKeyUrl = NewUrl;
+	bOverrideGame = bNewOverride && NewGame != GAME_UNKNOWN;
+	if (NewGame != GAME_UNKNOWN)
+		SetSelectedGame(NewGame);
+	DetectedPath.Empty();
+	RefreshDetectedGame();
+}
 
 bool UIStartupDialog::Show()
 {
@@ -38,19 +141,6 @@ bool UIStartupDialog::Show()
 	UIAutomation::ScreenScope automationScreen("startup");
 
 	SDL_SetWindowTitle(window, "UE Viewer - Startup Options");
-
-	// Restore remembered path/URL for the initially selected game before drawing.
-	if (Opt.GameOverride != GAME_UNKNOWN)
-	{
-		const CGameProfile* Profile = Opt.FindGameProfile(Opt.GameOverride);
-		if (Profile)
-		{
-			if (!Profile->GamePath.IsEmpty())
-				Opt.GamePath = Profile->GamePath;
-			Opt.AesKeyUrl = Profile->AesKeyUrl;
-		}
-	}
-	CurrentProfileGame = Opt.GameOverride;
 
 	bConfirmed = false;
 	bDone = false;
@@ -70,17 +160,34 @@ bool UIStartupDialog::Show()
 		}
 	}
 
-	// Find current engine index
-	if (Opt.GameOverride != GAME_UNKNOWN)
+	// Restore options for the current directory profile.
+	bOverrideGame = Opt.GameOverrideEnabled && Opt.GameOverride != GAME_UNKNOWN;
+	if (bOverrideGame)
+		SetSelectedGame(Opt.GameOverride);
+	if (const CGameProfile* Profile = Opt.FindGameProfile(*Opt.GamePath))
 	{
-		const char* curEngine = GetEngineName(Opt.GameOverride);
-		for (int i = 0; i < engineNames.Num(); i++)
+		Opt.AesKeyUrl = Profile->AesKeyUrl;
+		if (Profile->bOverrideGame && Profile->GameId != GAME_UNKNOWN)
 		{
-			if (!strcmp(engineNames[i], curEngine))
-			{
-				SelectedEngineIndex = i;
-				break;
-			}
+			bOverrideGame = true;
+			SetSelectedGame(Profile->GameId);
+		}
+		else
+		{
+			bOverrideGame = false;
+		}
+	}
+	DetectedPath.Empty();
+	RefreshDetectedGame();
+
+	// Find current engine index
+	const char* curEngine = GetEngineName(SelectedGameEnum);
+	for (int i = 0; i < engineNames.Num(); i++)
+	{
+		if (!strcmp(engineNames[i], curEngine))
+		{
+			SelectedEngineIndex = i;
+			break;
 		}
 	}
 
@@ -138,15 +245,14 @@ bool UIStartupDialog::Show()
 
 	if (bConfirmed)
 	{
-		if (!bOverrideGame || SelectedGameEnum == GAME_UNKNOWN)
-		{
-			Opt.GameOverride = GAME_UNKNOWN;
-		}
-		else
-		{
+		RefreshDetectedGame();
+		SaveCurrentProfile();
+		bool bManual = bOverrideGame && SelectedGameEnum != GAME_UNKNOWN;
+		Opt.GameOverrideEnabled = bManual;
+		if (bManual)
 			Opt.GameOverride = SelectedGameEnum;
-			Opt.SetGameProfile(SelectedGameEnum, *Opt.GamePath, *Opt.AesKeyUrl);
-		}
+		else
+			Opt.GameOverride = (DetectedGame != GAME_UNKNOWN) ? DetectedGame : GAME_UNKNOWN;
 
 		GActiveStartupDialog = NULL;
 		return true;
@@ -154,49 +260,6 @@ bool UIStartupDialog::Show()
 
 	GActiveStartupDialog = NULL;
 	return false;
-}
-
-void UIStartupDialog::SaveCurrentProfile()
-{
-	if (CurrentProfileGame != GAME_UNKNOWN)
-		Opt.SetGameProfile(CurrentProfileGame, *Opt.GamePath, *Opt.AesKeyUrl);
-}
-
-void UIStartupDialog::LoadProfileForGame(int GameId, bool bKeepCurrentUrl)
-{
-	CurrentProfileGame = GameId;
-	if (GameId == GAME_UNKNOWN)
-	{
-		// No game chosen yet (e.g. an engine without a selected title).
-		if (!bKeepCurrentUrl)
-			Opt.AesKeyUrl.Empty();
-		return;
-	}
-
-	const CGameProfile* Profile = Opt.FindGameProfile(GameId);
-	if (Profile)
-	{
-		Opt.GamePath = Profile->GamePath;
-		Opt.AesKeyUrl = Profile->AesKeyUrl;
-	}
-	else if (!bKeepCurrentUrl)
-	{
-		// Do not carry another game's saved key URL into this profile.
-		Opt.AesKeyUrl.Empty();
-	}
-}
-
-void UIStartupDialog::SwitchProfileGame(int NewGame)
-{
-	bool bKeepCurrentUrl = true;
-	if (CurrentProfileGame != GAME_UNKNOWN)
-	{
-		const CGameProfile* OldProfile = Opt.FindGameProfile(CurrentProfileGame);
-		if (OldProfile && !OldProfile->AesKeyUrl.IsEmpty() && OldProfile->AesKeyUrl == Opt.AesKeyUrl)
-			bKeepCurrentUrl = false;
-	}
-	SaveCurrentProfile();
-	LoadProfileForGame(NewGame, bKeepCurrentUrl);
 }
 
 void UIStartupDialog::DrawOneFrame(SDL_Window* window)
@@ -225,11 +288,62 @@ void UIStartupDialog::DrawOneFrame(SDL_Window* window)
 			float contentHeight = ImGui::GetContentRegionAvail().y - 48.0f;
 			ImGui::BeginChild("##StartupContent", ImVec2(0, contentHeight), false);
 
-			UITheme::DrawSectionHeader("Game Installation Directory", "folder containing .pak, .utoc, or game packages");
-			UIFileDialog::DrawFolderPicker("Game Path", Opt.GamePath, "Select Game Installation Folder");
+			RefreshDetectedGame();
 
-			UITheme::DrawSectionHeader("Game Detection Override");
-			ImGui::Checkbox("Override auto-detected game engine", &bOverrideGame);
+			UITheme::DrawSectionHeader("Saved Game Directories", "switch saved folder, detected game and AES key");
+			int CurrentSaved = -1;
+			for (int i = 0; i < Opt.GameProfiles.Num(); i++)
+			{
+				if (GameProfilePathEquals(*Opt.GameProfiles[i].GamePath, *Opt.GamePath))
+				{
+					CurrentSaved = i;
+					break;
+				}
+			}
+			char profilePreview[700];
+			if (CurrentSaved >= 0)
+				GetProfileDisplayLabel(Opt.GameProfiles[CurrentSaved], profilePreview, sizeof(profilePreview));
+			else
+				appStrncpyz(profilePreview, "Select a saved game directory...", sizeof(profilePreview));
+			ImGui::SetNextItemWidth(-1.0f);
+			int SwitchTo = -1;
+			if (ImGui::BeginCombo("##SavedGameDirs", profilePreview))
+			{
+				for (int i = 0; i < Opt.GameProfiles.Num(); i++)
+				{
+					char label[700];
+					GetProfileDisplayLabel(Opt.GameProfiles[i], label, sizeof(label));
+					bool isSelected = (i == CurrentSaved);
+					if (ImGui::Selectable(label, isSelected))
+						SwitchTo = i;
+					if (ImGui::IsItemHovered())
+					{
+						const CGameProfile& P = Opt.GameProfiles[i];
+						ImGui::SetTooltip("%s\nGame: %s\nAES key: %s", *P.GamePath,
+							GetGameDisplayName(P.GameId),
+							P.AesKeyUrl.IsEmpty() ? "(none)" : *P.AesKeyUrl);
+					}
+					if (isSelected) ImGui::SetItemDefaultFocus();
+				}
+				ImGui::EndCombo();
+			}
+			if (SwitchTo >= 0)
+				SelectSavedProfile(SwitchTo);
+
+			UITheme::DrawSectionHeader("Game Installation Directory", "folder containing .pak, .utoc, or game packages");
+			if (UIFileDialog::DrawFolderPicker("Game Path", Opt.GamePath, "Select Game Installation Folder"))
+				OnGamePathEdited(*Opt.GamePath);
+			RefreshDetectedGame();
+
+			UITheme::DrawSectionHeader("Game Detection");
+			ImGui::TextColored(UITheme::Colors::TextMuted, "Auto-detected: %s", GetGameDisplayName(DetectedGame));
+			if (ImGui::Checkbox("Override auto-detected game engine", &bOverrideGame))
+			{
+				if (bOverrideGame && DetectedGame != GAME_UNKNOWN)
+					SetSelectedGame(DetectedGame);
+				else if (!bOverrideGame)
+					RefreshDetectedGame();
+			}
 
 			if (bOverrideGame && engineNames.Num() > 0)
 			{
@@ -254,7 +368,6 @@ void UIStartupDialog::DrawOneFrame(SDL_Window* window)
 							else
 								SelectedGameEnum = GAME_UNKNOWN;
 #endif
-							SwitchProfileGame(SelectedGameEnum);
 						}
 						if (isSelected) ImGui::SetItemDefaultFocus();
 					}
@@ -280,9 +393,12 @@ void UIStartupDialog::DrawOneFrame(SDL_Window* window)
 				// Current game title preview
 				char gameTitlePreview[128] = "Select Game Title...";
 #if UNREAL4
-				if (!strcmp(selectedEngineName, "Unreal engine 4") && SelectedGameEnum >= GAME_UE4(0) && SelectedGameEnum <= GAME_UE4(LATEST_SUPPORTED_UE4_VERSION))
+				bool bExactUE4Version = !strcmp(selectedEngineName, "Unreal engine 4") &&
+					SelectedGameEnum >= GAME_UE4_BASE && SelectedGameEnum < GAME_UE5_BASE &&
+					SelectedGameEnum == GAME_UE4(GAME_UE4_GET_MINOR(SelectedGameEnum));
+				if (bExactUE4Version)
 				{
-					snprintf(gameTitlePreview, sizeof(gameTitlePreview), "Unreal engine 4.%d", SelectedGameEnum - GAME_UE4(0));
+					snprintf(gameTitlePreview, sizeof(gameTitlePreview), "Unreal engine 4.%d", GAME_UE4_GET_MINOR(SelectedGameEnum));
 				}
 				else
 #endif
@@ -319,23 +435,25 @@ void UIStartupDialog::DrawOneFrame(SDL_Window* window)
 						if (ImGui::Selectable(matchingGames[i]->Name, isSelected))
 						{
 							SelectedGameEnum = matchingGames[i]->Enum;
-							SwitchProfileGame(SelectedGameEnum);
 						}
 						if (isSelected) ImGui::SetItemDefaultFocus();
 					}
 					ImGui::EndCombo();
 				}
 
-				ImGui::Spacing();
-				ImGui::TextUnformatted("AES key JSON URL or local file (optional)");
-				char urlBuf[1024];
-				appStrncpyz(urlBuf, *Opt.AesKeyUrl, sizeof(urlBuf));
-				ImGui::SetNextItemWidth(-1.0f);
-				if (ImGui::InputText("##AesKeyUrl", urlBuf, sizeof(urlBuf)))
-					Opt.AesKeyUrl = urlBuf;
-
 				ImGui::Unindent(16.0f);
 			}
+
+			ImGui::Spacing();
+			ImGui::TextUnformatted("AES key JSON URL or local file (optional)");
+			char urlBuf[1024];
+			appStrncpyz(urlBuf, *Opt.AesKeyUrl, sizeof(urlBuf));
+			ImGui::SetNextItemWidth(-1.0f);
+			if (ImGui::InputText("##AesKeyUrl", urlBuf, sizeof(urlBuf)))
+				Opt.AesKeyUrl = urlBuf;
+			ImGui::SameLine();
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Saved per game directory and loaded automatically when that folder is opened");
 
 			UITheme::DrawSectionHeader("Asset Types to Explore");
 			ImGui::Columns(3, "##assetColumns", false);

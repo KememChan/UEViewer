@@ -8,6 +8,8 @@ struct CGameProfile
 	int				GameId;
 	FString			GamePath;
 	FString			AesKeyUrl;
+	bool			bOverrideGame;
+	CGameProfile() : GameId(0), bOverrideGame(false) {}
 };
 
 struct CStartupSettings
@@ -17,6 +19,7 @@ struct CStartupSettings
 	FString			GamePath;
 	FString			AesKeyUrl;
 	int				GameOverride;
+	bool			GameOverrideEnabled;
 
 	// enable/disable particular classes
 	bool			UseSkeletalMesh;
@@ -34,13 +37,15 @@ struct CStartupSettings
 	int				PackageCompression;
 	int				Platform;
 
-	// Runtime-only per-game path/URL profiles, persisted in umodel_games.cfg
+	// Per-directory profiles (path, detected/selected game, AES key source and
+	// override mode), persisted in umodel_games.cfg.
 	TArray<CGameProfile> GameProfiles;
 
 	BEGIN_PROP_TABLE
 		PROP_STRING(GamePath)
 		PROP_STRING(AesKeyUrl)
 		PROP_INT(GameOverride)
+		PROP_BOOL(GameOverrideEnabled)
 		PROP_BOOL(UseSkeletalMesh)
 		PROP_BOOL(UseAnimation)
 		PROP_BOOL(UseStaticMesh)
@@ -81,6 +86,7 @@ struct CStartupSettings
 		GamePath = Other.GamePath;
 		AesKeyUrl = Other.AesKeyUrl;
 		GameOverride = Other.GameOverride;
+		GameOverrideEnabled = Other.GameOverrideEnabled;
 		UseSkeletalMesh = Other.UseSkeletalMesh;
 		UseAnimation = Other.UseAnimation;
 		UseStaticMesh = Other.UseStaticMesh;
@@ -100,14 +106,21 @@ struct CStartupSettings
 			Profile.GameId = Other.GameProfiles[i].GameId;
 			Profile.GamePath = Other.GameProfiles[i].GamePath;
 			Profile.AesKeyUrl = Other.GameProfiles[i].AesKeyUrl;
+			Profile.bOverrideGame = Other.GameProfiles[i].bOverrideGame;
 			GameProfiles.Add(Profile);
 		}
 	}
 
-	CGameProfile* FindGameProfile(int GameId);
-	const CGameProfile* FindGameProfile(int GameId) const;
-	void SetGameProfile(int GameId, const char* GamePath, const char* AesKeyUrl);
+	CGameProfile* FindGameProfile(const char* GamePath);
+	const CGameProfile* FindGameProfile(const char* GamePath) const;
+	const CGameProfile* FindFirstGameProfileByGameId(int GameId) const;
+	void SetGameProfile(const char* GamePath, int GameId, const char* AesKeyUrl, bool bOverrideGame);
+	void RemoveGameProfile(const char* GamePath);
 };
+
+// True when two game directories refer to the same normalized path
+// (slash direction, trailing separators and Windows case are ignored).
+bool GameProfilePathEquals(const char* PathA, const char* PathB);
 
 enum class EExportMeshFormat : int
 {

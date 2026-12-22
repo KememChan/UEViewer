@@ -1308,6 +1308,7 @@ int main(int argc, const char **argv)
 	static int GScanLimit = 0;
 	static bool bAll = false, forceUI = false;
 	static bool hasRootDir = false;
+	bool cmdGameOverride = false;
 	if (!GSettings.Startup.GamePath.IsEmpty())
 		hasRootDir = true;
 	TArray<const char*> packagesToLoad, objectsToLoad;
@@ -1434,6 +1435,8 @@ int main(int argc, const char **argv)
 				exit(0);
 			}
 			GSettings.Startup.GameOverride = tag;
+			GSettings.Startup.GameOverrideEnabled = true;
+			cmdGameOverride = true;
 		}
 		else if (!strnicmp(opt, "pkgver=", 7))
 		{
@@ -1558,19 +1561,61 @@ int main(int argc, const char **argv)
 #endif // HAS_UI
 
 	// apply some of GSettings
-	GForceGame = GSettings.Startup.GameOverride;	// force game fore scanning any game files
+	// Resolve the game for the selected directory before key loading so
+	// auto-detected directories (and their own AES key URL) work without a
+	// manual game override.
+	const CGameProfile* StartupProfile = GSettings.Startup.FindGameProfile(*GSettings.Startup.GamePath);
+	int StartupGame = GAME_UNKNOWN;
+	if (cmdGameOverride)
+	{
+		StartupGame = GSettings.Startup.GameOverride;
+	}
+	else if (StartupProfile)
+	{
+		// Saved directory profiles are authoritative when switching folders,
+		// including switching via CLI -path while another profile is current.
+		if (StartupProfile->bOverrideGame && StartupProfile->GameId != GAME_UNKNOWN)
+			StartupGame = StartupProfile->GameId;
+		else
+		{
+			StartupGame = appDetectGameFromDirectory(*GSettings.Startup.GamePath);
+			if (StartupGame == GAME_UNKNOWN)
+				StartupGame = StartupProfile->GameId;
+		}
+	}
+	else if (GSettings.Startup.GameOverrideEnabled && GSettings.Startup.GameOverride != GAME_UNKNOWN)
+	{
+		StartupGame = GSettings.Startup.GameOverride;
+	}
+	else
+	{
+		StartupGame = appDetectGameFromDirectory(*GSettings.Startup.GamePath);
+	}
+	GForceGame = StartupGame;	// force game for scanning any game files
 	GForcePlatform = GSettings.Startup.Platform;
 	GForceCompMethod = GSettings.Startup.PackageCompression;
 #if UNREAL4
 	AutoLoadAesKeys();
 	if (!GExplicitAesKeys)
 	{
-		int KeyGame = GSettings.Startup.GameOverride;
-		const CGameProfile* Profile = (KeyGame != GAME_UNKNOWN) ? GSettings.Startup.FindGameProfile(KeyGame) : NULL;
-		if (Profile && !Profile->AesKeyUrl.IsEmpty())
+		int KeyGame = StartupGame;
+		FString KeySource;
+		if (StartupProfile && !StartupProfile->AesKeyUrl.IsEmpty())
+			KeySource = StartupProfile->AesKeyUrl;
+		else if (!GSettings.Startup.AesKeyUrl.IsEmpty())
+			KeySource = GSettings.Startup.AesKeyUrl;
+		else if (KeyGame != GAME_UNKNOWN)
+		{
+			// Legacy profile format was keyed only by game ID; use it when no
+			// directory-specific profile exists for the selected folder.
+			const CGameProfile* LegacyProfile = GSettings.Startup.FindFirstGameProfileByGameId(KeyGame);
+			if (LegacyProfile)
+				KeySource = LegacyProfile->AesKeyUrl;
+		}
+		if (!KeySource.IsEmpty())
 		{
 			FString Status;
-			bool bLoaded = FetchAndLoadGameAesKeys(KeyGame, *Profile->AesKeyUrl, Status);
+			bool bLoaded = FetchAndLoadGameAesKeys(KeyGame, *KeySource, Status, *GSettings.Startup.GamePath);
 			appPrintf("%s%s\n", bLoaded ? "" : "WARNING: ", *Status);
 		}
 	}

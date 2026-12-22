@@ -16,6 +16,18 @@ bool GExportLods = false;
 bool GExportMeshOnly = false;
 bool GCompressUEModel = false;
 
+void appSetBaseExportDirectory(const char* Dir)
+{
+}
+bool GNoTgaCompress = false;
+bool GExportPNG = false;
+bool GExportDDS = false;
+bool GUncook = false;
+bool GUseGroups = false;
+bool GDontOverwriteFiles = false;
+bool GExportMaterials = true;
+bool GExportFlat = false;
+
 FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOptions, const char* fmt, ...)
 {
 	return NULL;

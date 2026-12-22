@@ -21,6 +21,13 @@ public:
 	int& GetSelectedGameRef() { return SelectedGameEnum; }
 	bool IsOverrideChecked() const { return bOverrideGame; }
 	int GetSelectedGame() const { return SelectedGameEnum; }
+	int GetDetectedGame() const { return DetectedGame; }
+	void RefreshDetectedGame();
+	void SyncOptionsState();
+	void OnGamePathEdited(const char* NewPath);
+	void SelectSavedProfile(int Index);
+	void SaveCurrentProfile();
+	void SetSelectedGame(int Game);
 	void AutoConfirm() { bConfirmed = true; bDone = true; }
 	void AutoCancel() { bConfirmed = false; bDone = true; }
 	static UIStartupDialog* GetActive();
@@ -33,12 +40,8 @@ protected:
 	bool bConfirmed;
 	bool bDone;
 	TArray<const char*> engineNames;
-	int CurrentProfileGame;
-
-	void DrawGameLauncherUI();
-	void SaveCurrentProfile();
-	void LoadProfileForGame(int GameId, bool bKeepCurrentUrl);
-	void SwitchProfileGame(int NewGame);
+	FString DetectedPath;
+	int DetectedGame;
 };
 
 #endif // __UI_STARTUP_H__

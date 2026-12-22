@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { McpSession } from './mcp-client.mjs';
 import { guardLocalConfig } from './local-config.mjs';
@@ -52,6 +53,9 @@ async function phaseStartup() {
     if (st1.aes_url !== 'http://example.invalid/keys.json') throw new Error('aes_url not applied: ' + st1.aes_url);
     if (st1.override_checked !== true) throw new Error('override not applied');
     if (st1.use_animation !== false) throw new Error('animation false not applied');
+    if (!Array.isArray(st1.saved_directories)) throw new Error('saved_directories missing: ' + JSON.stringify(st1));
+    if (typeof st1.detected_game_name !== 'string') throw new Error('detected_game_name missing: ' + JSON.stringify(st1));
+    if (typeof st1.selected_game_name !== 'string') throw new Error('selected_game_name missing: ' + JSON.stringify(st1));
     toolText(await session.callTool('startup', { action: 'set', animation: true }));
     const s2 = await getState(session);
     if (s2.startup.use_animation !== true) throw new Error('animation true not applied');
@@ -67,6 +71,21 @@ async function phaseStartup() {
     if (!badCompression.isError) throw new Error('expected invalid compression error');
     const s5 = await getState(session);
     if (s5.startup.path !== s3.startup.path) throw new Error('startup mutated despite compression error: ' + s5.startup.path);
+    const badSaved = await session.callTool('startup', { action: 'select_saved', index: 9999 });
+    if (!badSaved.isError) throw new Error('expected missing saved directory error');
+    // Auto-detect a temporary Wuthering Waves layout without a manual override.
+    const tempGame = fs.mkdtempSync(path.join(os.tmpdir(), 'umodel-game-detect-'));
+    try {
+      fs.mkdirSync(path.join(tempGame, 'Client', 'Content', 'Paks'), { recursive: true });
+      fs.writeFileSync(path.join(tempGame, 'Client', 'Content', 'Paks', 'pakchunk0-WindowsNoEditor.pak'), 'test');
+      toolText(await session.callTool('startup', { action: 'set', path: tempGame }));
+      const s6 = (await getState(session)).startup;
+      if (s6.detected_game_name !== 'Wuthering Waves') throw new Error('auto-detect failed: ' + JSON.stringify(s6));
+      if (s6.selected_game_name !== 'Wuthering Waves') throw new Error('auto-detect did not select game: ' + JSON.stringify(s6));
+      if (s6.override_checked !== false) throw new Error('auto-detect should not enable manual override');
+    } finally {
+      fs.rmSync(tempGame, { recursive: true, force: true });
+    }
     await screenshotOk(session, 'startup');
     await session.callTool('app_quit', {});
     console.log('PASS phase 1');

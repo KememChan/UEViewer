@@ -93,7 +93,74 @@ void CStartupSettings::SetPath(const char* path)
 	SetPathOption(GamePath, path, true);
 }
 
-CGameProfile* CStartupSettings::FindGameProfile(int GameId)
+static void NormalizeGameProfilePath(const char* Path, FString& OutPath)
+{
+	OutPath.Empty();
+	if (!Path) return;
+	const char* Start = Path;
+	while (*Start == ' ' || *Start == '\t') Start++;
+	const char* End = Start + strlen(Start);
+	while (End > Start && (End[-1] == ' ' || End[-1] == '\t')) End--;
+	char Buf[1024];
+	int Len = 0;
+	bool LastSlash = false;
+	for (const char* p = Start; p < End && Len < (int)sizeof(Buf) - 1; p++)
+	{
+		char c = *p;
+		if (c == '\\') c = '/';
+		if (c == '/')
+		{
+			if (LastSlash) continue;
+			LastSlash = true;
+		}
+		else
+		{
+			LastSlash = false;
+		}
+		Buf[Len++] = c;
+	}
+	// Strip trailing separators, except keep a drive root like "C:/".
+	while (Len > 1 && Buf[Len - 1] == '/')
+	{
+		if (Len == 3 && Buf[1] == ':') break;
+		Len--;
+	}
+	Buf[Len] = 0;
+	OutPath = Buf;
+}
+
+bool GameProfilePathEquals(const char* PathA, const char* PathB)
+{
+	FString A, B;
+	NormalizeGameProfilePath(PathA, A);
+	NormalizeGameProfilePath(PathB, B);
+	if (A.IsEmpty() || B.IsEmpty()) return false;
+	return stricmp(*A, *B) == 0;
+}
+
+CGameProfile* CStartupSettings::FindGameProfile(const char* GamePath)
+{
+	if (!GamePath || !GamePath[0]) return NULL;
+	for (int i = 0; i < GameProfiles.Num(); i++)
+	{
+		if (GameProfilePathEquals(*GameProfiles[i].GamePath, GamePath))
+			return &GameProfiles[i];
+	}
+	return NULL;
+}
+
+const CGameProfile* CStartupSettings::FindGameProfile(const char* GamePath) const
+{
+	if (!GamePath || !GamePath[0]) return NULL;
+	for (int i = 0; i < GameProfiles.Num(); i++)
+	{
+		if (GameProfilePathEquals(*GameProfiles[i].GamePath, GamePath))
+			return &GameProfiles[i];
+	}
+	return NULL;
+}
+
+const CGameProfile* CStartupSettings::FindFirstGameProfileByGameId(int GameId) const
 {
 	if (GameId == GAME_UNKNOWN) return NULL;
 	for (int i = 0; i < GameProfiles.Num(); i++)
@@ -104,37 +171,45 @@ CGameProfile* CStartupSettings::FindGameProfile(int GameId)
 	return NULL;
 }
 
-const CGameProfile* CStartupSettings::FindGameProfile(int GameId) const
+void CStartupSettings::SetGameProfile(const char* InGamePath, int GameId, const char* InAesKeyUrl, bool bOverrideGame)
 {
-	if (GameId == GAME_UNKNOWN) return NULL;
-	for (int i = 0; i < GameProfiles.Num(); i++)
-	{
-		if (GameProfiles[i].GameId == GameId)
-			return &GameProfiles[i];
-	}
-	return NULL;
-}
-
-void CStartupSettings::SetGameProfile(int GameId, const char* InGamePath, const char* InAesKeyUrl)
-{
-	if (GameId == GAME_UNKNOWN) return;
-	CGameProfile* Profile = FindGameProfile(GameId);
+	FString Norm;
+	NormalizeGameProfilePath(InGamePath, Norm);
+	if (Norm.IsEmpty()) return;
+	CGameProfile* Profile = FindGameProfile(*Norm);
 	if (!Profile)
 	{
 		CGameProfile NewProfile;
 		NewProfile.GameId = GameId;
-		NewProfile.GamePath.Empty();
-		NewProfile.AesKeyUrl.Empty();
+		NewProfile.GamePath = Norm;
+		NewProfile.AesKeyUrl = InAesKeyUrl ? InAesKeyUrl : "";
+		NewProfile.bOverrideGame = bOverrideGame;
 		GameProfiles.Add(NewProfile);
-		Profile = &GameProfiles[GameProfiles.Num() - 1];
+		return;
 	}
-	Profile->GamePath = InGamePath ? InGamePath : "";
+	Profile->GamePath = Norm;
+	Profile->GameId = GameId;
 	Profile->AesKeyUrl = InAesKeyUrl ? InAesKeyUrl : "";
+	Profile->bOverrideGame = bOverrideGame;
+}
+
+void CStartupSettings::RemoveGameProfile(const char* GamePath)
+{
+	if (!GamePath || !GamePath[0]) return;
+	for (int i = 0; i < GameProfiles.Num(); i++)
+	{
+		if (GameProfilePathEquals(*GameProfiles[i].GamePath, GamePath))
+		{
+			GameProfiles.RemoveAt(i);
+			return;
+		}
+	}
 }
 
 void CStartupSettings::Reset()
 {
 	GameOverride = GAME_UNKNOWN;
+	GameOverrideEnabled = true;
 	SetPath("");
 	AesKeyUrl.Empty();
 	GameProfiles.Empty();
@@ -355,14 +430,29 @@ void CUmodelSettings::LoadGameProfiles()
 	int currentGame = GAME_UNKNOWN;
 	FString currentPath;
 	FString currentUrl;
+	bool currentOverride = false;
+	bool hasOverrideField = false;
+	bool hasAny = false;
 
-	auto Commit = [&]()
+	auto ResetBlock = [&]()
 	{
-		if (currentGame != GAME_UNKNOWN)
-			Startup.SetGameProfile(currentGame, *currentPath, *currentUrl);
 		currentGame = GAME_UNKNOWN;
 		currentPath.Empty();
 		currentUrl.Empty();
+		currentOverride = false;
+		hasOverrideField = false;
+		hasAny = false;
+	};
+	auto Commit = [&]()
+	{
+		if (hasAny && !currentPath.IsEmpty())
+		{
+			// Legacy profile format had no OverrideGame field; those profiles
+			// were created from manually selected game overrides.
+			bool bOverride = hasOverrideField ? currentOverride : (currentGame != GAME_UNKNOWN);
+			Startup.SetGameProfile(*currentPath, currentGame, *currentUrl, bOverride);
+		}
+		ResetBlock();
 	};
 
 	while (fgets(line, sizeof(line), f))
@@ -373,20 +463,59 @@ void CUmodelSettings::LoadGameProfiles()
 		if (!len || line[0] == '#') continue;
 		if (!strnicmp(line, "GameId=", 7))
 		{
-			Commit();
+			if (hasAny) Commit();
 			currentGame = atoi(line + 7);
+			hasAny = true;
 		}
 		else if (!strnicmp(line, "GamePath=", 9))
 		{
+			if (!currentPath.IsEmpty()) Commit();
 			currentPath = line + 9;
+			hasAny = true;
 		}
 		else if (!strnicmp(line, "AesKeyUrl=", 10))
 		{
+			if (!currentUrl.IsEmpty()) Commit();
 			currentUrl = line + 10;
+			hasAny = true;
+		}
+		else if (!strnicmp(line, "OverrideGame=", 13))
+		{
+			currentOverride = (atoi(line + 13) != 0);
+			hasOverrideField = true;
+			hasAny = true;
 		}
 	}
 	Commit();
 	fclose(f);
+
+	// Migrate a legacy profile saved for a game ID when the configured path is
+	// a parent/child alias of the remembered directory (for example the Silver
+	// Palace launcher root vs its SilverPalace/ install folder).
+	if (!Startup.GamePath.IsEmpty() && !Startup.FindGameProfile(*Startup.GamePath) &&
+		Startup.GameOverride != GAME_UNKNOWN)
+	{
+		const CGameProfile* Match = NULL;
+		int Matches = 0;
+		for (int i = 0; i < Startup.GameProfiles.Num(); i++)
+		{
+			const CGameProfile& P = Startup.GameProfiles[i];
+			if (P.GameId != Startup.GameOverride || P.GamePath.IsEmpty()) continue;
+			if (appPathIsContained(*Startup.GamePath, *P.GamePath) ||
+				appPathIsContained(*P.GamePath, *Startup.GamePath))
+			{
+				Match = &P;
+				Matches++;
+			}
+		}
+		if (Matches == 1 && Match)
+		{
+			Startup.GamePath = Match->GamePath;
+			if (Startup.AesKeyUrl.IsEmpty())
+				Startup.AesKeyUrl = Match->AesKeyUrl;
+			Startup.GameOverrideEnabled = Match->bOverrideGame;
+		}
+	}
 
 	unguard;
 }
@@ -409,9 +538,9 @@ void CUmodelSettings::SaveGameProfiles()
 	for (int i = 0; i < Startup.GameProfiles.Num(); i++)
 	{
 		const CGameProfile& Profile = Startup.GameProfiles[i];
-		if (Profile.GameId == GAME_UNKNOWN) continue;
-		fprintf(f, "GameId=%d\nGamePath=%s\nAesKeyUrl=%s\n",
-			Profile.GameId, *Profile.GamePath, *Profile.AesKeyUrl);
+		if (Profile.GamePath.IsEmpty()) continue;
+		fprintf(f, "GameId=%d\nGamePath=%s\nOverrideGame=%d\nAesKeyUrl=%s\n",
+			Profile.GameId, *Profile.GamePath, Profile.bOverrideGame ? 1 : 0, *Profile.AesKeyUrl);
 	}
 	fclose(f);
 

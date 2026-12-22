@@ -570,6 +570,39 @@ const char* GetGameTag(int gameEnum)
 }
 
 
+const char* GetGameDisplayName(int gameEnum)
+{
+	if (gameEnum == GAME_UNKNOWN) return "Not detected";
+	int Count = ARRAY_COUNT(GListOfGames) - 1;
+	for (int i = 0; i < Count; i++)
+	{
+		if (GListOfGames[i].Enum == gameEnum && GListOfGames[i].Name)
+			return GListOfGames[i].Name;
+	}
+#if UNREAL4
+	static char versionBuf[64];
+	if (gameEnum > GAME_UE5_BASE && gameEnum < GAME_ENGINE)
+	{
+		int Minor = GAME_UE5_GET_MINOR(gameEnum);
+		if (gameEnum == GAME_UE5(Minor))
+		{
+			appSprintf(ARRAY_ARG(versionBuf), "Unreal Engine 5.%d", Minor);
+			return versionBuf;
+		}
+	}
+	if (gameEnum > GAME_UE4_BASE && gameEnum < GAME_UE5_BASE)
+	{
+		int Minor = GAME_UE4_GET_MINOR(gameEnum);
+		if (gameEnum == GAME_UE4(Minor))
+		{
+			appSprintf(ARRAY_ARG(versionBuf), "Unreal Engine 4.%d", Minor);
+			return versionBuf;
+		}
+	}
+#endif
+	return GetGameTag(gameEnum);
+}
+
 /*-----------------------------------------------------------------------------
 	Detecting game by package file version
 -----------------------------------------------------------------------------*/

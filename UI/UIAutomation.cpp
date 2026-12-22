@@ -1175,13 +1175,32 @@ static bool ParseGameOverrideValue(const std::string& s, int& out)
 static std::string BuildStartupJson(UIStartupDialog* dlg)
 {
 	if (!dlg) return "null";
+	dlg->RefreshDetectedGame();
 	const CStartupSettings& o = dlg->GetOptions();
 	std::string out = "{";
 	out += "\"path\":" + JsonString(*o.GamePath) + ",";
 	out += "\"game_override\":" + std::to_string(o.GameOverride) + ",";
+	out += "\"game_override_enabled\":" + JsonBool(o.GameOverrideEnabled) + ",";
 	out += "\"selected_game\":" + std::to_string(dlg->GetSelectedGame()) + ",";
+	out += "\"selected_game_name\":" + JsonString(GetGameDisplayName(dlg->GetSelectedGame())) + ",";
+	out += "\"detected_game\":" + std::to_string(dlg->GetDetectedGame()) + ",";
+	out += "\"detected_game_name\":" + JsonString(GetGameDisplayName(dlg->GetDetectedGame())) + ",";
 	out += "\"override_checked\":" + JsonBool(dlg->IsOverrideChecked()) + ",";
 	out += "\"aes_url\":" + JsonString(*o.AesKeyUrl) + ",";
+	out += "\"saved_directories\":[";
+	for (int i = 0; i < o.GameProfiles.Num(); i++)
+	{
+		const CGameProfile& p = o.GameProfiles[i];
+		if (i) out += ",";
+		out += "{\"index\":" + std::to_string(i);
+		out += ",\"path\":" + JsonString(*p.GamePath);
+		out += ",\"game_id\":" + std::to_string(p.GameId);
+		out += ",\"game\":" + JsonString(GetGameDisplayName(p.GameId));
+		out += ",\"aes_url\":" + JsonString(*p.AesKeyUrl);
+		out += ",\"override\":" + JsonBool(p.bOverrideGame);
+		out += "}";
+	}
+	out += "],";
 	out += "\"use_skeletal_mesh\":" + JsonBool(o.UseSkeletalMesh) + ",";
 	out += "\"use_animation\":" + JsonBool(o.UseAnimation) + ",";
 	out += "\"use_static_mesh\":" + JsonBool(o.UseStaticMesh) + ",";
@@ -1302,7 +1321,7 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 		CompleteOk(req, "{\"ok\":true}");
 		return;
 	}
-	if (action != "set")
+	if (action != "set" && action != "select_saved")
 	{
 		CompleteError(req, "unknown startup action: " + action);
 		return;
@@ -1310,7 +1329,7 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 	static const char* known[] = {
 		"op", "action", "path", "game_tag", "game_override", "aes_url", "override",
 		"skeletal", "animation", "static", "vert", "texture", "morph", "lightmap",
-		"sound", "scaleform", "facefx", "platform", "compression"
+		"sound", "scaleform", "facefx", "platform", "compression", "index"
 	};
 	for (auto it = params.begin(); it != params.end(); ++it)
 	{
@@ -1333,6 +1352,8 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 	int gameEnum = 0;
 	bool hasOverride = false;
 	bool overrideValue = false;
+	bool hasIndex = false;
+	int indexVal = 0;
 	std::map<std::string, bool> flagVals;
 	int platformVal = 0;
 	bool hasPlatform = false;
@@ -1377,6 +1398,18 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 			flagVals[key] = bval;
 			continue;
 		}
+		if (key == "index")
+		{
+			int idx = 0;
+			if (!ParseGameOverrideValue(val, idx) || val.empty() || val[0] == '-')
+			{
+				CompleteError(req, "startup: invalid index");
+				return;
+			}
+			hasIndex = true;
+			indexVal = idx;
+			continue;
+		}
 		if (key == "platform")
 		{
 			int p = 0;
@@ -1395,8 +1428,54 @@ static void HandleStartupOp(const std::shared_ptr<AutomationRequest>& req)
 		}
 	}
 
+	if (action == "select_saved")
+	{
+		if (hasPath == hasIndex || hasGame || hasAesUrl || hasOverride || !flagVals.empty() || hasPlatform || hasCompression)
+		{
+			CompleteError(req, "startup select_saved requires exactly one of path or index");
+			return;
+		}
+		const CStartupSettings& cur = dlg->GetOptions();
+		int idx = -1;
+		if (hasIndex)
+		{
+			if (indexVal >= 0 && indexVal < cur.GameProfiles.Num())
+				idx = indexVal;
+		}
+		else
+		{
+			for (int i = 0; i < cur.GameProfiles.Num(); i++)
+			{
+				if (GameProfilePathEquals(*cur.GameProfiles[i].GamePath, newPath.c_str()))
+				{
+					idx = i;
+					break;
+				}
+			}
+		}
+		if (idx < 0)
+		{
+			CompleteError(req, "startup: saved game directory not found");
+			return;
+		}
+		dlg->SelectSavedProfile(idx);
+		CompleteOk(req, BuildStartupJson(dlg));
+		return;
+	}
+
 	CStartupSettings& o = dlg->GetOptions();
-	if (hasPath) o.SetPath(newPath.c_str());
+	if (hasIndex)
+	{
+		CompleteError(req, "startup: index is only valid for select_saved");
+		return;
+	}
+	if (hasPath)
+	{
+		// Apply the folder first (loads its saved game/AES profile and runs
+		// auto-detection), then apply explicitly supplied fields on top so a
+		// combined call is not clobbered by saved profile values.
+		dlg->OnGamePathEdited(newPath.c_str());
+	}
 	if (hasAesUrl) o.AesKeyUrl = newAesUrl.c_str();
 	if (hasGame)
 	{

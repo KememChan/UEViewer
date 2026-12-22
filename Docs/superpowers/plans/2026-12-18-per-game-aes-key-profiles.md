@@ -82,3 +82,23 @@
 - **Persistence:** `umodel_games.cfg` retained `GameId`, `GamePath`, and `AesKeyUrl` after app runs; `umodel.cfg` contains `AesKeyUrl = ""`; `umodel_games.cfg` and `keys_cache/` are gitignored.
 - **UI smoke:** startup dialog opened with saved profile pre-populated: path edit `C:\Remembered\Game\Path`, URL edit `https://example.com/remembered-keys.json`, engine/game combos `Unreal engine 5` / `Silver Palace`. Only the `AES key JSON URL:` edit row was added; no Fetch button or status widget exists.
 - **UI OK-save regression fixed (2026-12-19):** the first implementation read the edit controls after `ShowModal()` returned, when the child windows had already been destroyed; this overwrote `GamePath`/`AesKeyUrl` with empty strings and saved an empty profile. Control synchronization now happens in `UIStartupDialog::CanCloseDialog(false)` before the dialog closes. Automated UI test set the path/URL edits, clicked OK, and confirmed both values were saved to `umodel_games.cfg` and `umodel.cfg`. Typed URLs are also kept when switching to a game without an existing profile.
+
+## Extension (2026-12-22): saved directories + automatic detection
+
+- [x] Store profiles keyed by normalized directory path (`GameProfilePathEquals`), with `GameId`, `OverrideGame`, and `AesKeyUrl`; preserve legacy `umodel_games.cfg` profiles and migrate parent/child path aliases.
+- [x] Add `appDetectGameFromDirectory`/`GetGameDisplayName`: Wuthering Waves (`Client/Content/Paks/pakchunk0-WindowsNoEditor.pak` or `Client/Content/Paks` + game marker) and Silver Palace (`Content/Paks/global.utoc` + `pakchunk0-Project-WindowsClient.utoc`, including launcher root with `SilverPalace/` child), with generic UE4/UE5 `Engine/Build/Build.version` fallback and parent-directory walking.
+- [x] Startup UI: saved-directory dropdown with per-profile game/AES tooltip, visible auto-detected game label, always-visible AES URL field, auto-detection without override, and profile save/restore on switch/confirm.
+- [x] Main key loading: resolve directory profile's detected/overridden game and AES URL before scanning; fall back to legacy per-game profile and per-directory URL cache `keys_cache/<tag>_<pathhash>.json` with legacy cache fallback; explicit `-aes=` still suppresses auto-fetch.
+- [x] MCP `startup`: expose `detected_game(_name)`, `selected_game_name`, `saved_directories`, add `select_saved` action (path or index), and apply explicit fields after path-triggered profile loading.
+- [x] Tests: C++ detection + directory profile tests; Node MCP forwarding/validation tests; live-browser auto-detect/state checks.
+- [x] Configure local ignored configs with Wuthering Waves and Silver Palace saved profiles and verify switching/persistence/caching.
+
+### Verification log (2026-12-22)
+
+- **Build:** app and tests built (root and `dist\umodel_64.exe` hashes matched).
+- **C++:** `Tests\tests.exe` -> `1206 checks, 0 failure(s)`.
+- **Python:** `26 tests OK`.
+- **Node:** `12 pass, 0 fail`.
+- **Live smokes:** `live-browser`, `live-input`, `live-screenshot`, `live-settings`, `live-state`, `live-viewer` all passed.
+- **Saved directory probe:** startup listed both configured directories; selecting Wuthering Waves auto-detected `Wuthering Waves` with its URL and no override; after confirm and fresh launch the directory persisted, and selecting Silver Palace by saved index restored `Silver Palace` detection/URL.
+- **Key fetch/cache:** WuWa URL fetched to `keys_cache/wuwa_7BCA6BA6.json` (94082 bytes); Silver Palace URL fetched to `keys_cache/sp_61CA615F.json` (100014 bytes) while Silver Palace mounted 850 containers.

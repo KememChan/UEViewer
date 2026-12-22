@@ -5,6 +5,7 @@
 #include "UnArchiveObb.h"
 #include "UnArchivePak.h"
 #include "IOStoreFileSystem.h"
+#include "GameDatabase.h"
 
 #include "Parallel.h"
 
@@ -794,15 +795,100 @@ static void SpNormalizeRoot(const char* dir, char* Out, int OutSize)
 	while (len > 1 && Out[len - 1] == '/') Out[--len] = 0;
 }
 
-static bool IsSilverPalaceLayout(const char* dir)
+static bool SpSilverPalaceLayoutAt(const char* root)
 {
-	char root[MAX_PACKAGE_PATH];
-	SpNormalizeRoot(dir, root, ARRAY_COUNT(root));
 	char path[MAX_PACKAGE_PATH];
 	appSprintf(ARRAY_ARG(path), "%s/Content/Paks/global.utoc", root);
 	if (!SpPathExists(path)) return false;
 	appSprintf(ARRAY_ARG(path), "%s/Content/Paks/pakchunk0-Project-WindowsClient.utoc", root);
 	return SpPathExists(path);
+}
+
+static bool SpWutheringWavesLayoutAt(const char* root)
+{
+	char path[MAX_PACKAGE_PATH];
+	appSprintf(ARRAY_ARG(path), "%s/Client/Content/Paks/pakchunk0-WindowsNoEditor.pak", root);
+	if (SpPathExists(path)) return true;
+	appSprintf(ARRAY_ARG(path), "%s/Client/Content/Paks", root);
+	if (!SpPathExists(path)) return false;
+	appSprintf(ARRAY_ARG(path), "%s/Wuthering Waves.exe", root);
+	if (SpPathExists(path)) return true;
+	appSprintf(ARRAY_ARG(path), "%s/LocalGameResources.json", root);
+	return SpPathExists(path);
+}
+
+static bool SpTrimParentDirectory(char* path)
+{
+	int len = (int)strlen(path);
+	while (len > 1 && path[len - 1] == '/') path[--len] = 0;
+	char* slash = strrchr(path, '/');
+	if (!slash) return false;
+	if (slash == path)
+	{
+		// Keep root slash.
+		path[1] = 0;
+		return false;
+	}
+	*slash = 0;
+	// Preserve drive roots like C:/
+	if (len == 3 && path[1] == ':') return false;
+	return true;
+}
+
+static bool SpReadEngineVersion(const char* root, int& OutMajor, int& OutMinor)
+{
+	char path[MAX_PACKAGE_PATH];
+	appSprintf(ARRAY_ARG(path), "%s/Engine/Build/Build.version", root);
+	FILE* f = fopen(path, "rb");
+	if (!f) return false;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	const char* majorKey = strstr(buf, "\"MajorVersion\"");
+	const char* minorKey = strstr(buf, "\"MinorVersion\"");
+	if (!majorKey || !minorKey) return false;
+	const char* colon = strchr(majorKey, ':');
+	if (!colon) return false;
+	OutMajor = atoi(colon + 1);
+	colon = strchr(minorKey, ':');
+	if (!colon) return false;
+	OutMinor = atoi(colon + 1);
+	return OutMajor > 0 && OutMinor >= 0;
+}
+
+int appDetectGameFromDirectory(const char* Dir)
+{
+	if (!Dir || !Dir[0]) return GAME_UNKNOWN;
+	char cur[MAX_PACKAGE_PATH];
+	SpNormalizeRoot(Dir, cur, ARRAY_COUNT(cur));
+	for (int depth = 0; depth < 5; depth++)
+	{
+		if (SpSilverPalaceLayoutAt(cur)) return GAME_SilverPalace;
+		// Launcher root containing the canonical SilverPalace child folder.
+		if (depth == 0)
+		{
+			char child[MAX_PACKAGE_PATH];
+			appSprintf(ARRAY_ARG(child), "%s/SilverPalace", cur);
+			if (SpSilverPalaceLayoutAt(child)) return GAME_SilverPalace;
+		}
+		if (SpWutheringWavesLayoutAt(cur)) return GAME_WutheringWaves;
+		int major = 0, minor = 0;
+		if (SpReadEngineVersion(cur, major, minor))
+		{
+			if (major >= 5) return GAME_UE5(minor);
+			if (major == 4) return GAME_UE4(minor);
+		}
+		if (!SpTrimParentDirectory(cur)) break;
+	}
+	return GAME_UNKNOWN;
+}
+
+static bool IsSilverPalaceLayout(const char* dir)
+{
+	char root[MAX_PACKAGE_PATH];
+	SpNormalizeRoot(dir, root, ARRAY_COUNT(root));
+	return SpSilverPalaceLayoutAt(root);
 }
 
 struct FSpContainerEntry
@@ -1138,10 +1224,14 @@ void appSetRootDirectory(const char *dir, bool recurse, IProgressCallback* progr
 
 	if (dir[0] == 0) dir = ".";	// using dir="" will cause scanning of "/dir1", "/dir2" etc (i.e. drive root)
 	appStrncpyz(GRootDirectory, dir, ARRAY_COUNT(GRootDirectory));
-	if (GForceGame == GAME_UNKNOWN && IsSilverPalaceLayout(GRootDirectory))
+	if (GForceGame == GAME_UNKNOWN)
 	{
-		GForceGame = GAME_SilverPalace;
-		appPrintf("Detected Silver Palace\n");
+		int DetectedGame = appDetectGameFromDirectory(GRootDirectory);
+		if (DetectedGame != GAME_UNKNOWN)
+		{
+			GForceGame = DetectedGame;
+			appPrintf("Detected game: %s\n", GetGameDisplayName(DetectedGame));
+		}
 	}
 	if (GForceGame == GAME_SilverPalace)
 		ScanSilverPalaceContainers(GRootDirectory);

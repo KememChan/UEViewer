@@ -99,6 +99,12 @@ test('MCP tools list exposes input and semantic tool families', async () => {
     r = await session.callTool('startup', { action: 'confirm' });
     assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'startup', action: 'confirm' });
 
+    r = await session.callTool('startup', { action: 'select_saved', path: 'C:/Saved/Game' });
+    assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'startup', action: 'select_saved', path: 'C:/Saved/Game' });
+
+    r = await session.callTool('startup', { action: 'select_saved', index: 1 });
+    assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'startup', action: 'select_saved', index: '1' });
+
     r = await session.callTool('package_browser', { action: 'open_browser', append: true });
     assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'open_package_browser', append: '1' });
 
@@ -163,6 +169,10 @@ test('MCP tools list exposes input and semantic tool families', async () => {
       ['startup', { action: 'set', bogus: true }],
       ['startup', { action: 'set', game_override: -1 }],
       ['startup', { action: 'set', game_override: '123' }],
+      ['startup', { action: 'select_saved' }],
+      ['startup', { action: 'select_saved', path: 'C:/Game', index: 0 }],
+      ['startup', { action: 'select_saved', index: -1 }],
+      ['startup', { action: 'set', index: 0 }],
       ['settings', { action: 'set', bogus: 1 }],
       ['settings', { action: 'confirm', bogus: 1 }],
       ['app_launch', { args: '-foo' }],

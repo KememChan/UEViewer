@@ -1756,6 +1756,8 @@ int main()
 	TestCombinedExport();
 	printf("[silver palace material]\n");
 	TestSilverPalaceMaterial();
+	printf("[game detection]\n");
+	TestGameDetection();
 
 	printf("%d checks, %d failure(s)\n", G_Checks, G_Failures);
 	return G_Failures ? 1 : 0;

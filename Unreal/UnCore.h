@@ -95,6 +95,9 @@ public:
 };
 #endif
 void appSetRootDirectory(const char *dir, bool recurse = true, IProgressCallback* progress = NULL);
+// Detects known game layouts (Silver Palace, Wuthering Waves) or generic UE4/UE5
+// engine version from Engine/Build/Build.version. Returns GAME_UNKNOWN if no match.
+int appDetectGameFromDirectory(const char* Dir);
 // Set root directory from package file name
 void appSetRootDirectory2(const char *filename);
 const char *appGetRootDirectory();

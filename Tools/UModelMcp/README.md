@@ -108,11 +108,14 @@ also return an MCP image content item (`image/png`).
 
 ### Startup Options (`startup`)
 
-`action: "set" | "confirm" | "cancel"`. `set` fields: `path`, `game_tag` (e.g. `sp`, `ue4.27`),
+`action: "set" | "confirm" | "cancel" | "select_saved"`. `set` fields: `path`, `game_tag` (e.g. `sp`, `ue4.27`),
 `game_override` (numeric), `aes_url`, `override` (bool), asset flags `skeletal, animation, static,
 vert, texture, morph, lightmap, sound, scaleform, facefx` (bools), `platform`
 (`auto|pc|xbox360|ps3|ps4|switch|ios|android` or int), `compression` (`auto|lzo|zlib|lzx` or int).
-Returns the updated `startup` snapshot.
+`select_saved` takes exactly one of `path` or `index` and switches to that saved game directory.
+Returns the updated `startup` snapshot, including `detected_game`, `detected_game_name`,
+`selected_game`, `selected_game_name`, `game_override_enabled`, and `saved_directories`
+(array of `{ index, path, game_id, game, aes_url, override }`).
 
 ### Package Browser (`package_browser`)
 

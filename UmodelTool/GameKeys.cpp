@@ -14,7 +14,24 @@
 
 #if UNREAL4
 
-void GetGameKeyCachePath(int GameId, char* OutBuf, int BufSize)
+static unsigned GamePathCacheHash(const char* Path)
+{
+	if (!Path || !Path[0]) return 0;
+	int Len = (int)strlen(Path);
+	while (Len > 1 && (Path[Len - 1] == '/' || Path[Len - 1] == '\\')) Len--;
+	unsigned Hash = 2166136261u;
+	for (int i = 0; i < Len; i++)
+	{
+		unsigned char c = (unsigned char)Path[i];
+		if (c == '\\') c = '/';
+		if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+		Hash ^= c;
+		Hash *= 16777619u;
+	}
+	return Hash;
+}
+
+void GetGameKeyCachePath(int GameId, char* OutBuf, int BufSize, const char* GamePath)
 {
 	if (!OutBuf || BufSize <= 0) return;
 	OutBuf[0] = 0;
@@ -39,7 +56,11 @@ void GetGameKeyCachePath(int GameId, char* OutBuf, int BufSize)
 	}
 	safeTag[n] = 0;
 	if (!n) appSprintf(ARRAY_ARG(safeTag), "game_%X", GameId);
-	appSprintf(OutBuf, BufSize, "%s/keys_cache/%s.json", baseDir, safeTag);
+	unsigned PathHash = GamePathCacheHash(GamePath);
+	if (PathHash)
+		appSprintf(OutBuf, BufSize, "%s/keys_cache/%s_%08X.json", baseDir, safeTag, PathHash);
+	else
+		appSprintf(OutBuf, BufSize, "%s/keys_cache/%s.json", baseDir, safeTag);
 }
 
 static bool WriteFileContents(const char* Filename, const char* Data, int DataSize)
@@ -228,7 +249,7 @@ static bool DownloadUrlToBuffer(const char* Url, TArray<char>& OutData, FString&
 }
 #endif // _WIN32
 
-bool FetchAndLoadGameAesKeys(int GameId, const char* Source, FString& OutStatus)
+bool FetchAndLoadGameAesKeys(int GameId, const char* Source, FString& OutStatus, const char* GamePath)
 {
 	guard(FetchAndLoadGameAesKeys);
 
@@ -263,7 +284,7 @@ bool FetchAndLoadGameAesKeys(int GameId, const char* Source, FString& OutStatus)
 	}
 
 	char cachePath[1024];
-	GetGameKeyCachePath(GameId, cachePath, ARRAY_COUNT(cachePath));
+	GetGameKeyCachePath(GameId, cachePath, ARRAY_COUNT(cachePath), GamePath);
 
 	TArray<char> Data;
 	FString DownloadError;
@@ -293,6 +314,20 @@ bool FetchAndLoadGameAesKeys(int GameId, const char* Source, FString& OutStatus)
 				keyCount, GetGameTag(GameId), *DownloadError);
 			OutStatus = TextBuf;
 			return true;
+		}
+		if (GamePath && GamePath[0])
+		{
+			// Also accept a legacy per-game cache from before directory-keyed caches.
+			char legacyCache[1024];
+			GetGameKeyCachePath(GameId, legacyCache, ARRAY_COUNT(legacyCache), NULL);
+			if (strcmp(legacyCache, cachePath) != 0 &&
+				LoadAesKeysFromJson(legacyCache, NULL, &keyCount, &dynamicCount))
+			{
+				appSprintf(ARRAY_ARG(TextBuf), "Using %d cached AES key(s) for %s (fetch failed: %s)",
+					keyCount, GetGameTag(GameId), *DownloadError);
+				OutStatus = TextBuf;
+				return true;
+			}
 		}
 	}
 

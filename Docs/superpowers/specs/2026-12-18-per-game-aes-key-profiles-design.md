@@ -2,7 +2,7 @@
 
 ## Goal
 
-When a user selects a specific game in the UE Viewer startup dialog, remember the selected game folder and optional AES key JSON URL/file for that game, and automatically load those keys when opening the game. For Silver Palace, entering `https://formagGinoo.github.io/silverpalace-keys/global/keys.json` once should make later launches open the game without a separate key download step.
+When a user selects a specific game directory in the UE Viewer startup dialog, remember the folder, its detected or overridden game, and optional AES key JSON URL/file for that directory, and automatically load those keys when opening it. Saved directories appear in a startup dropdown so the user can switch between games (for example Wuthering Waves and Silver Palace) in one click. For Silver Palace, entering `https://formagGinoo.github.io/silverpalace-keys/global/keys.json` once should make later launches open the game without a separate key download step.
 
 ## Constraints
 
@@ -14,7 +14,7 @@ When a user selects a specific game in the UE Viewer startup dialog, remember th
 
 ## Approaches considered
 
-- **Per-game profiles + native WinHTTP fetch (chosen):** store profiles keyed by the selected game override, fetch the configured JSON when the game is opened, parse it with the existing FModel `keys.json` parser, and cache the fetched JSON for offline fallback.
+- **Per-directory profiles + automatic layout detection + native WinHTTP fetch (chosen):** store profiles keyed by normalized directory path, auto-detect Wuthering Waves and Silver Palace layouts (with generic UE4/UE5 `Build.version` fallback and a manual override), fetch the configured JSON when that directory is opened, parse it with the existing FModel `keys.json` parser, and cache the fetched JSON per directory for offline fallback.
 - **Single global key URL:** less code, but changing games overwrites the path/URL and does not match "for each game".
 - **External PowerShell downloader:** depends on a shell helper and complicates error handling; native WinHTTP fits the existing Windows application.
 
@@ -22,23 +22,30 @@ When a user selects a specific game in the UE Viewer startup dialog, remember th
 
 ### Startup UI
 
-- Existing "Path to game files" field remains.
-- Existing "Override game detection" engine/game selectors remain.
-- Add one field under them: AES key JSON URL or local file path (optional).
-- No button. When the selected game changes, remember the current path and URL under the previous game and load the newly selected game's remembered path and URL.
-- When OK is pressed, save the current path and URL under the selected game.
+- A "Saved Game Directories" dropdown lists remembered directories with their detected game and AES key tooltip. Selecting one saves the current directory profile and switches path, detected/selected game, override state, and AES URL.
+- Existing "Game Installation Directory" field remains; changing it loads the matching directory profile (if any) and runs automatic detection.
+- A read-only line shows "Auto-detected: <game>" (or "Not detected"). The manual "Override auto-detected game engine" selectors remain for unknown or misdetected directories.
+- The AES key JSON URL or local file field is always visible (not only while override is checked) and is saved per directory.
+- When OK is pressed, save the current directory profile (path, game ID, override flag, AES URL) and set `GameOverride` from the detected/overridden game.
 
 ### Persistence
 
-- Keep `umodel.cfg` compatible; add the current `AesKeyUrl` as a normal string property.
-- Store per-game profiles in `umodel_games.cfg` next to `umodel.cfg`/`umodel_64.exe`. Profiles contain `GameId`, `GamePath`, and `AesKeyUrl`.
+- Keep `umodel.cfg` compatible; add the current `AesKeyUrl` and `GameOverrideEnabled` flag as normal properties.
+- Store per-directory profiles in `umodel_games.cfg` next to `umodel.cfg`/`umodel_64.exe`. Profiles contain `GameId`, `GamePath`, `OverrideGame`, and `AesKeyUrl`; legacy files without `OverrideGame` remain readable.
 - Profiles are runtime configuration only and are not committed.
 
 ### Automatic key loading
 
-- On startup dialog confirmation, after saving the profile, if a game override is selected and its URL/file is non-empty, fetch/load the keys before scanning/mounting game files.
-- Also run the same automatic fetch after command-line parsing when a saved profile exists for the selected/forced game and `-aes=` was not supplied.
+- On startup dialog confirmation, after saving the directory profile, resolve the auto-detected or overridden game and fetch/load the profile URL/file before scanning/mounting game files.
+- Also run the same automatic fetch after command-line parsing when a profile exists for the selected directory path (or a legacy profile exists for the selected game) and `-aes=` was not supplied.
 - If the source starts with `http://` or `https://`, download the JSON using Windows WinHTTP. If it is not a URL, treat it as a local JSON file.
 - Parse the JSON with the existing key parser (`mainKey` and GUID-keyed `dynamicKeys`; legacy hex-key text fallback remains).
-- Save successfully fetched JSON to `keys_cache/<safe game tag>.json` next to the executable, with `keys_cache/` ignored by git. If a later network fetch fails, fall back to the cached JSON and log a clear message.
+- Save successfully fetched JSON to `keys_cache/<safe game tag>_<path hash>.json` next to the executable, with `keys_cache/` ignored by git. If a later network fetch fails, fall back to the cached JSON for that directory (and then a legacy per-game cache) and log a clear message.
 - Fetch failures are logged; the application continues to the existing key prompt/error flow rather than adding new dialogs.
+
+### Automatic detection
+
+- Wuthering Waves: `Client/Content/Paks/pakchunk0-WindowsNoEditor.pak`, or `Client/Content/Paks` plus `Wuthering Waves.exe`/`LocalGameResources.json`.
+- Silver Palace: canonical `Content/Paks/global.utoc` + `pakchunk0-Project-WindowsClient.utoc`, including when the selected folder is the launcher root containing `SilverPalace/`.
+- Generic UE4/UE5: `Engine/Build/Build.version` major/minor version.
+- Detection walks a few parent directories so selecting `Client`, `Paks`, or `Content` still identifies the game.
