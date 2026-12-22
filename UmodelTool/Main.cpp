@@ -1345,6 +1345,8 @@ int main(int argc, const char **argv)
 			OPT_BOOL ("uncook",  GSettings.Export.SaveUncooked)
 			OPT_BOOL ("groups",  GSettings.Export.SaveGroups)
 			OPT_BOOL ("lods",    GSettings.Export.ExportMeshLods)
+			OPT_BOOL ("flat",    GSettings.Export.FlatExport)
+			OPT_NBOOL("noflat",  GSettings.Export.FlatExport)
 			OPT_BOOL ("uc",      GExportScripts)
 			// disable classes
 			OPT_NBOOL("nomesh",  GSettings.Startup.UseSkeletalMesh)

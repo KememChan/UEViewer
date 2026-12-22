@@ -387,7 +387,10 @@ struct CTextureExportWorker
 		{
 			ExportPath = GetExportPath(Tex);
 			ExportExt = Ext;
-			Ar = CreateExportArchive(Tex, EFileArchiveOptions::Default, "%s/Side_0.%s", Tex->Name, Ext);
+			if (GExportFlat)
+				Ar = CreateExportArchive(Tex, EFileArchiveOptions::Default, "%s_Side_0.%s", Tex->Name, Ext);
+			else
+				Ar = CreateExportArchive(Tex, EFileArchiveOptions::Default, "%s/Side_0.%s", Tex->Name, Ext);
 		}
 
 		if (Ar == NULL)
@@ -421,7 +424,10 @@ struct CTextureExportWorker
 				// For the first slice, we already have Ar create. For other slices, create new Ar
 				char FullPath[MAX_PACKAGE_PATH];
 				// Part of CreateExportArchive
-				appSprintf(ARRAY_ARG(FullPath), "%s/%s/Side_%d.%s", *ExportPath, TexData.GetObjectName(), Slice, *ExportExt);
+				if (GExportFlat)
+					appSprintf(ARRAY_ARG(FullPath), "%s/%s_Side_%d.%s", *ExportPath, TexData.GetObjectName(), Slice, *ExportExt);
+				else
+					appSprintf(ARRAY_ARG(FullPath), "%s/%s/Side_%d.%s", *ExportPath, TexData.GetObjectName(), Slice, *ExportExt);
 				if (!appPathIsContained(*ExportPath, FullPath))
 				{
 					appPrintf("WARNING: refusing unsafe texture path \"%s\"\n", FullPath);

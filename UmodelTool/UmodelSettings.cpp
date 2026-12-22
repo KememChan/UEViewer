@@ -175,6 +175,7 @@ void CExportSettings::Reset()
 	DontOverwriteFiles = false;
 	ExportMaterials = true;
 	ExportMeshOnly = false;
+	FlatExport = true;
 	CompressUEModel = false;
 }
 
@@ -196,6 +197,7 @@ void CExportSettings::Apply()
 	GDontOverwriteFiles = DontOverwriteFiles;
 	GExportMaterials = ExportMaterials;
 	GExportMeshOnly = ExportMeshOnly;
+	GExportFlat = FlatExport;
 	GCompressUEModel = CompressUEModel;
 }
 

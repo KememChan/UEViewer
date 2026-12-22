@@ -139,6 +139,7 @@ struct CExportSettings
 	bool			DontOverwriteFiles;
 	bool			ExportMaterials;
 	bool			ExportMeshOnly;
+	bool			FlatExport;
 	bool			CompressUEModel;
 
 	BEGIN_PROP_TABLE
@@ -153,6 +154,7 @@ struct CExportSettings
 		PROP_BOOL(DontOverwriteFiles)
 		PROP_BOOL(ExportMaterials)
 		PROP_BOOL(ExportMeshOnly)
+		PROP_BOOL(FlatExport)
 		PROP_BOOL(CompressUEModel)
 	END_PROP_TABLE
 

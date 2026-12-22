@@ -134,6 +134,11 @@ test('MCP tools list exposes input and semantic tool families', async () => {
       op: 'settings', action: 'set', export_path: 'C:/out', skel_format: 'gltf', mesh_only: '1',
     });
 
+    r = await session.callTool('settings', { action: 'set', flat_export: false });
+    assert.deepEqual(JSON.parse(toolText(r)).params, {
+      op: 'settings', action: 'set', flat_export: '0',
+    });
+
     r = await session.callTool('settings', { action: 'cancel' });
     assert.deepEqual(JSON.parse(toolText(r)).params, { op: 'settings', action: 'cancel' });
 

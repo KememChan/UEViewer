@@ -59,7 +59,7 @@ try {
   s = await getState(session);
   if (!s.settings || s.settings.kind !== 'full') throw new Error('settings state missing/kind: ' + JSON.stringify(s.settings));
   const tempDir = path.join(os.tmpdir(), 'umodel-settings-' + process.pid);
-  toolText(await session.callTool('settings', { action: 'set', export_path: tempDir, skel_format: 'gltf', texture_format: 'png', mesh_only: true }));
+  toolText(await session.callTool('settings', { action: 'set', export_path: tempDir, skel_format: 'gltf', texture_format: 'png', mesh_only: true, flat_export: false }));
   s = await getState(session);
   const st = s.settings;
   if (!st) throw new Error('settings state missing');
@@ -67,6 +67,7 @@ try {
   if (st.export.skeletal_mesh_format !== 2) throw new Error('skel_format gltf not applied: ' + st.export.skeletal_mesh_format);
   if (st.export.texture_format !== 2) throw new Error('texture_format png not applied: ' + st.export.texture_format);
   if (st.export.mesh_only !== true) throw new Error('mesh_only not applied');
+  if (st.export.flat_export !== false) throw new Error('flat_export not applied');
   const bad = await session.callTool('settings', { action: 'set', export_path: 'C:/should-not-be-applied', skel_format: 'bogus' });
   toolError(bad);
   s = await getState(session);
@@ -87,6 +88,7 @@ try {
   s = await getState(session);
   if (!s.settings.export.path.toLowerCase().replace(/\\/g, '/').includes('umodel-settings-' + process.pid)) throw new Error('confirmed settings not persisted: ' + s.settings.export.path);
   if (s.settings.export.mesh_only !== true) throw new Error('confirmed mesh_only not persisted');
+  if (s.settings.export.flat_export !== false) throw new Error('confirmed flat_export not persisted');
   toolText(await session.callTool('settings', { action: 'set', export_path: 'C:/tmp/should-be-cancelled' }));
   toolText(await session.callTool('settings', { action: 'cancel' }));
   await waitForMode(session, 'viewer', 30000);

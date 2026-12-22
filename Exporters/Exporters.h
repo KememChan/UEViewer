@@ -47,6 +47,7 @@ extern bool GDontOverwriteFiles;
 extern bool GDummyExport;
 extern bool GExportMaterials;
 extern bool GExportMeshOnly;
+extern bool GExportFlat;
 extern bool GCompressUEModel;
 
 // forwards

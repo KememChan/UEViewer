@@ -2300,6 +2300,7 @@ static std::string BuildSettingsJson(UISettingsDialog* dlg)
 	out += "\"dont_overwrite\":" + JsonBool(o.Export.DontOverwriteFiles) + ",";
 	out += "\"materials\":" + JsonBool(o.Export.ExportMaterials) + ",";
 	out += "\"mesh_only\":" + JsonBool(o.Export.ExportMeshOnly) + ",";
+	out += "\"flat_export\":" + JsonBool(o.Export.FlatExport) + ",";
 	out += "\"compress_uemodel\":" + JsonBool(o.Export.CompressUEModel);
 	out += "},";
 	out += "\"save_packages\":{";
@@ -2360,7 +2361,7 @@ static void HandleSettingsOp(const std::shared_ptr<AutomationRequest>& req)
 	static const char* known[] = {
 		"op", "action", "export_path", "dds", "skel_format", "static_format", "texture_format",
 		"mesh_lods", "uncooked", "groups", "no_overwrite", "materials", "mesh_only",
-		"compress_uemodel", "save_path", "keep_structure"
+		"flat_export", "flat", "compress_uemodel", "save_path", "keep_structure"
 	};
 	for (auto it = params.begin(); it != params.end(); ++it)
 	{
@@ -2423,6 +2424,7 @@ static void HandleSettingsOp(const std::shared_ptr<AutomationRequest>& req)
 		else if (key == "no_overwrite") o.Export.DontOverwriteFiles = bval;
 		else if (key == "materials") o.Export.ExportMaterials = bval;
 		else if (key == "mesh_only") o.Export.ExportMeshOnly = bval;
+		else if (key == "flat_export" || key == "flat") o.Export.FlatExport = bval;
 		else if (key == "compress_uemodel") o.Export.CompressUEModel = bval;
 		else if (key == "keep_structure") o.SavePackages.KeepDirectoryStructure = bval;
 	}

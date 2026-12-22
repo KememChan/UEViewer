@@ -1300,7 +1300,10 @@ static void ExportGLTFTexturesForLods(const UObject* MeshObject, const TArray<Lo
 
 	GLTFExportContext Context;
 	Context.MeshObject = MeshObject;
-	appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(MeshObject));
+	if (GExportFlat)
+		appStrncpyz(Context.TextureFolder, GetExportPath(MeshObject), ARRAY_COUNT(Context.TextureFolder));
+	else
+		appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(MeshObject));
 	appMakeDirectory(Context.TextureFolder);
 
 	TArray<const UUnrealMaterial*> Materials;
@@ -1384,7 +1387,10 @@ void ExportSkeletalMeshGLTF(const CSkeletalMesh* Mesh)
 			Context.MeshObject = OriginalMesh;
 			Context.SkelMesh = Mesh;
 			Context.Anim = ResolveGLTFAnimSet(Mesh);
-			appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
+			if (GExportFlat)
+				appStrncpyz(Context.TextureFolder, GetExportPath(OriginalMesh), ARRAY_COUNT(Context.TextureFolder));
+			else
+				appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
 			appMakeDirectory(Context.TextureFolder);
 
 			FArchive* Ar2 = CreateExportArchive(OriginalMesh, EFileArchiveOptions::Default, "%s.bin", meshName);
@@ -1428,7 +1434,10 @@ void ExportStaticMeshGLTF(const CStaticMesh* Mesh)
 			Context.MeshName = meshName;
 			Context.MeshObject = OriginalMesh;
 			Context.StatMesh = Mesh;
-			appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
+			if (GExportFlat)
+				appStrncpyz(Context.TextureFolder, GetExportPath(OriginalMesh), ARRAY_COUNT(Context.TextureFolder));
+			else
+				appSprintf(ARRAY_ARG(Context.TextureFolder), "%s/textures", GetExportPath(OriginalMesh));
 			appMakeDirectory(Context.TextureFolder);
 
 			FArchive* Ar2 = CreateExportArchive(OriginalMesh, EFileArchiveOptions::Default, "%s.bin", meshName);

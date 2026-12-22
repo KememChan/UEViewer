@@ -19,6 +19,7 @@ bool GExportInProgress   = false;
 bool GDummyExport        = false;
 bool GExportMaterials    = true;
 bool GExportMeshOnly     = false;
+bool GExportFlat         = true;
 bool GCompressUEModel    = false;
 
 
@@ -151,6 +152,70 @@ struct ExportContext
 
 static ExportContext ctx;
 
+// Flat export mode writes every object into BaseExportDir. If two different
+// objects would produce the same file name (for example two textures with
+// identical names from different packages), keep the first one and skip the
+// duplicate as a whole so references still resolve deterministically.
+struct FFlatExportEntry
+{
+	const UObject* Object;
+	FString FileName;
+};
+
+static TArray<FFlatExportEntry> GFlatExportEntries;
+static TArray<const UObject*> GFlatSkippedObjects;
+
+static void ResetFlatExportState()
+{
+	GFlatExportEntries.Empty();
+	GFlatSkippedObjects.Empty();
+}
+
+static bool IsFlatExportSkipped(const UObject* Obj)
+{
+	for (int i = 0; i < GFlatSkippedObjects.Num(); i++)
+	{
+		if (GFlatSkippedObjects[i] == Obj)
+			return true;
+	}
+	return false;
+}
+
+static bool RegisterFlatExportFileName(const UObject* Obj, const char* FileName)
+{
+	if (!GExportFlat) return true;
+	if (IsFlatExportSkipped(Obj)) return false;
+
+	for (int i = 0; i < GFlatExportEntries.Num(); i++)
+	{
+		const FFlatExportEntry& Entry = GFlatExportEntries[i];
+		if (Entry.Object != Obj && stricmp(*Entry.FileName, FileName) == 0)
+		{
+			appPrintf("WARNING: flat export: keeping first file for duplicate name \"%s\"; skipping %s '%s'\n",
+				FileName, Obj->GetClassName(), Obj->Name);
+			GFlatSkippedObjects.Add(Obj);
+			return false;
+		}
+	}
+
+	int Existing = -1;
+	for (int i = 0; i < GFlatExportEntries.Num(); i++)
+	{
+		if (GFlatExportEntries[i].Object == Obj && stricmp(*GFlatExportEntries[i].FileName, FileName) == 0)
+		{
+			Existing = i;
+			break;
+		}
+	}
+	if (Existing < 0)
+	{
+		int Index = GFlatExportEntries.AddDefaulted();
+		GFlatExportEntries[Index].Object = Obj;
+		GFlatExportEntries[Index].FileName = FileName;
+	}
+	return true;
+}
+
 static bool OnObjectLoad(UObject* Obj)
 {
 	guard(OnObjectLoad);
@@ -177,6 +242,7 @@ void BeginExport(bool bBatch)
 	GExportInProgress = bBatch; // only signal that we're doing export if not doing that from the viewer
 	GBeforeLoadObjectCallback = OnObjectLoad;
 	ctx.BeginExport();
+	ResetFlatExportState();
 	ctx.startTime = appMilliseconds();
 }
 
@@ -201,6 +267,7 @@ void EndExport(bool profile)
 	ctx.startTime = 0;
 
 	ctx.Reset();
+	ResetFlatExportState();
 }
 
 // return 'false' if object already registered
@@ -447,6 +514,14 @@ const char* GetExportPath(const UObject* Obj)
 	if (!BaseExportDir[0])
 		appSetBaseExportDirectory(".");	// to simplify code
 
+	if (GExportFlat)
+	{
+		// Single-folder layout for DCC/Blender auto-import: model, materials,
+		// textures and metadata are written directly into the export directory.
+		appStrncpyz(buf, BaseExportDir, ARRAY_COUNT(buf));
+		return buf;
+	}
+
 #if UNREAL4
 	if (Obj->Package && Obj->Package->Game >= GAME_UE4_BASE)
 	{
@@ -576,6 +651,12 @@ FArchive* CreateExportArchive(const UObject* Obj, EFileArchiveOptions FileOption
 	if (!appPathIsContained(BaseExportDir, filename))
 	{
 		appPrintf("WARNING: refusing unsafe export path \"%s\"\n", filename);
+		return NULL;
+	}
+
+	if (!RegisterFlatExportFileName(Obj, filename))
+	{
+		if (bNewObject) ctx.NumSkippedObjects++;
 		return NULL;
 	}
 
