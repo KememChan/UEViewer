@@ -63,18 +63,154 @@ static FSPVectorValue* FindVectorByName(FSPMaterialSpec& Spec, const FString& No
 	return NULL;
 }
 
+static bool SPIsWuWaEffectAncestor(const FString& Name)
+{
+	FString N = SPNormalizeParameterName(*Name);
+	const char* s = *N;
+	return strstr(s, "m_effect") != NULL || strstr(s, "m_fx") != NULL;
+}
+
+static bool SPDetectWuWa(const UUnrealMaterial* Mat, const TArray<const UMaterialInstance*>& Chain, const UMaterial3* RootMaterial)
+{
+	if (Mat->GetGame() == GAME_WutheringWaves) return true;
+
+	TArray<FString> Ancestors;
+	if (RootMaterial && RootMaterial->Name) Ancestors.Add(RootMaterial->Name);
+	for (int i = Chain.Num() - 1; i >= 1; i--)
+	{
+		if (Chain[i]->Name) Ancestors.Add(Chain[i]->Name);
+	}
+	for (int i = 0; i < Ancestors.Num(); i++)
+	{
+		if (SPIsWuWaEffectAncestor(Ancestors[i])) return true;
+	}
+
+	TArray<FString> TextureParamNames;
+	for (int i = 0; i < Chain.Num(); i++)
+	{
+		const UMaterialInstance* Inst = Chain[i];
+		for (int t = 0; t < Inst->TextureParameterValues.Num(); t++)
+		{
+			const char* N = Inst->TextureParameterValues[t].GetName();
+			if (N && N[0]) TextureParamNames.Add(N);
+		}
+	}
+	if (RootMaterial)
+	{
+#if UNREAL4
+		const FMaterialCachedParameters& P = RootMaterial->CachedExpressionData.Parameters;
+		const FMaterialCachedParameterEntry& TexEntry = P.Entries[(int)EMaterialParameterType::Texture];
+		int CachedNames = 0;
+		for (int i = 0; i < P.TextureValues.Num() && i < TexEntry.ParameterInfos.Num(); i++)
+		{
+			const char* N = TexEntry.ParameterInfos[i].Name;
+			if (N && N[0])
+			{
+				TextureParamNames.Add(N);
+				CachedNames++;
+			}
+		}
+		if (CachedNames == 0)
+		{
+			for (int i = 0; i < RootMaterial->CollectedTextureParameters.Num(); i++)
+			{
+				const char* N = RootMaterial->CollectedTextureParameters[i].Name;
+				if (N && N[0]) TextureParamNames.Add(N);
+			}
+		}
+#endif
+	}
+	return WuWaIsMaterialSignature(Ancestors, TextureParamNames);
+}
+
+static void SPAddScalarIfMissing(FSPMaterialSpec& Spec, const char* RawName, float Value)
+{
+	if (!RawName || !RawName[0]) return;
+	FString Norm = SPNormalizeParameterName(RawName);
+	if (Norm.IsEmpty()) return;
+	if (FindScalarByName(Spec, Norm)) return;
+	int Idx = Spec.Scalars.AddDefaulted();
+	Spec.Scalars[Idx].Name = Norm;
+	Spec.Scalars[Idx].Value = Value;
+}
+
+static void SPAddVectorIfMissing(FSPMaterialSpec& Spec, const char* RawName, const FLinearColor& Value)
+{
+	if (!RawName || !RawName[0]) return;
+	FString Norm = SPNormalizeParameterName(RawName);
+	if (Norm.IsEmpty()) return;
+	if (FindVectorByName(Spec, Norm)) return;
+	int Idx = Spec.Vectors.AddDefaulted();
+	Spec.Vectors[Idx].Name = Norm;
+	Spec.Vectors[Idx].Value = Value;
+}
+
+static void SPAddTextureIfMissing(FSPMaterialSpec& Spec, const char* RawName, const UUnrealMaterial* Tex)
+{
+	if (!RawName || !RawName[0]) return;
+	FString Norm = SPNormalizeParameterName(RawName);
+	if (Norm.IsEmpty()) return;
+	if (FindTextureBindingByName(Spec, Norm)) return;
+	int Idx = Spec.Textures.AddDefaulted();
+	FSPTextureBinding& B = Spec.Textures[Idx];
+	B.ParameterName = Norm;
+	B.TextureName = (Tex && Tex->Name) ? Tex->Name : "";
+	B.Texture = Tex;
+	B.Role = ESPTextureRole::None;
+}
+
+static void SPMergeWuWaRootDefaults(FSPMaterialSpec& Spec, const UMaterial3* Root)
+{
+#if UNREAL4
+	if (!Root) return;
+	const FMaterialCachedParameters& P = Root->CachedExpressionData.Parameters;
+	const FMaterialCachedParameterEntry& ScalarEntry = P.Entries[(int)EMaterialParameterType::Scalar];
+	for (int i = 0; i < P.ScalarValues.Num() && i < ScalarEntry.ParameterInfos.Num(); i++)
+		SPAddScalarIfMissing(Spec, ScalarEntry.ParameterInfos[i].Name, P.ScalarValues[i]);
+	if (P.ScalarValues.Num() == 0)
+	{
+		for (int i = 0; i < Root->CollectedScalarParameters.Num(); i++)
+			SPAddScalarIfMissing(Spec, Root->CollectedScalarParameters[i].Name, Root->CollectedScalarParameters[i].Value);
+	}
+
+	const FMaterialCachedParameterEntry& VectorEntry = P.Entries[(int)EMaterialParameterType::Vector];
+	for (int i = 0; i < P.VectorValues.Num() && i < VectorEntry.ParameterInfos.Num(); i++)
+		SPAddVectorIfMissing(Spec, VectorEntry.ParameterInfos[i].Name, P.VectorValues[i]);
+	if (P.VectorValues.Num() == 0)
+	{
+		for (int i = 0; i < Root->CollectedVectorParameters.Num(); i++)
+			SPAddVectorIfMissing(Spec, Root->CollectedVectorParameters[i].Name, Root->CollectedVectorParameters[i].Value);
+	}
+
+	const FMaterialCachedParameterEntry& TextureEntry = P.Entries[(int)EMaterialParameterType::Texture];
+	for (int i = 0; i < P.TextureValues.Num() && i < TextureEntry.ParameterInfos.Num(); i++)
+		SPAddTextureIfMissing(Spec, TextureEntry.ParameterInfos[i].Name, P.TextureValues[i]);
+	if (P.TextureValues.Num() == 0)
+	{
+		for (int i = 0; i < Root->CollectedTextureParameters.Num(); i++)
+			SPAddTextureIfMissing(Spec, Root->CollectedTextureParameters[i].Name, Root->CollectedTextureParameters[i].Texture);
+	}
+#endif
+}
+
+static void SPUpsertSwitch(FSPMaterialSpec& Spec, const FString& NormalizedName, bool Value)
+{
+	for (int i = 0; i < Spec.Switches.Num(); i++)
+	{
+		if (SPNormalizeParameterName(*Spec.Switches[i].Name) == NormalizedName)
+		{
+			Spec.Switches[i].Value = Value;
+			return;
+		}
+	}
+	int Idx = Spec.Switches.AddDefaulted();
+	Spec.Switches[Idx].Name = NormalizedName;
+	Spec.Switches[Idx].Value = Value;
+}
+
 const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 {
 	if (!Mat) return NULL;
-	// Wuthering Waves materials share generic parameter names (MainTex,
-	// MatCapTex, etc.) with Silver Palace and can pass the signature check, but
-	// their material model is UE4.26, not the Silver Palace UE5.4 shader.
-	// Never let the SP resolver override their legacy UE4 texture heuristics.
-	if (Mat->GetGame() == GAME_WutheringWaves)
-	{
-		CacheSpec(Mat, NULL);
-		return NULL;
-	}
 	int CacheIndex = FindCachedSpec(Mat);
 	if (CacheIndex >= 0) return GSPCachedSpecs[CacheIndex];
 
@@ -106,6 +242,8 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 		return NULL;
 	}
 
+	const bool IsWuWa = SPDetectWuWa(Mat, Chain, RootMaterial);
+
 	FSPMaterialSpec* Spec = new FSPMaterialSpec;
 	Spec->Name = Mat->Name;
 	Spec->BlendMode = BLEND_Opaque;
@@ -125,7 +263,7 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 		// as MaterialInstance parameters. Add the allowed ones before instance overrides
 		// so explicit instance parameters still win by role.
 		ESPMasterKind RootKind = ESPMasterKind::Unknown;
-		if (SPClassifyMasterName(RootMaterial->Name, RootKind))
+		if (!IsWuWa && SPClassifyMasterName(RootMaterial->Name, RootKind))
 		{
 			for (int i = 0; i < RootMaterial->ReferencedTextures.Num(); i++)
 			{
@@ -147,6 +285,9 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 	}
 	for (int i = Chain.Num() - 1; i >= 0; i--)
 		Spec->AncestorNames.Add(Chain[i]->Name);
+
+	if (IsWuWa && RootMaterial)
+		SPMergeWuWaRootDefaults(*Spec, RootMaterial);
 
 	// Apply overrides and parameters from root to leaf.
 	for (int i = Chain.Num() - 1; i >= 0; i--)
@@ -229,6 +370,31 @@ const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 				Spec->Vectors[Idx].Value = P.ParameterValue;
 			}
 		}
+		if (IsWuWa)
+		{
+#if UNREAL4
+			for (int sw = 0; sw < Inst->StaticParameters.StaticSwitchParameters.Num(); sw++)
+			{
+				const FStaticSwitchParameter& P = Inst->StaticParameters.StaticSwitchParameters[sw];
+				if (!P.bOverride) continue;
+				const char* RawName = P.ParameterInfo.Name;
+				if (!RawName || !RawName[0]) continue;
+				FString Norm = SPNormalizeParameterName(RawName);
+				if (Norm.IsEmpty()) continue;
+				SPUpsertSwitch(*Spec, Norm, P.Value);
+			}
+#endif
+		}
+	}
+
+	if (IsWuWa)
+	{
+		WuWaAssignRoles(*Spec);
+		Spec->WuWaFamily = WuWaClassifyFamily(*Spec);
+		Spec->MasterKind = ESPMasterKind::Wuwa;
+		if (SPIsMaskedBlend(Spec->BlendMode)) Spec->bIsMasked = true;
+		CacheSpec(Mat, Spec);
+		return Spec;
 	}
 
 	// Assign roles, preferring non-mobile parameters and later leaf overrides.

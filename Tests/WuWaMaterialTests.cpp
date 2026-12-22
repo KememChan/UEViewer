@@ -355,6 +355,451 @@ static void TestWuWaJsonVariants()
     CHECK(strstr(*SPJson, "\"switches\"") == NULL);
 }
 
+#if UNREAL4
+// Minimal texture stub for resolver tests; UnTexture3.cpp is not part of the
+// minimal test target. UMaterial3::Serialize/PostLoad live in
+// SilverPalaceMaterialTests.cpp and must not be redefined here.
+void UTexture3::Serialize(FArchive& Ar)
+{
+    (void)Ar;
+}
+
+static TArray<UTexture3*> GWuWaTestTextures;
+
+static UTexture3* WuWaTestTexture(const char* Name)
+{
+    UTexture3* Tex = new UTexture3;
+    Tex->Package = NULL;
+    Tex->Name = Name;
+    Tex->Outer = NULL;
+    GWuWaTestTextures.Add(Tex);
+    return Tex;
+}
+
+static void WuWaFreeTestTextures()
+{
+    for (int i = 0; i < GWuWaTestTextures.Num(); i++)
+        delete GWuWaTestTextures[i];
+    GWuWaTestTextures.Empty();
+}
+
+static UMaterial3* WuWaTestRoot(const char* Name)
+{
+    UMaterial3* Root = new UMaterial3;
+    Root->Package = NULL;
+    Root->Name = Name;
+    Root->Outer = NULL;
+    Root->BlendMode = BLEND_Opaque;
+    Root->TwoSided = false;
+    Root->bIsMasked = false;
+    Root->OpacityMaskClipValue = 0.333f;
+    return Root;
+}
+
+static UMaterialInstanceConstant* WuWaTestMI(const char* Name, UUnrealMaterial* Parent)
+{
+    UMaterialInstanceConstant* MI = new UMaterialInstanceConstant;
+    MI->Package = NULL;
+    MI->Name = Name;
+    MI->Outer = NULL;
+    MI->Parent = Parent;
+    return MI;
+}
+
+static void WuWaAddTexture(UMaterialInstance* MI, const char* Param, const char* TexName)
+{
+    int Idx = MI->TextureParameterValues.AddDefaulted();
+    MI->TextureParameterValues[Idx].ParameterInfo.Name = Param;
+    MI->TextureParameterValues[Idx].ParameterValue = WuWaTestTexture(TexName);
+}
+
+static void WuWaAddScalar(UMaterialInstance* MI, const char* Param, float Value)
+{
+    int Idx = MI->ScalarParameterValues.AddDefaulted();
+    MI->ScalarParameterValues[Idx].ParameterInfo.Name = Param;
+    MI->ScalarParameterValues[Idx].ParameterValue = Value;
+}
+
+static void WuWaAddVector(UMaterialInstance* MI, const char* Param, float R, float G, float B, float A)
+{
+    int Idx = MI->VectorParameterValues.AddDefaulted();
+    MI->VectorParameterValues[Idx].ParameterInfo.Name = Param;
+    MI->VectorParameterValues[Idx].ParameterValue.Set(R, G, B, A);
+}
+
+static void WuWaAddSwitch(UMaterialInstance* MI, const char* Param, bool Value, bool bOverride = true)
+{
+    int Idx = MI->StaticParameters.StaticSwitchParameters.AddDefaulted();
+    FStaticSwitchParameter& S = MI->StaticParameters.StaticSwitchParameters[Idx];
+    S.ParameterInfo.Name = Param;
+    S.bOverride = bOverride;
+    S.Value = Value;
+}
+
+static void WuWaAddRootCachedScalar(UMaterial3* Root, const char* Param, float Value)
+{
+    FMaterialCachedParameters& P = Root->CachedExpressionData.Parameters;
+    FMaterialCachedParameterEntry& E = P.Entries[(int)EMaterialParameterType::Scalar];
+    int Idx = E.ParameterInfos.AddDefaulted();
+    E.ParameterInfos[Idx].Name = Param;
+    P.ScalarValues.Add(Value);
+}
+
+static void WuWaAddRootCachedVector(UMaterial3* Root, const char* Param, float R, float G, float B, float A)
+{
+    FMaterialCachedParameters& P = Root->CachedExpressionData.Parameters;
+    FMaterialCachedParameterEntry& E = P.Entries[(int)EMaterialParameterType::Vector];
+    int Idx = E.ParameterInfos.AddDefaulted();
+    E.ParameterInfos[Idx].Name = Param;
+    int ValueIdx = P.VectorValues.AddDefaulted();
+    P.VectorValues[ValueIdx].Set(R, G, B, A);
+}
+
+static void WuWaAddRootCachedTexture(UMaterial3* Root, const char* Param, const char* TexName)
+{
+    FMaterialCachedParameters& P = Root->CachedExpressionData.Parameters;
+    FMaterialCachedParameterEntry& E = P.Entries[(int)EMaterialParameterType::Texture];
+    int Idx = E.ParameterInfos.AddDefaulted();
+    E.ParameterInfos[Idx].Name = Param;
+    P.TextureValues.Add(TexName ? WuWaTestTexture(TexName) : NULL);
+}
+
+static void WuWaAddRootCollectedScalar(UMaterial3* Root, const char* Param, float Value)
+{
+    int Idx = Root->CollectedScalarParameters.AddDefaulted();
+    Root->CollectedScalarParameters[Idx].Name = Param;
+    Root->CollectedScalarParameters[Idx].Value = Value;
+}
+
+static void WuWaAddRootCollectedVector(UMaterial3* Root, const char* Param, float R, float G, float B, float A)
+{
+    int Idx = Root->CollectedVectorParameters.AddDefaulted();
+    Root->CollectedVectorParameters[Idx].Name = Param;
+    Root->CollectedVectorParameters[Idx].Value.Set(R, G, B, A);
+}
+
+static void WuWaAddRootCollectedTexture(UMaterial3* Root, const char* Param, const char* TexName)
+{
+    int Idx = Root->CollectedTextureParameters.AddDefaulted();
+    Root->CollectedTextureParameters[Idx].Name = Param;
+    Root->CollectedTextureParameters[Idx].Texture = TexName ? WuWaTestTexture(TexName) : NULL;
+}
+
+static void TestWuWaResolverChainDefaultsAndSwitches()
+{
+    SPResetMaterialCache();
+
+    UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+    WuWaAddRootCachedScalar(Root, "RampInt", 0.3f);
+    WuWaAddRootCachedVector(Root, "BaseColorTint", 1.0f, 1.0f, 1.0f, 1.0f);
+    UMaterialInstanceConstant* Mid = WuWaTestMI("MI_CharV2_Body", Root);
+    WuWaAddSwitch(Mid, "UsePBR", true);
+    WuWaAddSwitch(Mid, "UseRampColor", true);
+    UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_TestCloth", Mid);
+    WuWaAddTexture(Leaf, "MainTex", "T_TestCloth_D");
+    WuWaAddTexture(Leaf, "Normal_Roughness_Metallic", "T_TestCloth_N");
+    WuWaAddTexture(Leaf, "TypeMask", "T_TestCloth_FTM");
+    WuWaAddTexture(Leaf, "RegionIDTex", "T_TestCloth_RGID");
+    WuWaAddTexture(Leaf, "Ramp", "T_TestCloth_Ramp");
+    WuWaAddTexture(Leaf, "MatCapTex", "T_TestCloth_MC");
+    WuWaAddScalar(Leaf, "RampInt", 0.7f);
+    WuWaAddSwitch(Leaf, "UseRampColor", false);
+    WuWaAddSwitch(Leaf, "UseHairHighlight", false, false);
+    Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
+    Leaf->BasePropertyOverrides.BlendMode = BLEND_Masked;
+    Leaf->BasePropertyOverrides.bOverride_TwoSided = true;
+    Leaf->BasePropertyOverrides.TwoSided = true;
+    Leaf->BasePropertyOverrides.bOverride_OpacityMaskClipValue = true;
+    Leaf->BasePropertyOverrides.OpacityMaskClipValue = 0.3f;
+
+    // Parent chain inherits the root cached defaults and its own switch.
+    const FSPMaterialSpec* MidSpec = SPResolveMaterial(Mid);
+    CHECK(MidSpec != NULL);
+    if (MidSpec)
+    {
+        CHECK(MidSpec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(MidSpec->WuWaFamily == EWuWaFamily::Body);
+        float Value = 0.0f;
+        CHECK(MidSpec->GetScalar("RampInt", Value));
+        CHECK(fabsf(Value - 0.3f) < 1e-5f);
+        bool bSwitch = false;
+        CHECK(MidSpec->GetSwitch("UsePBR", bSwitch) && bSwitch);
+    }
+
+    const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Body);
+        CHECK(Spec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::NormalMap) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::TypeMask) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::RegionId) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::Ramp) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::Matcap) != NULL);
+        float Value = 0.0f;
+        CHECK(Spec->GetScalar("RampInt", Value));
+        CHECK(fabsf(Value - 0.7f) < 1e-5f);
+        FLinearColor Tint;
+        CHECK(Spec->GetVector("BaseColorTint", Tint));
+        CHECK(fabsf(Tint.R - 1.0f) < 1e-5f && fabsf(Tint.G - 1.0f) < 1e-5f &&
+              fabsf(Tint.B - 1.0f) < 1e-5f && fabsf(Tint.A - 1.0f) < 1e-5f);
+        bool bSwitch = false;
+        CHECK(Spec->GetSwitch("UsePBR", bSwitch) && bSwitch);
+        bSwitch = true;
+        CHECK(Spec->GetSwitch("UseRampColor", bSwitch));
+        CHECK(!bSwitch);
+        CHECK(!Spec->GetSwitch("UseHairHighlight", bSwitch));
+        CHECK(Spec->BlendMode == BLEND_Masked);
+        CHECK(Spec->bTwoSided);
+        CHECK(Spec->bIsMasked);
+        CHECK(fabsf(Spec->OpacityMaskClipValue - 0.3f) < 1e-5f);
+        FString Json;
+        SPWriteMaterialJson(*Spec, "MaterialInstanceConstant", "", Json);
+        CHECK(strstr(*Json, "\"formatVersion\":2") != NULL);
+        CHECK(strstr(*Json, "\"master\":\"wuwa\"") != NULL);
+        CHECK(strstr(*Json, "\"wuwaFamily\":\"body\"") != NULL);
+        CHECK(strstr(*Json, "\"usepbr\":true") != NULL);
+        CHECK(strstr(*Json, "\"userampcolor\":false") != NULL);
+    }
+
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Mid;
+    delete Root;
+    WuWaFreeTestTextures();
+}
+
+static void TestWuWaResolverCollectedFallback()
+{
+    SPResetMaterialCache();
+
+    UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+    WuWaAddRootCollectedScalar(Root, "RampInt", 0.45f);
+    WuWaAddRootCollectedVector(Root, "BaseColorTint", 0.2f, 0.4f, 0.6f, 1.0f);
+    WuWaAddRootCollectedTexture(Root, "MainTex", "T_Collected_D");
+    UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_Collected", Root);
+    WuWaAddTexture(Leaf, "TypeMask", "T_Collected_FTM");
+
+    const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Body);
+        float Value = 0.0f;
+        CHECK(Spec->GetScalar("RampInt", Value));
+        CHECK(fabsf(Value - 0.45f) < 1e-5f);
+        FLinearColor Tint;
+        CHECK(Spec->GetVector("BaseColorTint", Tint));
+        CHECK(fabsf(Tint.R - 0.2f) < 1e-5f && fabsf(Tint.G - 0.4f) < 1e-5f &&
+              fabsf(Tint.B - 0.6f) < 1e-5f);
+        const FSPTextureBinding* Base = Spec->FindBinding(ESPTextureRole::BaseMap);
+        CHECK(Base != NULL);
+        if (Base) CHECK_STR(*Base->TextureName, "T_Collected_D");
+        CHECK(Spec->FindBinding(ESPTextureRole::TypeMask) != NULL);
+    }
+
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+}
+
+static void TestWuWaResolverFamilies()
+{
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_HairTest", Root);
+        WuWaAddTexture(Leaf, "HairUVMap", "T_Hair_HN");
+        WuWaAddTexture(Leaf, "MaskTex", "T_Hair_HM");
+        WuWaAddSwitch(Leaf, "UseHairHighlight", true);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Hair);
+            CHECK(Spec->FindBinding(ESPTextureRole::HairUv) != NULL);
+            CHECK(Spec->FindBinding(ESPTextureRole::SignalMask) != NULL);
+            bool bSwitch = false;
+            CHECK(Spec->GetSwitch("UseHairHighlight", bSwitch) && bSwitch);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_FaceTest", Root);
+        WuWaAddTexture(Leaf, "MaskTex", "T_Face_SDF");
+        WuWaAddSwitch(Leaf, "UseSDFShadow", true);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Face);
+            CHECK(Spec->FindBinding(ESPTextureRole::SignalMask) != NULL);
+            bool bSwitch = false;
+            CHECK(Spec->GetSwitch("UseSDFShadow", bSwitch) && bSwitch);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_Char_Eye");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_EyeTest", Root);
+        WuWaAddTexture(Leaf, "EM", "T_Eye_EM");
+        WuWaAddTexture(Leaf, "HeightLightMap", "T_Eye_EG");
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Eye);
+            CHECK(Spec->FindBinding(ESPTextureRole::EyeEm) != NULL);
+            CHECK(Spec->FindBinding(ESPTextureRole::EyeHighlight) != NULL);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+}
+
+static void TestWuWaResolverAncestorAndParameterOnly()
+{
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharacterOutline");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_Outline", Root);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Outline);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_WriteStencil");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_Stencil", Root);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Stencil);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_Weapon_Test");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_Weapon", Root);
+        WuWaAddTexture(Leaf, "MainTex", "T_Weapon_D");
+        WuWaAddTexture(Leaf, "Normal_Roughness_Metallic", "T_Weapon_N");
+        WuWaAddTexture(Leaf, "MatCapTex", "T_Weapon_MC");
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Weapon);
+            CHECK(Spec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+            CHECK(Spec->FindBinding(ESPTextureRole::NormalMap) != NULL);
+            CHECK(Spec->FindBinding(ESPTextureRole::Matcap) != NULL);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_Effect_Test");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_Effect", Root);
+        WuWaAddTexture(Leaf, "MainTex", "T_Effect_D");
+        WuWaAddTexture(Leaf, "FxMap", "T_Down01_FX");
+        Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
+        Leaf->BasePropertyOverrides.BlendMode = BLEND_Translucent;
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Effect);
+            CHECK(Spec->FindBinding(ESPTextureRole::FxMap) != NULL);
+            CHECK(Spec->BlendMode == BLEND_Translucent);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_CharV2_ParamOnly", Root);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Body);
+            CHECK(Spec->Textures.Num() == 0);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+}
+
+static void TestWuWaResolverSPNonRegression()
+{
+    SPResetMaterialCache();
+    UMaterial3* Root = WuWaTestRoot("M_CharacterPBR");
+    WuWaAddRootCachedScalar(Root, "RootDefaultOnly", 0.5f);
+    UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_SP_Chain", Root);
+    WuWaAddScalar(Leaf, "Roughness", 0.25f);
+    WuWaAddSwitch(Leaf, "UsePBR", true);
+    const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::CharacterPBR);
+        CHECK(Spec->MasterKind != ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Unknown);
+        CHECK(Spec->Switches.Num() == 0);
+        float Value = 0.0f;
+        CHECK(Spec->GetScalar("Roughness", Value));
+        CHECK(fabsf(Value - 0.25f) < 1e-5f);
+        CHECK(!Spec->GetScalar("RootDefaultOnly", Value));
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+}
+#endif
+
 void TestWuWaMaterial()
 {
     TestWuWaSpecHelpers();
@@ -362,4 +807,11 @@ void TestWuWaMaterial()
     TestWuWaRolesAndSwitches();
     TestWuWaFamilyClassification();
     TestWuWaJsonVariants();
+#if UNREAL4
+    TestWuWaResolverChainDefaultsAndSwitches();
+    TestWuWaResolverCollectedFallback();
+    TestWuWaResolverFamilies();
+    TestWuWaResolverAncestorAndParameterOnly();
+    TestWuWaResolverSPNonRegression();
+#endif
 }
