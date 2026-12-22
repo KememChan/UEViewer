@@ -1168,6 +1168,16 @@ def build_silverpalace_material(material, spec, search_dirs, options):
                 nt, "MULTIPLY", alpha_source, opacity, clamp=True,
                 name="SP_OpacityStrength", loc=(180, 500),
             )
+        # Blender 4.2's dithered DITHERED render method keeps fractional alpha
+        # (turning WuWa's ~0.4 masked texels into ghostly semi-transparency)
+        # instead of applying alpha_threshold. Emit an explicit greater-than
+        # clip so masked materials stay crisp/opaque where alpha > threshold.
+        if (spec.is_masked or spec.blend_mode == "masked") and getattr(options, "blend_method", "CLIP") == "CLIP":
+            threshold = max(0.0, min(1.0, float(getattr(spec, "opacity_mask_clip", 0.333))))
+            alpha_source = _math(
+                nt, "GREATER_THAN", alpha_source, threshold,
+                name="SP_AlphaClip", loc=(0, 480),
+            )
         _set_or_link(nt, alpha_sock, alpha_source)
         has_alpha = True
     elif spec.master == sp.MASTER_HAIR_FIRE and state.get("alpha_socket") is not None and alpha_sock is not None:

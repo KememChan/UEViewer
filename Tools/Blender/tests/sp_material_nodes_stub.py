@@ -374,7 +374,7 @@ with tempfile.TemporaryDirectory() as td:
     node_names = {n.name for n in mat.node_tree.nodes}
     assert "SP_FresnelRim" not in node_names
     for expected in ("SP_Output", "SP_Principled", "SP_Tex_base_map", "SP_Tex_normal_map",
-                     "SP_NormalConverter", "SP_NormalMap", "SP_OpacityStrength"):
+                     "SP_NormalConverter", "SP_NormalMap", "SP_OpacityStrength", "SP_AlphaClip"):
         assert expected in node_names, "missing node " + expected
     assert mat["ueviewer_sp_material"] == 1
     assert mat["ueviewer_sp_master"] == "character_pbr"
