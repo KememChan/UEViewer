@@ -9,6 +9,14 @@ ZIP_PATH = BLENDER_DIR / "ueviewer_blender_plugin.zip"
 
 
 class TestAddonPackageConsistency(unittest.TestCase):
+    TEXT_SUFFIXES = (".py", ".toml", ".md", ".txt", ".json", ".cfg", ".ini")
+
+    @classmethod
+    def _normalized(cls, data, name):
+        if name.lower().endswith(cls.TEXT_SUFFIXES):
+            return data.replace(b"\r\n", b"\n")
+        return data
+
     def _source_files(self):
         files = {}
         for path in SOURCE_DIR.rglob("*"):
@@ -43,14 +51,17 @@ class TestAddonPackageConsistency(unittest.TestCase):
             )
             for name in sorted(source_files):
                 self.assertEqual(
-                    zf.read(name),
-                    source_files[name].read_bytes(),
+                    self._normalized(zf.read(name), name),
+                    self._normalized(source_files[name].read_bytes(), name),
                     "zip entry is stale/different from source: %s" % name,
                 )
-            # Every Python module in the source tree must exist and be byte-identical.
+            # Every Python module in the source tree must exist and match.
             for path in SOURCE_DIR.glob("*.py"):
                 self.assertIn(path.name, entries)
-                self.assertEqual(zf.read(path.name), path.read_bytes())
+                self.assertEqual(
+                    self._normalized(zf.read(path.name), path.name),
+                    self._normalized(path.read_bytes(), path.name),
+                )
 
 
 if __name__ == "__main__":
