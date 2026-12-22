@@ -8,6 +8,7 @@ fallback. Feature builders for ramp, matcap, hair, face, eye and effects
 extend this base graph.
 """
 
+import math
 import os
 import bpy
 
@@ -45,6 +46,13 @@ _WUWA_TEXTURE_NODE_SUFFIX = {
     sp.ROLE_BASE_MAP: "base",
     sp.ROLE_NORMAL_MAP: "normal",
 }
+
+_WUWA_LIGHT_GROUP_NAME = "UEViewer_WuWa_LightDirection"
+_WUWA_RAW_LIGHT_DIRECTION = (0.35, 0.55, 0.75)
+_WUWA_LIGHT_LENGTH = math.sqrt(sum(v * v for v in _WUWA_RAW_LIGHT_DIRECTION))
+DEFAULT_LIGHT_DIRECTION = tuple(
+    round(v / _WUWA_LIGHT_LENGTH, 6) for v in _WUWA_RAW_LIGHT_DIRECTION
+)
 
 
 def _wuwa_texture(nt, role, spec, search_dirs, is_color, loc=(0, 0)):
@@ -150,22 +158,17 @@ def _apply_wuwa_material_state(material, spec, options, has_alpha):
 
 
 def _build_wuwa_base_color(nt, bsdf, spec, search_dirs):
-    base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
     base_node = _wuwa_texture(
         nt, sp.ROLE_BASE_MAP, spec, search_dirs, True, loc=(-780, 300),
     )
     if base_node is not None:
-        if base_sock is not None:
-            spn._set_or_link(nt, base_sock, base_node.outputs["Color"])
-        return base_node
+        return base_node, base_node.outputs["Color"]
     base_value = spec.get_vector("BaseColorTint", None)
     if base_value is None:
         base_value = spec.get_vector("BaseColor", None)
     if base_value is None:
         base_value = (0.8, 0.8, 0.8, 1.0)
-    if base_sock is not None:
-        spn._set_or_link(nt, base_sock, base_value)
-    return None
+    return None, spn._rgba(base_value, (0.8, 0.8, 0.8, 1.0))
 
 
 def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
@@ -276,6 +279,639 @@ def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):
     return True
 
 
+def _wuwa_state_texture(nt, role, spec, state, is_color, loc=(0, 0)):
+    textures = state.setdefault("textures", {})
+    cached = textures.get(role)
+    if cached is not None:
+        return cached
+    node = _wuwa_texture(
+        nt, role, spec, state.get("search_dirs") or [], is_color, loc=loc,
+    )
+    if node is not None:
+        textures[role] = node
+    return node
+
+
+def _get_wuwa_light_group():
+    """Return the shared world-space light direction node group."""
+    if _WUWA_LIGHT_GROUP_NAME in bpy.data.node_groups:
+        return bpy.data.node_groups[_WUWA_LIGHT_GROUP_NAME]
+    ng = bpy.data.node_groups.new(_WUWA_LIGHT_GROUP_NAME, "ShaderNodeTree")
+    if hasattr(ng, "interface"):
+        sock_in = ng.interface.new_socket(
+            name="Direction", in_out="INPUT", socket_type="NodeSocketVector",
+        )
+        try:
+            sock_in.default_value = DEFAULT_LIGHT_DIRECTION
+        except Exception:
+            pass
+        ng.interface.new_socket(
+            name="Direction", in_out="OUTPUT", socket_type="NodeSocketVector",
+        )
+    else:
+        try:
+            sock_in = ng.inputs.new("NodeSocketVector", "Direction")
+            sock_in.default_value = DEFAULT_LIGHT_DIRECTION
+            ng.outputs.new("NodeSocketVector", "Direction")
+        except Exception:
+            pass
+    group_in = ng.nodes.new("NodeGroupInput")
+    group_out = ng.nodes.new("NodeGroupOutput")
+    try:
+        ng.links.new(group_in.outputs["Direction"], group_out.inputs["Direction"])
+    except Exception:
+        pass
+    return ng
+
+
+def _ensure_wuwa_lighting(nt, state):
+    """Create the shared light direction group input and world-space ndotl chain."""
+    if state.get("light_group") is not None and state.get("ndotl01") is not None:
+        return state
+    group_node = spn._new_node(
+        nt, "ShaderNodeGroup", name="WUWA_LightDirection", loc=(-1800, -760),
+    )
+    group_node.node_tree = _get_wuwa_light_group()
+    try:
+        group_node.inputs["Direction"].default_value = DEFAULT_LIGHT_DIRECTION
+    except Exception:
+        pass
+    light_dir = group_node.outputs["Direction"]
+    world_geo = spn._new_node(
+        nt, "ShaderNodeNewGeometry", name="WUWA_WorldNormal", loc=(-1800, -560),
+    )
+    world_normal = world_geo.outputs["Normal"]
+    dot_node = spn._new_node(
+        nt, "ShaderNodeVectorMath", name="WUWA_LightDot", loc=(-1500, -760),
+    )
+    dot_node.operation = "DOT_PRODUCT"
+    spn._set_or_link(nt, dot_node.inputs[0], world_normal)
+    spn._set_or_link(nt, dot_node.inputs[1], light_dir)
+    light_dot = dot_node.outputs["Value"]
+    ndotl01 = spn._math(
+        nt, "MULTIPLY_ADD", light_dot, 0.5, 0.5, clamp=True,
+        name="WUWA_NdotL01", loc=(-1260, -760),
+    )
+    state["light_group"] = group_node
+    state["light_dir"] = light_dir
+    state["world_normal"] = world_normal
+    state["ndotl"] = light_dot
+    state["ndotl01"] = ndotl01
+    return state
+
+
+def _wuwa_scalar_vec3(nt, scalar, name, loc=(0, 0)):
+    return spn._combine_xyz(nt, scalar, scalar, scalar, name=name, loc=loc)
+
+
+def _wuwa_smoothstep_node(nt, value, edge0, edge1, name, loc=(0, 0)):
+    node = spn._new_node(nt, "ShaderNodeMapRange", name=name, loc=loc)
+    try:
+        node.data_type = "FLOAT"
+        node.interpolation_type = "SMOOTHSTEP"
+        node.clamp = True
+    except Exception:
+        pass
+    spn._set_or_link(nt, node.inputs["Value"], value)
+    spn._set_or_link(nt, node.inputs["From Min"], edge0)
+    spn._set_or_link(nt, node.inputs["From Max"], edge1)
+    spn._set_or_link(nt, node.inputs["To Min"], 0.0)
+    spn._set_or_link(nt, node.inputs["To Max"], 1.0)
+    return node.outputs["Result"]
+
+
+def _build_wuwa_ramp(nt, spec, base_socket, state):
+    """Apply the WuWa ramp/toon multiply with region row lookup and FTM gating."""
+    recipe = sp.build_wuwa_feature_recipe(spec)
+    if not recipe.get("ramp"):
+        return base_socket
+    if not spec.get_switch("UseRampColor", True):
+        return base_socket
+    _ensure_wuwa_lighting(nt, state)
+    u_lit = state.get("ndotl01")
+    if u_lit is None:
+        return base_socket
+
+    region_socket = 0.0
+    region_tex = _wuwa_state_texture(
+        nt, sp.ROLE_REGION_ID, spec, state, False, loc=(-1400, 720),
+    )
+    if region_tex is not None:
+        _region_sep, region_r, _region_g, _region_b = spn._separate_color(
+            nt, region_tex.outputs["Color"], name="WUWA_RegionSeparate", loc=(-1200, 720),
+        )
+        scaled = spn._math(
+            nt, "MULTIPLY", region_r, 255.0 / 16.0,
+            name="WUWA_RegionScale", loc=(-1000, 720),
+        )
+        biased = spn._math(
+            nt, "ADD", scaled, 0.5, name="WUWA_RegionBias", loc=(-840, 720),
+        )
+        floored = spn._math(
+            nt, "FLOOR", biased, name="WUWA_RegionFloor", loc=(-680, 720),
+        )
+        region_min = spn._math(
+            nt, "MAXIMUM", floored, 0.0, name="WUWA_RegionClampMin", loc=(-520, 720),
+        )
+        region_socket = spn._math(
+            nt, "MINIMUM", region_min, 4.0, name="WUWA_RegionClampMax", loc=(-360, 720),
+        )
+
+    type_tex = _wuwa_state_texture(
+        nt, sp.ROLE_TYPE_MASK, spec, state, False, loc=(-1400, 560),
+    )
+    ftm_r = None
+    if type_tex is not None:
+        _type_sep, ftm_r, _ftm_g, _ftm_b = spn._separate_color(
+            nt, type_tex.outputs["Color"], name="WUWA_TypeMaskSeparate", loc=(-1200, 560),
+        )
+
+    ramp_index = spec.get_scalar("RampIndex", 0.0)
+    try:
+        ramp_index = float(ramp_index)
+    except (TypeError, ValueError):
+        ramp_index = 0.0
+    row_socket = spn._math(
+        nt, "MAXIMUM", ramp_index, 0.0, name="WUWA_RampIndexMin", loc=(-1000, 420),
+    )
+    row_socket = spn._math(
+        nt, "MINIMUM", row_socket, 4.0, name="WUWA_RampIndexMax", loc=(-840, 420),
+    )
+    for index in range(5):
+        row_value = spec.get_scalar("%d_RampID" % index, None)
+        if row_value is None:
+            continue
+        try:
+            row_value = float(row_value)
+        except (TypeError, ValueError):
+            continue
+        equals = spn._math(
+            nt, "COMPARE", region_socket, float(index), 0.5,
+            name="WUWA_RampRegionEq%d" % index, loc=(-680, 420 - index * 100),
+        )
+        row_socket = spn._mix_float(
+            nt, equals, row_socket, row_value,
+            name="WUWA_RampRow%d" % index, loc=(-500, 420 - index * 100),
+        )
+    row_min = spn._math(
+        nt, "MAXIMUM", row_socket, 0.0, name="WUWA_RampRowMin", loc=(-280, 420),
+    )
+    row_clamped = spn._math(
+        nt, "MINIMUM", row_min, 4.0, name="WUWA_RampRowMax", loc=(-120, 420),
+    )
+    ramp_v = spn._math(
+        nt, "MULTIPLY_ADD", row_clamped, -0.2, 0.9,
+        name="WUWA_RampV", loc=(60, 420),
+    )
+    ramp_uv = spn._combine_xyz(
+        nt, u_lit, ramp_v, 0.0, name="WUWA_RampUV", loc=(240, 300),
+    )
+
+    ramp_tex = _wuwa_state_texture(
+        nt, sp.ROLE_RAMP, spec, state, True, loc=(-1400, 240),
+    )
+    if ramp_tex is not None:
+        spn._set_or_link(nt, ramp_tex.inputs["Vector"], ramp_uv)
+        try:
+            ramp_tex.extension = "EXTEND"
+        except Exception:
+            pass
+        raw_ramp = ramp_tex.outputs["Color"]
+    else:
+        fallback_u = spn._math(
+            nt, "MULTIPLY_ADD", u_lit, 0.75, 0.25,
+            name="WUWA_RampFallbackU", loc=(240, 160),
+        )
+        raw_ramp = spn._combine_xyz(
+            nt, fallback_u, fallback_u, fallback_u,
+            name="WUWA_RampFallbackColor", loc=(420, 160),
+        )
+    # rampRGB * 2.0, then base *= mix(1, that, rampAmount).
+    ramp_sample = spn._mix_color(
+        nt, 1.0, raw_ramp, (2.0, 2.0, 2.0, 1.0), blend_type="MULTIPLY",
+        name="WUWA_RampSample", loc=(620, 240),
+    )
+    ramp_int = spec.get_scalar("RampInt", 0.3)
+    try:
+        ramp_int = float(ramp_int)
+    except (TypeError, ValueError):
+        ramp_int = 0.3
+    ramp_amount = spn._math(
+        nt, "MULTIPLY", ramp_int, 0.75, clamp=True,
+        name="WUWA_RampAmount", loc=(620, 80),
+    )
+    if spec.get_switch("UseTypeMask", False) and ftm_r is not None:
+        ramp_amount = spn._math(
+            nt, "MULTIPLY", ramp_amount, ftm_r, clamp=True,
+            name="WUWA_RampAmountFTM", loc=(800, 80),
+        )
+    ramp_factor = spn._mix_color(
+        nt, ramp_amount, (1.0, 1.0, 1.0, 1.0), ramp_sample, blend_type="MIX",
+        name="WUWA_RampFactor", loc=(1000, 200),
+    )
+    return spn._mix_color(
+        nt, 1.0, base_socket, ramp_factor, blend_type="MULTIPLY",
+        name="WUWA_RampMix", loc=(1200, 280),
+    )
+
+
+def _build_wuwa_matcap(nt, spec, base_socket, state):
+    """Apply the WuWa view-normal matcap blend when enabled and present."""
+    recipe = sp.build_wuwa_feature_recipe(spec)
+    if not recipe.get("matcap"):
+        return base_socket
+    if not spec.get_switch("UseMatCap", True):
+        return base_socket
+    matcap_tex = _wuwa_state_texture(
+        nt, sp.ROLE_MATCAP, spec, state, True, loc=(-1400, -160),
+    )
+    if matcap_tex is None:
+        return base_socket
+
+    geo = spn._new_node(
+        nt, "ShaderNodeNewGeometry", name="WUWA_MatcapNormalWorld", loc=(-1800, -160),
+    )
+    view_xform = spn._new_node(
+        nt, "ShaderNodeVectorTransform", name="WUWA_MatcapViewNormal", loc=(-1600, -160),
+    )
+    try:
+        view_xform.vector_type = "NORMAL"
+        view_xform.convert_from = "WORLD"
+        view_xform.convert_to = "CAMERA"
+    except Exception:
+        pass
+    spn._set_or_link(nt, view_xform.inputs[0], geo.outputs["Normal"])
+    normal_sep = spn._new_node(
+        nt, "ShaderNodeSeparateXYZ", name="WUWA_MatcapNormalXYZ", loc=(-1400, -340),
+    )
+    spn._set_or_link(nt, normal_sep.inputs["Vector"], view_xform.outputs[0])
+    matcap_u = spn._math(
+        nt, "MULTIPLY_ADD", normal_sep.outputs["X"], 0.5, 0.5, clamp=True,
+        name="WUWA_MatcapU", loc=(-1180, -300),
+    )
+    matcap_v = spn._math(
+        nt, "MULTIPLY_ADD", normal_sep.outputs["Y"], 0.5, 0.5, clamp=True,
+        name="WUWA_MatcapV", loc=(-1180, -420),
+    )
+    matcap_uv = spn._combine_xyz(
+        nt, matcap_u, matcap_v, 0.0, name="WUWA_MatcapUV", loc=(-960, -360),
+    )
+    spn._set_or_link(nt, matcap_tex.inputs["Vector"], matcap_uv)
+    try:
+        matcap_tex.extension = "EXTEND"
+    except Exception:
+        pass
+
+    matcap_color = spn._rgba(
+        spec.get_vector("MatcapColor", (1.0, 1.0, 1.0, 1.0)), (1.0, 1.0, 1.0, 1.0),
+    )
+    matcap_sample = spn._mix_color(
+        nt, 1.0, matcap_tex.outputs["Color"], matcap_color, blend_type="MULTIPLY",
+        name="WUWA_MatcapSample", loc=(-700, -300),
+    )
+    non_metal = spec.get_scalar("NonMetallicMatCapInt", 0.0) or 0.0
+    metal = spec.get_scalar("MetalMatCapInt", 0.0) or 0.0
+    try:
+        raw_intensity = float(non_metal) if float(non_metal) != 0.0 else float(metal)
+    except (TypeError, ValueError):
+        raw_intensity = 0.0
+    intensity = spn._math(
+        nt, "MULTIPLY", raw_intensity, 0.2, clamp=True,
+        name="WUWA_MatcapIntensity", loc=(-700, -520),
+    )
+    amount = spn._math(
+        nt, "MULTIPLY", intensity, 0.35, name="WUWA_MatcapAmount", loc=(-520, -520),
+    )
+    inner = spn._mix_color(
+        nt, amount, base_socket, matcap_sample, blend_type="MIX",
+        name="WUWA_MatcapInner", loc=(-300, -200),
+    )
+    return spn._mix_color(
+        nt, amount, base_socket, inner, blend_type="MIX",
+        name="WUWA_MatcapMix", loc=(-80, -120),
+    )
+
+
+def _build_wuwa_hair(nt, spec, base_socket, state):
+    """Apply hair flow-streak highlight and optional gradient tint."""
+    recipe = sp.build_wuwa_feature_recipe(spec)
+    if not (recipe.get("hair") or (recipe.get("hair_uv") and recipe.get("signal_mask"))):
+        return base_socket
+    _ensure_wuwa_lighting(nt, state)
+
+    hm_tex = _wuwa_state_texture(
+        nt, sp.ROLE_SIGNAL_MASK, spec, state, False, loc=(-1800, 760),
+    )
+    hn_tex = _wuwa_state_texture(
+        nt, sp.ROLE_HAIR_UV, spec, state, False, loc=(-1800, 620),
+    )
+    hm_color = hm_tex.outputs["Color"] if hm_tex is not None else (1.0, 1.0, 1.0, 1.0)
+    hn_color = hn_tex.outputs["Color"] if hn_tex is not None else (0.5, 0.5, 0.0, 1.0)
+    _hm_sep, hm_r, _hm_g, hm_b = spn._separate_color(
+        nt, hm_color, name="WUWA_HairHM", loc=(-1600, 760),
+    )
+    _hn_sep, hn_r, hn_g, _hn_b = spn._separate_color(
+        nt, hn_color, name="WUWA_HairHN", loc=(-1600, 620),
+    )
+
+    flow_u = spn._math(
+        nt, "MULTIPLY_ADD", hn_r, 2.0, -1.0, name="WUWA_HairFlowU", loc=(-1400, 680),
+    )
+    flow_v = spn._math(
+        nt, "MULTIPLY_ADD", hn_g, 2.0, -1.0, name="WUWA_HairFlowV", loc=(-1400, 580),
+    )
+    normal_sep = spn._new_node(
+        nt, "ShaderNodeSeparateXYZ", name="WUWA_HairNormalXYZ", loc=(-1600, 420),
+    )
+    spn._set_or_link(nt, normal_sep.inputs["Vector"], state.get("world_normal"))
+    light_sep = spn._new_node(
+        nt, "ShaderNodeSeparateXYZ", name="WUWA_HairLightXYZ", loc=(-1600, 300),
+    )
+    spn._set_or_link(nt, light_sep.inputs["Vector"], state.get("light_dir"))
+    nx_flow = spn._math(
+        nt, "MULTIPLY_ADD", flow_u, 0.35, normal_sep.outputs["X"],
+        name="WUWA_HairFlowNX", loc=(-1200, 500),
+    )
+    ny_flow = spn._math(
+        nt, "MULTIPLY_ADD", flow_v, 0.35, normal_sep.outputs["Y"],
+        name="WUWA_HairFlowNY", loc=(-1200, 400),
+    )
+    flow_normal_raw = spn._combine_xyz(
+        nt, nx_flow, ny_flow, 0.0, name="WUWA_HairFlowNormalRaw", loc=(-1000, 460),
+    )
+    flow_normal = spn._new_node(
+        nt, "ShaderNodeVectorMath", name="WUWA_HairFlowNormal", loc=(-820, 460),
+    )
+    flow_normal.operation = "NORMALIZE"
+    spn._set_or_link(nt, flow_normal.inputs[0], flow_normal_raw)
+
+    light_x = spn._math(
+        nt, "ADD", light_sep.outputs["X"], 0.0001, name="WUWA_HairLightX", loc=(-1200, 280),
+    )
+    light_y = spn._math(
+        nt, "ADD", light_sep.outputs["Y"], 0.0001, name="WUWA_HairLightY", loc=(-1200, 180),
+    )
+    flow_light_raw = spn._combine_xyz(
+        nt, light_x, light_y, 0.0, name="WUWA_HairFlowLightRaw", loc=(-1000, 240),
+    )
+    flow_light = spn._new_node(
+        nt, "ShaderNodeVectorMath", name="WUWA_HairFlowLight", loc=(-820, 240),
+    )
+    flow_light.operation = "NORMALIZE"
+    spn._set_or_link(nt, flow_light.inputs[0], flow_light_raw)
+
+    streak_dot = spn._new_node(
+        nt, "ShaderNodeVectorMath", name="WUWA_HairStreakDot", loc=(-620, 360),
+    )
+    streak_dot.operation = "DOT_PRODUCT"
+    spn._set_or_link(nt, streak_dot.inputs[0], flow_normal.outputs[0])
+    spn._set_or_link(nt, streak_dot.inputs[1], flow_light.outputs[0])
+    dot_value = streak_dot.outputs["Value"]
+    streak = spn._math(
+        nt, "MULTIPLY_ADD", dot_value, 0.5, 0.5, clamp=True,
+        name="WUWA_HairStreak", loc=(-440, 360),
+    )
+    smooth = _wuwa_smoothstep_node(
+        nt, streak, 0.45, 0.75, name="WUWA_HairStreakSmooth", loc=(-260, 360),
+    )
+    smooth_weight = spn._math(
+        nt, "MULTIPLY_ADD", smooth, 0.65, 0.35,
+        name="WUWA_HairSmoothWeight", loc=(-60, 360),
+    )
+    highlight = spn._math(
+        nt, "MULTIPLY", hm_r, smooth_weight, clamp=True,
+        name="WUWA_HairHighlight", loc=(120, 360),
+    )
+    highlight_amount = spn._math(
+        nt, "MULTIPLY", highlight, 0.60, clamp=True,
+        name="WUWA_HairHighlightAmount", loc=(300, 360),
+    )
+    shade_inner = spn._math(
+        nt, "MULTIPLY_ADD", hm_b, 0.35, 0.65, name="WUWA_HairShadeInner", loc=(120, 160),
+    )
+    shade_factor = spn._mix_float(
+        nt, 0.5, 1.0, shade_inner, name="WUWA_HairShadeFactor", loc=(300, 160),
+    )
+    shade_vec = _wuwa_scalar_vec3(
+        nt, shade_factor, name="WUWA_HairShadeFactorVec", loc=(480, 160),
+    )
+    shaded = spn._mix_color(
+        nt, 1.0, base_socket, shade_vec, blend_type="MULTIPLY",
+        name="WUWA_HairShadeMul", loc=(660, 260),
+    )
+    gain = spn._mix_color(
+        nt, 1.0, shaded, (1.35, 1.35, 1.35, 1.0), blend_type="MULTIPLY",
+        name="WUWA_HairHighlightGain", loc=(860, 360),
+    )
+    hm_scaled = spn._math(
+        nt, "MULTIPLY", hm_r, 0.20, name="WUWA_HairHMRScale", loc=(660, 100),
+    )
+    hm_vec = _wuwa_scalar_vec3(
+        nt, hm_scaled, name="WUWA_HairHMRVec", loc=(840, 100),
+    )
+    highlight_add = spn._mix_color(
+        nt, 1.0, gain, hm_vec, blend_type="ADD",
+        name="WUWA_HairHighlightAdd", loc=(1060, 260),
+    )
+    result = spn._mix_color(
+        nt, highlight_amount, shaded, highlight_add, blend_type="MIX",
+        name="WUWA_HairHighlightMix", loc=(1260, 260),
+    )
+
+    gradient = spec.get_scalar("UseHairColorGradient", None)
+    if gradient is None:
+        gradient = 1.0 if spec.get_switch("UseHairColorGradient", False) else 0.0
+    try:
+        gradient = float(gradient)
+    except (TypeError, ValueError):
+        gradient = 0.0
+    if gradient > 0.0:
+        extra = spn._rgba(
+            spec.get_vector("ExtraShadowColor", None), (0.4, 0.4, 0.4, 1.0),
+        )
+        tint_color = spn._rgba(
+            spec.get_vector("BaseColorTint", None), (1.0, 1.0, 1.0, 1.0),
+        )
+        tint = spn._mix_color(
+            nt, state.get("ndotl01"), extra, tint_color, blend_type="MIX",
+            name="WUWA_HairGradientTint", loc=(1260, 60),
+        )
+        tinted = spn._mix_color(
+            nt, 1.0, result, tint, blend_type="MULTIPLY",
+            name="WUWA_HairGradientMul", loc=(1460, 160),
+        )
+        gradient_amount = spn._math(
+            nt, "MULTIPLY", gradient, 1.0, clamp=True,
+            name="WUWA_HairGradientAmount", loc=(1260, -100),
+        )
+        result = spn._mix_color(
+            nt, gradient_amount, result, tinted, blend_type="MIX",
+            name="WUWA_HairGradientMix", loc=(1660, 160),
+        )
+    return result
+
+
+def _build_wuwa_face(nt, spec, base_socket, state):
+    """Apply WuWa SDF face shadow threshold and optional SDF color."""
+    recipe = sp.build_wuwa_feature_recipe(spec)
+    if not (
+        recipe.get("face")
+        or (recipe.get("signal_mask") and spec.get_switch("UseSDFShadow", False))
+    ):
+        return base_socket
+    _ensure_wuwa_lighting(nt, state)
+
+    signal_tex = _wuwa_state_texture(
+        nt, sp.ROLE_SIGNAL_MASK, spec, state, False, loc=(-1800, -1040),
+    )
+    signal_color = (
+        signal_tex.outputs["Color"] if signal_tex is not None else (0.5, 0.5, 0.5, 1.0)
+    )
+    _sdf_sep, sdf_r, _sdf_g, _sdf_b = spn._separate_color(
+        nt, signal_color, name="WUWA_FaceSDF", loc=(-1600, -1040),
+    )
+    threshold = spn._math(
+        nt, "MULTIPLY_ADD", sdf_r, 0.30, 0.35, name="WUWA_FaceThreshold", loc=(-1360, -960),
+    )
+    smoothness = spec.get_scalar("SDFSmoothness", 0.001)
+    try:
+        smoothness = float(smoothness)
+    except (TypeError, ValueError):
+        smoothness = 0.001
+    width_raw = spn._math(
+        nt, "MULTIPLY_ADD", smoothness, 4.0, 0.08,
+        name="WUWA_FaceWidthRaw", loc=(-1360, -1080),
+    )
+    width_min = spn._math(
+        nt, "MAXIMUM", width_raw, 0.03, name="WUWA_FaceWidthMin", loc=(-1160, -1080),
+    )
+    width = spn._math(
+        nt, "MINIMUM", width_min, 0.25, name="WUWA_FaceWidth", loc=(-980, -1080),
+    )
+    edge_low = spn._math(
+        nt, "SUBTRACT", threshold, width, name="WUWA_FaceShadowLo", loc=(-1160, -960),
+    )
+    edge_high = spn._math(
+        nt, "ADD", threshold, width, name="WUWA_FaceShadowHi", loc=(-1160, -860),
+    )
+    face_shadow = _wuwa_smoothstep_node(
+        nt, state.get("ndotl01"), edge_low, edge_high,
+        name="WUWA_FaceShadow", loc=(-760, -940),
+    )
+    factor = spn._mix_float(
+        nt, face_shadow, 0.75, 1.0, name="WUWA_FaceShadowMix", loc=(-480, -860),
+    )
+    factor_vec = _wuwa_scalar_vec3(
+        nt, factor, name="WUWA_FaceShadowFactorVec", loc=(-300, -860),
+    )
+    result = spn._mix_color(
+        nt, 1.0, base_socket, factor_vec, blend_type="MULTIPLY",
+        name="WUWA_FaceShadowBase", loc=(-100, -760),
+    )
+    sdf_color = spec.get_vector("SDFColor", None)
+    if sdf_color is not None:
+        try:
+            sdf_nonzero = any(abs(float(c)) > 1e-6 for c in list(sdf_color)[:3])
+        except (TypeError, ValueError):
+            sdf_nonzero = False
+        if sdf_nonzero:
+            inverse = spn._math(
+                nt, "SUBTRACT", 1.0, face_shadow, name="WUWA_FaceSDFInv", loc=(-300, -1060),
+            )
+            sdf_scale = spn._math(
+                nt, "MULTIPLY", inverse, 0.25, name="WUWA_FaceSDFScale", loc=(-120, -1060),
+            )
+            sdf_scale_vec = _wuwa_scalar_vec3(
+                nt, sdf_scale, name="WUWA_FaceSDFScaleVec", loc=(60, -1060),
+            )
+            sdf_scaled = spn._mix_color(
+                nt, 1.0, spn._rgba(sdf_color, (0.0, 0.0, 0.0, 1.0)), sdf_scale_vec,
+                blend_type="MULTIPLY", name="WUWA_FaceSDFColor", loc=(260, -980),
+            )
+            result = spn._mix_color(
+                nt, 1.0, result, sdf_scaled, blend_type="ADD",
+                name="WUWA_FaceSDFAdd", loc=(460, -880),
+            )
+    return result
+
+
+def _build_wuwa_eye(nt, spec, base_socket, state):
+    """Build eye emissive map contribution and connect Principled emission."""
+    recipe = sp.build_wuwa_feature_recipe(spec)
+    if not recipe.get("eye"):
+        return base_socket
+    em_tex = _wuwa_state_texture(
+        nt, sp.ROLE_EYE_EM, spec, state, False, loc=(220, -520),
+    )
+    hi_tex = _wuwa_state_texture(
+        nt, sp.ROLE_EYE_HIGHLIGHT, spec, state, True, loc=(220, -680),
+    )
+    em_source = em_tex.outputs["Color"] if em_tex is not None else (0.0, 0.0, 0.0, 1.0)
+    hi_source = hi_tex.outputs["Color"] if hi_tex is not None else (0.0, 0.0, 0.0, 1.0)
+    em_color = spn._mix_color(
+        nt, 1.0, (0.0, 0.0, 0.0, 1.0), em_source, blend_type="MIX",
+        name="WUWA_EyeEM", loc=(440, -520),
+    )
+    hi_color = spn._mix_color(
+        nt, 1.0, (0.0, 0.0, 0.0, 1.0), hi_source, blend_type="MIX",
+        name="WUWA_EyeHighlight", loc=(440, -680),
+    )
+    em_sum = spn._mix_color(
+        nt, 1.0, em_color, hi_color, blend_type="ADD",
+        name="WUWA_EyeEmissionSum", loc=(640, -600),
+    )
+    light_emissive = spec.get_scalar("LightEmissiveInt", 1.0)
+    try:
+        light_emissive = float(light_emissive)
+    except (TypeError, ValueError):
+        light_emissive = 1.0
+    emissive_min = spn._math(
+        nt, "MAXIMUM", light_emissive, 1.0,
+        name="WUWA_EyeEmissiveMin", loc=(640, -760),
+    )
+    emission_scale = spn._math(
+        nt, "MULTIPLY", emissive_min, 0.35,
+        name="WUWA_EyeEmissionScale", loc=(820, -760),
+    )
+    emission_vec = _wuwa_scalar_vec3(
+        nt, emission_scale, name="WUWA_EyeEmissionScaleVec", loc=(1000, -760),
+    )
+    eye_emission = spn._mix_color(
+        nt, 1.0, em_sum, emission_vec, blend_type="MULTIPLY",
+        name="WUWA_EyeEmission", loc=(1180, -640),
+    )
+    emission_color = spec.get_vector("EmissionColor", None)
+    if emission_color is not None:
+        try:
+            extra_nonzero = any(abs(float(c)) > 1e-6 for c in list(emission_color)[:3])
+        except (TypeError, ValueError):
+            extra_nonzero = False
+        if extra_nonzero:
+            eye_emission = spn._mix_color(
+                nt, 1.0, eye_emission, spn._rgba(emission_color, (0.0, 0.0, 0.0, 1.0)),
+                blend_type="ADD", name="WUWA_EyeEmissionColorAdd", loc=(1380, -640),
+            )
+    bsdf = state.get("bsdf")
+    if bsdf is not None:
+        emission_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Color", "Emission"],
+        )
+        strength_sock = material_builder.get_principled_socket(bsdf, ["Emission Strength"])
+        if emission_sock is not None:
+            spn._set_or_link(nt, emission_sock, eye_emission)
+        if strength_sock is not None:
+            try:
+                strength_sock.default_value = 1.0
+            except Exception:
+                pass
+            strength_value = spn._value_node(
+                nt, "WUWA_EyeEmissionStrength", 1.0, loc=(1380, -900),
+            )
+            spn._set_or_link(nt, strength_sock, strength_value)
+    state.setdefault("emission_sockets", []).append(eye_emission)
+    return base_socket
+
+
 def build_wuwa_material(material, spec, search_dirs, options):
     """Build the base WuWa node graph for a resolved SPMaterialSpec."""
     if material is None or spec is None:
@@ -289,8 +925,31 @@ def build_wuwa_material(material, spec, search_dirs, options):
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
     material_builder.disable_principled_emission(nt, bsdf)
 
-    base_node = _build_wuwa_base_color(nt, bsdf, spec, search_dirs)
+    base_node, base_socket = _build_wuwa_base_color(nt, bsdf, spec, search_dirs)
     _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options)
+    state = {
+        "textures": {},
+        "base_node": base_node,
+        "base_socket": base_socket,
+        "bsdf": bsdf,
+        "search_dirs": search_dirs,
+        "emission_sockets": [],
+        "light_group": None,
+        "light_dir": None,
+        "world_normal": None,
+        "ndotl": None,
+        "ndotl01": None,
+    }
+    if base_node is not None:
+        state["textures"][sp.ROLE_BASE_MAP] = base_node
+    base_socket = _build_wuwa_ramp(nt, spec, base_socket, state)
+    base_socket = _build_wuwa_matcap(nt, spec, base_socket, state)
+    base_socket = _build_wuwa_hair(nt, spec, base_socket, state)
+    base_socket = _build_wuwa_face(nt, spec, base_socket, state)
+    base_socket = _build_wuwa_eye(nt, spec, base_socket, state)
+    base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
+    if base_sock is not None and base_socket is not None:
+        spn._set_or_link(nt, base_sock, base_socket)
     has_alpha = _build_wuwa_alpha(nt, bsdf, spec, options, base_node)
     _apply_wuwa_material_state(material, spec, options, has_alpha)
     return True

@@ -589,7 +589,8 @@ with tempfile.TemporaryDirectory() as td:
     reset_features()
 
 with tempfile.TemporaryDirectory() as wd:
-    for tex_name in ("T_Body_D", "T_Body_N", "T_Ramp", "T_RGID", "T_FTM", "T_MC"):
+    for tex_name in ("T_Body_D", "T_Body_N", "T_Ramp", "T_RGID", "T_FTM", "T_MC",
+                     "T_Hair_HM", "T_Hair_HN", "T_Face_SDF", "T_Eye_EM", "T_Eye_EG"):
         Path(wd, tex_name + ".png").write_bytes(b"png")
     body_json = {
         "formatVersion": 2,
@@ -637,7 +638,27 @@ with tempfile.TemporaryDirectory() as wd:
     bsdf_wuwa = wuwa_nodes["WUWA_Principled"]
     assert bsdf_wuwa.inputs["Metallic"].is_linked
     assert bsdf_wuwa.inputs["Roughness"].is_linked
+    for expected in ("WUWA_RampSample", "WUWA_RampMix", "WUWA_MatcapSample",
+                     "WUWA_MatcapMix", "WUWA_LightDirection", "WUWA_LightDot",
+                     "WUWA_NdotL01", "WUWA_Tex_ramp", "WUWA_Tex_region_id",
+                     "WUWA_Tex_type_mask", "WUWA_Tex_matcap"):
+        assert expected in wuwa_nodes, "missing WuWa body feature node " + expected
+    assert wuwa_nodes["WUWA_Tex_ramp"].image.colorspace_settings.name == "sRGB"
+    assert wuwa_nodes["WUWA_Tex_region_id"].image.colorspace_settings.name == "Non-Color"
+    assert wuwa_nodes["WUWA_Tex_type_mask"].image.colorspace_settings.name == "Non-Color"
+    assert wuwa_nodes["WUWA_Tex_matcap"].image.colorspace_settings.name == "sRGB"
+    light_node = wuwa_nodes["WUWA_LightDirection"]
+    assert light_node.node_tree is not None
+    assert light_node.node_tree.name == "UEViewer_WuWa_LightDirection"
+    assert "Direction" in light_node.inputs
+    assert "Direction" in light_node.outputs
+    assert len(light_node.inputs["Direction"].default_value) == 3
+    dot_node = wuwa_nodes["WUWA_LightDot"]
+    assert dot_node.operation == "DOT_PRODUCT"
+    assert any(link.from_node is light_node for link in dot_node.inputs[1].links)
     assert bsdf_wuwa.inputs["Base Color"].is_linked
+    assert bsdf_wuwa.inputs["Base Color"].links[0].from_node.name == "WUWA_MatcapMix"
+    assert wuwa_nodes["WUWA_Output"].inputs["Surface"].is_linked
     assert bsdf_wuwa.inputs["Normal"].is_linked
     assert bsdf_wuwa.inputs["Alpha"].is_linked
     assert not bsdf_wuwa.inputs["Emission Color"].is_linked
@@ -717,5 +738,128 @@ with tempfile.TemporaryDirectory() as wd:
     param_base = param_nodes["WUWA_Principled"].inputs["Base Color"]
     assert not param_base.is_linked
     assert tuple(round(float(v), 4) for v in param_base.default_value[:3]) == (0.2, 0.4, 0.6)
+
+    def build_json_material(file_name, payload):
+        with open(Path(wd) / file_name, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        material = FakeMaterial(payload["name"])
+        obj = types.SimpleNamespace(type="MESH", material_slots=[types.SimpleNamespace(material=material)])
+        assert mb.setup_material_for_object(obj, [wd], wuwa_options) == 1
+        return material, {n.name: n for n in material.node_tree.nodes}
+
+    hair_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaHair",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "hair",
+        "ancestors": ["M_CharV2_Com", "MI_WuWaHair"],
+        "textures": {
+            "MainTex": "T_Body_D",
+            "MaskTex": "T_Hair_HM",
+            "TypeMask": "T_FTM",
+            "HairUVMap": "T_Hair_HN",
+        },
+        "roles": {
+            "base_map": "T_Body_D", "signal_mask": "T_Hair_HM",
+            "type_mask": "T_FTM", "hair_uv": "T_Hair_HN",
+        },
+        "scalars": {"UseHairColorGradient": 0.54},
+        "vectors": {
+            "BaseColorTint": [1.0, 1.0, 1.0, 1.0],
+            "ExtraShadowColor": [0.4, 0.4, 0.4, 1.0],
+        },
+        "switches": {"UseHairHighlight": True, "UseHairColorGradient": True},
+    }
+    mat_hair, hair_nodes = build_json_material("MI_WuWaHair.spmat.json", hair_json)
+    assert mat_hair["ueviewer_wuwa_family"] == "hair"
+    for expected in ("WUWA_Tex_signal_mask", "WUWA_Tex_hair_uv", "WUWA_HairHM",
+                     "WUWA_HairHN", "WUWA_HairHighlight", "WUWA_LightDirection",
+                     "WUWA_HairGradientMix"):
+        assert expected in hair_nodes, "missing WuWa hair node " + expected
+    assert hair_nodes["WUWA_Tex_signal_mask"].image.colorspace_settings.name == "Non-Color"
+    assert hair_nodes["WUWA_Tex_hair_uv"].image.colorspace_settings.name == "Non-Color"
+    assert hair_nodes["WUWA_HairHM"].outputs._keys == ["Red", "Green", "Blue"]
+    assert hair_nodes["WUWA_HairHN"].outputs._keys == ["Red", "Green", "Blue"]
+    hair_bsdf = hair_nodes["WUWA_Principled"]
+    assert hair_bsdf.inputs["Base Color"].is_linked
+    assert hair_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_HairGradientMix"
+    assert len(hair_bsdf.outputs["BSDF"].links) > 0
+    assert hair_nodes["WUWA_Output"].inputs["Surface"].is_linked
+
+    face_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaFace",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "face",
+        "ancestors": ["M_CharV2_Com", "MI_WuWaFace"],
+        "textures": {
+            "MainTex": "T_Body_D",
+            "MaskTex": "T_Face_SDF",
+            "TypeMask": "T_FTM",
+            "Ramp": "T_Ramp",
+        },
+        "roles": {
+            "base_map": "T_Body_D", "signal_mask": "T_Face_SDF",
+            "type_mask": "T_FTM", "ramp": "T_Ramp",
+        },
+        "scalars": {"SDFSmoothness": 0.05, "SDFStart": 0.0},
+        "vectors": {"SDFColor": [0.1, 0.05, 0.02, 1.0]},
+        "switches": {"UseSDFShadow": True, "UseFaceRamp": True},
+    }
+    mat_face, face_nodes = build_json_material("MI_WuWaFace.spmat.json", face_json)
+    assert mat_face["ueviewer_wuwa_family"] == "face"
+    for expected in ("WUWA_FaceSDF", "WUWA_FaceShadow", "WUWA_RampSample",
+                     "WUWA_RampMix", "WUWA_Tex_signal_mask", "WUWA_Tex_ramp"):
+        assert expected in face_nodes, "missing WuWa face node " + expected
+    assert face_nodes["WUWA_Tex_signal_mask"].image.colorspace_settings.name == "Non-Color"
+    face_bsdf = face_nodes["WUWA_Principled"]
+    assert face_bsdf.inputs["Base Color"].is_linked
+    assert face_nodes["WUWA_Output"].inputs["Surface"].is_linked
+
+    eye_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaEye",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "eye",
+        "ancestors": ["M_Char_Eye", "MI_WuWaEye"],
+        "textures": {
+            "MainTex": "T_Body_D",
+            "EM": "T_Eye_EM",
+            "HeightLightMap": "T_Eye_EG",
+            "MaskTex": "T_Face_SDF",
+        },
+        "roles": {
+            "base_map": "T_Body_D", "eye_em": "T_Eye_EM",
+            "eye_highlight": "T_Eye_EG", "signal_mask": "T_Face_SDF",
+        },
+        "scalars": {"LightEmissiveInt": 1.5},
+        "vectors": {},
+        "switches": {},
+    }
+    mat_eye, eye_nodes = build_json_material("MI_WuWaEye.spmat.json", eye_json)
+    assert mat_eye["ueviewer_wuwa_family"] == "eye"
+    for expected in ("WUWA_EyeEM", "WUWA_EyeHighlight", "WUWA_EyeEmission",
+                     "WUWA_Tex_eye_em", "WUWA_Tex_eye_highlight", "WUWA_Tex_base"):
+        assert expected in eye_nodes, "missing WuWa eye node " + expected
+    assert eye_nodes["WUWA_Tex_eye_em"].image.colorspace_settings.name == "Non-Color"
+    assert eye_nodes["WUWA_Tex_eye_highlight"].image.colorspace_settings.name == "sRGB"
+    eye_bsdf = eye_nodes["WUWA_Principled"]
+    assert eye_bsdf.inputs["Emission Color"].is_linked
+    assert eye_bsdf.inputs["Emission Strength"].is_linked
+    assert eye_bsdf.inputs["Base Color"].is_linked
+    assert eye_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_Tex_base"
+    assert abs(float(eye_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
 
 print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))
