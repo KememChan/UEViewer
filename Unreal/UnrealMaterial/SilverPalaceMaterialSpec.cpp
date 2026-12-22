@@ -445,8 +445,17 @@ const char* SPBlendModeName(EBlendMode Mode)
 static FString WuWaCompactName(const char* Name)
 {
 	FString N = SPNormalizeParameterName(Name);
+	const char* p = *N;
+	// Mobile variants use the same logical parameter name as their desktop
+	// counterparts; strip the prefix so signatures and role aliases match both.
+	for (;;)
+	{
+		if (strncmp(p, "?mobile?", 8) == 0) p += 8;
+		else if (strncmp(p, "mobile ", 7) == 0) p += 7;
+		else break;
+	}
 	FString Out;
-	for (const char* p = *N; *p; p++)
+	for (; *p; p++)
 	{
 		unsigned char c = (unsigned char)*p;
 		if (isalnum(c)) Out.AppendChar((char)c);
