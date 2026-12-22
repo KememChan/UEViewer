@@ -323,10 +323,16 @@ void PixelShaderMain()
 	float NdotLFill = max(dot(normal, nFillDir), 0.0);
 	float NdotLRim = max(dot(normal, nRimDir), 0.0);
 	float NdotV = max(dot(normal, nEye), 0.001);
+	vec3 diffuseColor = baseColor * (1.0 - metallic);
+	vec3 iblAmbient = hdriIrradiance(worldNormal);
+
+	vec3 ambientLight = iblAmbient * ao;
+	vec3 diffuseLight = ambientLight + keyColor * NdotL + fillColor * NdotLFill * 0.55 + rimColor * NdotLRim * 0.45;
+	vec3 color = diffuseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
+#if WUWA_HAS_PBR
 	vec3 halfVec = normalize(nLightDir + nEye);
 	float NdotH = max(dot(normal, halfVec), 0.0);
 	float VdotH = max(dot(nEye, halfVec), 0.0);
-
 	float a = max(roughness * roughness, 0.002);
 	float a2 = a * a;
 	float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
@@ -336,12 +342,6 @@ void PixelShaderMain()
 	vec3 F0 = mix(vec3(0.04 * specScale), baseColor, metallic);
 	vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
 	vec3 specBRDF = D * G * F / max(4.0 * NdotL * NdotV, 0.001);
-	vec3 diffuseColor = baseColor * (1.0 - metallic);
-	vec3 iblAmbient = hdriIrradiance(worldNormal);
-
-	vec3 ambientLight = iblAmbient * ao;
-	vec3 diffuseLight = ambientLight + keyColor * NdotL + fillColor * NdotLFill * 0.55 + rimColor * NdotLRim * 0.45;
-	vec3 color = diffuseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
 	color += specBRDF * wuwaSpecularColor.rgb * keyColor * NdotL * 1.25;
 	vec3 halfFill = normalize(nFillDir + nEye);
 	float NdotHFill = max(dot(normal, halfFill), 0.0);
@@ -352,6 +352,7 @@ void PixelShaderMain()
 	vec3 envF0 = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - worldNdotV, 5.0);
 	float envSpecLevel = mix(0.15, 1.0, metallic) * pow(1.0 - roughness * 0.82, 2.0);
 	color += hdriSpecular * envF0 * envSpecLevel * mix(1.0, ao, 0.35);
+#endif
 
 #if WUWA_HAS_EMISSIVE && !WUWA_IS_OUTLINE && !WUWA_IS_STENCIL && !WUWA_IS_EYE && !WUWA_IS_EFFECT
 	color += wuwaEmissiveColor.rgb;
