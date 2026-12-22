@@ -797,6 +797,170 @@ static void TestWuWaResolverSPNonRegression()
     delete Leaf;
     delete Root;
     WuWaFreeTestTextures();
+
+    // Realistic SP materials may carry generic UE parameter names (MainTex,
+    // MaskTex, Ramp, DetailNormal) that the broad WuWa signature helper accepts.
+    // A Silver Palace master must still resolve as SP, never WuWa.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_CharacterPBR");
+    Root->BlendMode = BLEND_Masked;
+    Leaf = WuWaTestMI("MI_SP_GenericTextureNames", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_SP_Base_D");
+    WuWaAddTexture(Leaf, "MaskTex", "T_SP_Mask");
+    WuWaAddTexture(Leaf, "Ramp", "T_SP_Ramp");
+    WuWaAddTexture(Leaf, "DetailNormal", "T_SP_Detail_N");
+    Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::CharacterPBR);
+        CHECK(Spec->MasterKind != ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Unknown);
+        CHECK(Spec->Switches.Num() == 0);
+        CHECK(Spec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::NormalMap) != NULL);
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+}
+
+static void TestWuWaResolverActivationGuards()
+{
+    // An effect-looking ancestor without Fx/Dissolve or non-opaque blend must
+    // not promote an unrelated legacy material into WuWa.
+    SPResetMaterialCache();
+    UMaterial3* Root = WuWaTestRoot("M_Effect_Legacy");
+    UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_EffectLegacy", Root);
+    WuWaAddTexture(Leaf, "CustomTex", "T_Noise");
+    WuWaAddScalar(Leaf, "CustomScalar", 1.0f);
+    CHECK(SPResolveMaterial(Leaf) == NULL);
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // Token boundaries: M_FXAA / M_FxMesh are not M_FX* effect ancestors.
+    const char* NotEffectRoots[2] = { "M_FXAA", "M_FxMesh" };
+    for (int i = 0; i < 2; i++)
+    {
+        SPResetMaterialCache();
+        Root = WuWaTestRoot(NotEffectRoots[i]);
+        Leaf = WuWaTestMI("MI_NotEffect", Root);
+        WuWaAddTexture(Leaf, "MainTex", "T_NotEffect_D");
+        WuWaAddTexture(Leaf, "FxMap", "T_NotEffect_FX");
+        Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
+        Leaf->BasePropertyOverrides.BlendMode = BLEND_Translucent;
+        CHECK(SPResolveMaterial(Leaf) == NULL);
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+
+    // Effect ancestor needs corroboration: MainTex + opaque is not enough.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_Effect_Test");
+    Leaf = WuWaTestMI("MI_EffectUncorroborated", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_Effect_D");
+    CHECK(SPResolveMaterial(Leaf) == NULL);
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // Effect ancestor + FxMap corroborates even when the blend stays opaque.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_Effect_Test");
+    Leaf = WuWaTestMI("MI_EffectFxOpaque", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_Effect_D");
+    WuWaAddTexture(Leaf, "FxMap", "T_Effect_FX");
+    const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Effect);
+        CHECK(Spec->FindBinding(ESPTextureRole::FxMap) != NULL);
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // Effect ancestor + Dissolve map corroborates without FxMap or blend override.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_Effect_Test");
+    Leaf = WuWaTestMI("MI_EffectDissolve", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_Effect_D");
+    WuWaAddTexture(Leaf, "DissolveTex", "T_Effect_Dissolve");
+    Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Effect);
+        CHECK(Spec->FindBinding(ESPTextureRole::DissolveMap) != NULL);
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // Effect ancestor + non-opaque blend corroborates without Fx/Dissolve map.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_Effect_Test");
+    Leaf = WuWaTestMI("MI_EffectTranslucent", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_Effect_D");
+    Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
+    Leaf->BasePropertyOverrides.BlendMode = BLEND_Translucent;
+    Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Effect);
+        CHECK(Spec->BlendMode == BLEND_Translucent);
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // Weak generic names (MainTex + MaskTex/Ramp/Detail/Dissolve) must not
+    // activate WuWa on an unrelated opaque legacy master.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_LegacyBase");
+    Leaf = WuWaTestMI("MI_LegacyWeakNames", Root);
+    WuWaAddTexture(Leaf, "MainTex", "T_Legacy_D");
+    WuWaAddTexture(Leaf, "MaskTex", "T_Legacy_Mask");
+    WuWaAddTexture(Leaf, "Ramp", "T_Legacy_Ramp");
+    WuWaAddTexture(Leaf, "DetailNormal", "T_Legacy_Detail_N");
+    WuWaAddTexture(Leaf, "DissolveTex", "T_Legacy_Dissolve");
+    CHECK(SPResolveMaterial(Leaf) == NULL);
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
+
+    // A single strong WuWa-distinctive marker does activate WuWa.
+    SPResetMaterialCache();
+    Root = WuWaTestRoot("M_LegacyBase");
+    Leaf = WuWaTestMI("MI_TypeMaskOnly", Root);
+    WuWaAddTexture(Leaf, "TypeMask", "T_Generic_FTM");
+    Spec = SPResolveMaterial(Leaf);
+    CHECK(Spec != NULL);
+    if (Spec)
+    {
+        CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+        CHECK(Spec->WuWaFamily == EWuWaFamily::Generic);
+        CHECK(Spec->FindBinding(ESPTextureRole::TypeMask) != NULL);
+    }
+    SPResetMaterialCache();
+    delete Leaf;
+    delete Root;
+    WuWaFreeTestTextures();
 }
 #endif
 
@@ -813,5 +977,6 @@ void TestWuWaMaterial()
     TestWuWaResolverFamilies();
     TestWuWaResolverAncestorAndParameterOnly();
     TestWuWaResolverSPNonRegression();
+    TestWuWaResolverActivationGuards();
 #endif
 }

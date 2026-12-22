@@ -5,6 +5,7 @@
 #include "UnrealMaterial/UnMaterial3.h"
 #include "SilverPalaceMaterial.h"
 
+#include <ctype.h>
 #include <string.h>
 
 static TArray<const UUnrealMaterial*> GSPCachedKeys;
@@ -63,11 +64,67 @@ static FSPVectorValue* FindVectorByName(FSPMaterialSpec& Spec, const FString& No
 	return NULL;
 }
 
+static bool SPWuWaTokenMatch(const char* Name, const char* Token)
+{
+	size_t TokenLen = strlen(Token);
+	const char* p = Name;
+	while ((p = strstr(p, Token)) != NULL)
+	{
+		bool StartOk = (p == Name) || !isalnum((unsigned char)p[-1]);
+		const char* After = p + TokenLen;
+		bool EndOk = (*After == 0) || !isalnum((unsigned char)*After) || isdigit((unsigned char)*After);
+		if (StartOk && EndOk) return true;
+		p++;
+	}
+	return false;
+}
+
 static bool SPIsWuWaEffectAncestor(const FString& Name)
 {
 	FString N = SPNormalizeParameterName(*Name);
 	const char* s = *N;
-	return strstr(s, "m_effect") != NULL || strstr(s, "m_fx") != NULL;
+	return SPWuWaTokenMatch(s, "effect") || SPWuWaTokenMatch(s, "fx");
+}
+
+static FString SPWuWaCompactParameterName(const char* Name)
+{
+	FString N = SPNormalizeParameterName(Name);
+	const char* p = *N;
+	for (;;)
+	{
+		if (strncmp(p, "?mobile?", 8) == 0) p += 8;
+		else if (strncmp(p, "mobile ", 7) == 0) p += 7;
+		else break;
+	}
+	FString Out;
+	for (; *p; p++)
+	{
+		unsigned char c = (unsigned char)*p;
+		if (isalnum(c)) Out.AppendChar((char)c);
+	}
+	return Out;
+}
+
+static bool SPIsWuWaStrongTextureMarker(const char* Name)
+{
+	FString C = SPWuWaCompactParameterName(Name);
+	const char* c = *C;
+	return strcmp(c, "typemask") == 0 || strcmp(c, "regionidtex") == 0 ||
+		strcmp(c, "normalroughnessmetallic") == 0 || strcmp(c, "secondrgb") == 0 ||
+		strcmp(c, "rnoiseamask") == 0 || strcmp(c, "hairuvmap") == 0;
+}
+
+static bool SPIsWuWaEffectTexture(const char* ParamName, const char* TextureName)
+{
+	ESPTextureRole Role = WuWaClassifyTextureRole(ParamName ? ParamName : "", TextureName ? TextureName : "");
+	return Role == ESPTextureRole::FxMap || Role == ESPTextureRole::DissolveMap;
+}
+
+static void SPAccumulateWuWaTextureEvidence(const char* RawName, const char* TextureName, bool& bStrongMarker, bool& bEffectTexture)
+{
+	if (!RawName || !RawName[0]) return;
+	if (SPIsWuWaStrongTextureMarker(RawName)) bStrongMarker = true;
+	if (SPIsWuWaEffectTexture(RawName, TextureName)) bEffectTexture = true;
 }
 
 static bool SPDetectWuWa(const UUnrealMaterial* Mat, const TArray<const UMaterialInstance*>& Chain, const UMaterial3* RootMaterial)
@@ -80,19 +137,30 @@ static bool SPDetectWuWa(const UUnrealMaterial* Mat, const TArray<const UMateria
 	{
 		if (Chain[i]->Name) Ancestors.Add(Chain[i]->Name);
 	}
+
+	TArray<FString> NoTextureNames;
+	if (WuWaIsMaterialSignature(Ancestors, NoTextureNames)) return true;
+
+	bool bEffectAncestor = false;
 	for (int i = 0; i < Ancestors.Num(); i++)
 	{
-		if (SPIsWuWaEffectAncestor(Ancestors[i])) return true;
+		if (SPIsWuWaEffectAncestor(Ancestors[i]))
+		{
+			bEffectAncestor = true;
+			break;
+		}
 	}
 
-	TArray<FString> TextureParamNames;
+	bool bStrongMarker = false;
+	bool bEffectTexture = false;
 	for (int i = 0; i < Chain.Num(); i++)
 	{
 		const UMaterialInstance* Inst = Chain[i];
 		for (int t = 0; t < Inst->TextureParameterValues.Num(); t++)
 		{
-			const char* N = Inst->TextureParameterValues[t].GetName();
-			if (N && N[0]) TextureParamNames.Add(N);
+			const FTextureParameterValue& P = Inst->TextureParameterValues[t];
+			const char* TexName = P.ParameterValue ? P.ParameterValue->Name : "";
+			SPAccumulateWuWaTextureEvidence(P.GetName(), TexName, bStrongMarker, bEffectTexture);
 		}
 	}
 	if (RootMaterial)
@@ -106,7 +174,9 @@ static bool SPDetectWuWa(const UUnrealMaterial* Mat, const TArray<const UMateria
 			const char* N = TexEntry.ParameterInfos[i].Name;
 			if (N && N[0])
 			{
-				TextureParamNames.Add(N);
+				const UTexture3* Tex = P.TextureValues[i];
+				const char* TexName = (Tex && Tex->Name) ? Tex->Name : "";
+				SPAccumulateWuWaTextureEvidence(N, TexName, bStrongMarker, bEffectTexture);
 				CachedNames++;
 			}
 		}
@@ -114,13 +184,31 @@ static bool SPDetectWuWa(const UUnrealMaterial* Mat, const TArray<const UMateria
 		{
 			for (int i = 0; i < RootMaterial->CollectedTextureParameters.Num(); i++)
 			{
-				const char* N = RootMaterial->CollectedTextureParameters[i].Name;
-				if (N && N[0]) TextureParamNames.Add(N);
+				const CTextureParameterValue& P2 = RootMaterial->CollectedTextureParameters[i];
+				const char* N = P2.Name;
+				if (!N || !N[0]) continue;
+				const char* TexName = (P2.Texture && P2.Texture->Name) ? P2.Texture->Name : "";
+				SPAccumulateWuWaTextureEvidence(N, TexName, bStrongMarker, bEffectTexture);
 			}
 		}
 #endif
 	}
-	return WuWaIsMaterialSignature(Ancestors, TextureParamNames);
+
+	if (bStrongMarker) return true;
+	if (bEffectAncestor)
+	{
+		if (bEffectTexture) return true;
+		EBlendMode Blend = RootMaterial ? RootMaterial->BlendMode : BLEND_Opaque;
+		for (int i = Chain.Num() - 1; i >= 0; i--)
+		{
+#if UNREAL4
+			const FMaterialInstanceBasePropertyOverrides& O = Chain[i]->BasePropertyOverrides;
+			if (O.bOverride_BlendMode) Blend = O.BlendMode;
+#endif
+		}
+		if (Blend != BLEND_Opaque) return true;
+	}
+	return false;
 }
 
 static void SPAddScalarIfMissing(FSPMaterialSpec& Spec, const char* RawName, float Value)
