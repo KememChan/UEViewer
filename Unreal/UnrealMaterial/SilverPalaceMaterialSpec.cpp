@@ -532,8 +532,9 @@ bool WuWaIsMaterialSignature(const TArray<FString>& AncestorNames, const TArray<
 	return false;
 }
 
-ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* TextureName)
+static ESPTextureRole WuWaClassifyTextureRoleEx(const char* ParameterName, const char* TextureName, bool& OutExplicit)
 {
+	OutExplicit = false;
 	FString P = SPNormalizeParameterName(ParameterName);
 	FString T = SPNormalizeParameterName(TextureName);
 	FString PC = WuWaCompactName(ParameterName);
@@ -543,39 +544,44 @@ ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* Te
 	const char* pc = *PC;
 	const char* tc = *TC;
 
-	if (strstr(pc, "typemask") != NULL || strcmp(pc, "ftm") == 0 || strstr(pc, "ftmtex") != NULL)
-		return ESPTextureRole::TypeMask;
-	if (strstr(pc, "regionid") != NULL || strstr(pc, "rgid") != NULL)
-		return ESPTextureRole::RegionId;
-	if (strstr(pc, "rnoise") != NULL || strstr(pc, "noisemask") != NULL)
-		return ESPTextureRole::NoiseMask;
-	if (strstr(pc, "hairuv") != NULL)
-		return ESPTextureRole::HairUv;
-	if (strstr(pc, "heightlight") != NULL)
-		return ESPTextureRole::EyeHighlight;
-	if (strstr(pc, "second") != NULL)
-		return ESPTextureRole::SecondMap;
+	if (strcmp(pc, "typemask") == 0 || strcmp(pc, "ftm") == 0 || strcmp(pc, "ftmtex") == 0)
+	{ OutExplicit = true; return ESPTextureRole::TypeMask; }
+	if (strcmp(pc, "regionidtex") == 0 || strcmp(pc, "regionid") == 0 || strcmp(pc, "rgid") == 0)
+	{ OutExplicit = true; return ESPTextureRole::RegionId; }
+	if (strcmp(pc, "rnoiseamask") == 0 || strcmp(pc, "noisemask") == 0 || strcmp(pc, "rnoise") == 0)
+	{ OutExplicit = true; return ESPTextureRole::NoiseMask; }
+	if (strcmp(pc, "hairuvmap") == 0 || strcmp(pc, "hairuv") == 0)
+	{ OutExplicit = true; return ESPTextureRole::HairUv; }
+	if (strcmp(pc, "heightlightmap") == 0 || strcmp(pc, "heightlight") == 0)
+	{ OutExplicit = true; return ESPTextureRole::EyeHighlight; }
+	if (strcmp(pc, "secondrgb") == 0 || strcmp(pc, "second") == 0 || strcmp(pc, "secondmap") == 0)
+	{ OutExplicit = true; return ESPTextureRole::SecondMap; }
 	if (strcmp(pc, "em") == 0 || strcmp(pc, "eyeem") == 0 || strcmp(pc, "emtex") == 0)
-		return ESPTextureRole::EyeEm;
-	if (strstr(pc, "matcap") != NULL)
-		return ESPTextureRole::Matcap;
-	if (strstr(pc, "ramp") != NULL)
-		return ESPTextureRole::Ramp;
-	if (strstr(pc, "masktex") != NULL || strcmp(pc, "mask") == 0 || strstr(pc, "sdf") != NULL || strcmp(pc, "hairmask") == 0)
-		return ESPTextureRole::SignalMask;
-	if (WuWaHasFxToken(p) || WuWaHasFxToken(t))
-		return ESPTextureRole::FxMap;
-	if (strstr(p, "dissolve") != NULL || strstr(pc, "dissolve") != NULL || strstr(t, "dissolve") != NULL || strstr(tc, "dissolve") != NULL)
-		return ESPTextureRole::DissolveMap;
-	if (strstr(p, "detail") != NULL || strstr(pc, "detail") != NULL || strstr(t, "detail") != NULL || strstr(tc, "detail") != NULL)
-		return ESPTextureRole::DetailMap;
-	if (strstr(pc, "normal") != NULL)
-		return ESPTextureRole::NormalMap;
-	if (strstr(pc, "maintex") != NULL || strstr(pc, "basemap") != NULL || strstr(pc, "basecolor") != NULL ||
-		strstr(pc, "diffuse") != NULL || strstr(pc, "albedo") != NULL || strcmp(pc, "diff") == 0)
-		return ESPTextureRole::BaseMap;
+	{ OutExplicit = true; return ESPTextureRole::EyeEm; }
+	if (strcmp(pc, "matcaptex") == 0 || strcmp(pc, "matcap") == 0)
+	{ OutExplicit = true; return ESPTextureRole::Matcap; }
+	if (strcmp(pc, "ramp") == 0 || strcmp(pc, "ramptex") == 0)
+	{ OutExplicit = true; return ESPTextureRole::Ramp; }
+	if (strcmp(pc, "masktex") == 0 || strcmp(pc, "mask") == 0 || strcmp(pc, "hairmask") == 0)
+	{ OutExplicit = true; return ESPTextureRole::SignalMask; }
+	if (WuWaHasFxToken(p))
+	{ OutExplicit = true; return ESPTextureRole::FxMap; }
+	if (strstr(p, "dissolve") != NULL || strstr(pc, "dissolve") != NULL)
+	{ OutExplicit = true; return ESPTextureRole::DissolveMap; }
+	if (strstr(p, "detail") != NULL || strstr(pc, "detail") != NULL)
+	{ OutExplicit = true; return ESPTextureRole::DetailMap; }
+	if (strcmp(pc, "normalroughnessmetallic") == 0 || strcmp(pc, "normalmap") == 0 ||
+		strcmp(pc, "normalmap") == 0 || strcmp(pc, "normal") == 0 || strcmp(pc, "normaltex") == 0)
+	{ OutExplicit = true; return ESPTextureRole::NormalMap; }
+	if (strcmp(pc, "maintex") == 0 || strcmp(pc, "basemap") == 0 || strcmp(pc, "basecolor") == 0 ||
+		strcmp(pc, "diffuse") == 0 || strcmp(pc, "albedo") == 0 || strcmp(pc, "diff") == 0)
+	{ OutExplicit = true; return ESPTextureRole::BaseMap; }
 
-	// Generic parameter names fall back to the texture name suffix.
+	// Texture-name tokens are fallback-only; explicit parameter names win over
+	// inherited root defaults whose textures merely end in _D/_N/etc.
+	if (WuWaHasFxToken(t)) return ESPTextureRole::FxMap;
+	if (strstr(t, "dissolve") != NULL || strstr(tc, "dissolve") != NULL) return ESPTextureRole::DissolveMap;
+	if (strstr(t, "detail") != NULL || strstr(tc, "detail") != NULL) return ESPTextureRole::DetailMap;
 	if (WuWaEndsWith(t, "_rgid")) return ESPTextureRole::RegionId;
 	if (WuWaEndsWith(t, "_ftm")) return ESPTextureRole::TypeMask;
 	if (WuWaEndsWith(t, "_sdf")) return ESPTextureRole::SignalMask;
@@ -589,14 +595,22 @@ ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* Te
 	return ESPTextureRole::None;
 }
 
+ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* TextureName)
+{
+	bool Explicit = false;
+	return WuWaClassifyTextureRoleEx(ParameterName, TextureName, Explicit);
+}
+
 void WuWaAssignRoles(FSPMaterialSpec& Spec)
 {
 	int Best[(int)ESPTextureRole::Count];
 	bool BestMobile[(int)ESPTextureRole::Count];
+	bool BestExplicit[(int)ESPTextureRole::Count];
 	for (int r = 0; r < (int)ESPTextureRole::Count; r++)
 	{
 		Best[r] = -1;
 		BestMobile[r] = false;
+		BestExplicit[r] = false;
 	}
 	for (int i = 0; i < Spec.Textures.Num(); i++)
 	{
@@ -605,14 +619,19 @@ void WuWaAssignRoles(FSPMaterialSpec& Spec)
 		if (Binding.TextureName.IsEmpty()) continue;
 		FString TexNorm = SPNormalizeParameterName(*Binding.TextureName);
 		if (strcmp(*TexNorm, "none") == 0) continue;
-		ESPTextureRole Role = WuWaClassifyTextureRole(*Binding.ParameterName, *Binding.TextureName);
+		bool Explicit = false;
+		ESPTextureRole Role = WuWaClassifyTextureRoleEx(*Binding.ParameterName, *Binding.TextureName, Explicit);
 		if (Role == ESPTextureRole::None || Role == ESPTextureRole::Count) continue;
 		int r = (int)Role;
 		bool Mobile = SPIsMobileParameterName(*Binding.ParameterName);
-		if (Best[r] < 0 || !Mobile || BestMobile[r])
+		bool Better = (Best[r] < 0) ||
+			(Explicit && !BestExplicit[r]) ||
+			(Explicit == BestExplicit[r] && (!Mobile || BestMobile[r]));
+		if (Better)
 		{
 			Best[r] = i;
 			BestMobile[r] = Mobile;
+			BestExplicit[r] = Explicit;
 		}
 	}
 	for (int r = 1; r < (int)ESPTextureRole::Count; r++)

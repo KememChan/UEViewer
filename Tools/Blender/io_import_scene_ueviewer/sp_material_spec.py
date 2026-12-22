@@ -798,7 +798,7 @@ def _wuwa_is_effect_ancestor(name):
     return _wuwa_token_match(name, "effect") or _wuwa_token_match(name, "fx")
 
 
-def classify_wuwa_texture_role(param_name, texture_name=None):
+def _classify_wuwa_texture_role_ex(param_name, texture_name=None):
     raw_param = param_name
     raw_texture = _texture_name_from_value(texture_name) if texture_name else ""
     p = normalize_param_name(raw_param)
@@ -806,80 +806,72 @@ def classify_wuwa_texture_role(param_name, texture_name=None):
     pc = _wuwa_compact_name(raw_param)
     tc = _wuwa_compact_name(raw_texture)
 
-    if "typemask" in pc or pc == "ftm" or "ftmtex" in pc:
-        return ROLE_TYPE_MASK
-    if "regionid" in pc or "rgid" in pc:
-        return ROLE_REGION_ID
-    if "rnoise" in pc or "noisemask" in pc:
-        return ROLE_NOISE_MASK
-    if "hairuv" in pc:
-        return ROLE_HAIR_UV
-    if "heightlight" in pc:
-        return ROLE_EYE_HIGHLIGHT
-    if "second" in pc:
-        return ROLE_SECOND_MAP
+    # Explicit parameter names always outrank texture-suffix guesses. M_CharV2_Com
+    # root defaults contain many _D textures (T_DefaultColorWhite_D, etc.) that
+    # must never replace the material's explicit MainTex/Normal_Roughness_Metallic.
+    if pc in ("typemask", "ftm", "ftmtex"):
+        return ROLE_TYPE_MASK, True
+    if pc in ("regionidtex", "regionid", "rgid"):
+        return ROLE_REGION_ID, True
+    if pc in ("rnoiseamask", "noisemask", "rnoise"):
+        return ROLE_NOISE_MASK, True
+    if pc in ("hairuvmap", "hairuv"):
+        return ROLE_HAIR_UV, True
+    if pc in ("heightlightmap", "heightlight"):
+        return ROLE_EYE_HIGHLIGHT, True
+    if pc in ("secondrgb", "second", "secondmap"):
+        return ROLE_SECOND_MAP, True
     if pc in ("em", "eyeem", "emtex"):
-        return ROLE_EYE_EM
-    if "matcap" in pc:
-        return ROLE_MATCAP
-    if "ramp" in pc:
-        return ROLE_RAMP
-    if (
-        "masktex" in pc
-        or pc == "mask"
-        or "sdf" in pc
-        or pc == "hairmask"
-    ):
-        return ROLE_SIGNAL_MASK
-    if _wuwa_has_fx_token(p) or _wuwa_has_fx_token(t):
-        return ROLE_FX_MAP
-    if (
-        "dissolve" in p
-        or "dissolve" in pc
-        or "dissolve" in t
-        or "dissolve" in tc
-    ):
-        return ROLE_DISSOLVE_MAP
-    if (
-        "detail" in p
-        or "detail" in pc
-        or "detail" in t
-        or "detail" in tc
-    ):
-        return ROLE_DETAIL_MAP
-    if "normal" in pc:
-        return ROLE_NORMAL_MAP
-    if (
-        "maintex" in pc
-        or "basemap" in pc
-        or "basecolor" in pc
-        or "diffuse" in pc
-        or "albedo" in pc
-        or pc == "diff"
-    ):
-        return ROLE_BASE_MAP
+        return ROLE_EYE_EM, True
+    if pc in ("matcaptex", "matcap"):
+        return ROLE_MATCAP, True
+    if pc in ("ramp", "ramptex"):
+        return ROLE_RAMP, True
+    if pc in ("masktex", "mask", "hairmask"):
+        return ROLE_SIGNAL_MASK, True
+    if _wuwa_has_fx_token(p):
+        return ROLE_FX_MAP, True
+    if "dissolve" in p or "dissolve" in pc:
+        return ROLE_DISSOLVE_MAP, True
+    if "detail" in p or "detail" in pc:
+        return ROLE_DETAIL_MAP, True
+    if pc in ("normalroughnessmetallic", "normalmap", "normal", "normaltex"):
+        return ROLE_NORMAL_MAP, True
+    if pc in ("maintex", "basemap", "basecolor", "diffuse", "albedo", "diff"):
+        return ROLE_BASE_MAP, True
 
+    # Texture-name tokens are fallback-only and implicit.
+    if _wuwa_has_fx_token(t):
+        return ROLE_FX_MAP, False
+    if "dissolve" in t or "dissolve" in tc:
+        return ROLE_DISSOLVE_MAP, False
+    if "detail" in t or "detail" in tc:
+        return ROLE_DETAIL_MAP, False
     if t.endswith("_rgid"):
-        return ROLE_REGION_ID
+        return ROLE_REGION_ID, False
     if t.endswith("_ftm"):
-        return ROLE_TYPE_MASK
+        return ROLE_TYPE_MASK, False
     if t.endswith("_sdf"):
-        return ROLE_SIGNAL_MASK
+        return ROLE_SIGNAL_MASK, False
     if t.endswith("_hm"):
-        return ROLE_SIGNAL_MASK
+        return ROLE_SIGNAL_MASK, False
     if t.endswith("_hn"):
-        return ROLE_HAIR_UV
+        return ROLE_HAIR_UV, False
     if t.endswith("_em"):
-        return ROLE_EYE_EM
+        return ROLE_EYE_EM, False
     if t.endswith("_eg"):
-        return ROLE_EYE_HIGHLIGHT
+        return ROLE_EYE_HIGHLIGHT, False
     if t.endswith("_dif"):
-        return ROLE_BASE_MAP
+        return ROLE_BASE_MAP, False
     if t.endswith("_d"):
-        return ROLE_BASE_MAP
+        return ROLE_BASE_MAP, False
     if t.endswith("_n"):
-        return ROLE_NORMAL_MAP
-    return ROLE_NONE
+        return ROLE_NORMAL_MAP, False
+    return ROLE_NONE, False
+
+
+def classify_wuwa_texture_role(param_name, texture_name=None):
+    return _classify_wuwa_texture_role_ex(param_name, texture_name)[0]
 
 
 def derive_wuwa_role_bindings(textures):
@@ -893,13 +885,18 @@ def derive_wuwa_role_bindings(textures):
 
     best = {}
     for index, (param, texture) in enumerate(normalized.items()):
-        role = classify_wuwa_texture_role(param, texture)
+        role, explicit = _classify_wuwa_texture_role_ex(param, texture)
         if role == ROLE_NONE:
             continue
         mobile = is_mobile_param_name(param)
         previous = best.get(role)
-        if previous is None or not mobile or previous[2]:
-            best[role] = (param, texture, mobile, index)
+        better = (
+            previous is None
+            or (explicit and not previous[3])
+            or (explicit == previous[3] and (not mobile or previous[2]))
+        )
+        if better:
+            best[role] = (param, texture, mobile, explicit, index)
     return OrderedDict(
         (role, (info[0], info[1])) for role, info in best.items() if info[1]
     )

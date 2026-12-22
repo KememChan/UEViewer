@@ -665,7 +665,7 @@ TextureParameterValues[8] =
             self.assertTrue(spec.is_masked)
             self.assertTrue(spec.two_sided)
             self.assertAlmostEqual(spec.opacity_mask_clip, 0.3)
-            self.assertEqual(spec.find_texture("base_map"), "T_3XingStar_D")
+            self.assertEqual(spec.find_texture("base_map"), "T_Cloth01_D")
             self.assertEqual(spec.find_texture("normal_map"), "T_Cloth01_N")
             self.assertEqual(spec.find_texture("matcap"), "T_MC_premake25_D")
 
@@ -685,7 +685,7 @@ TextureParameterValues[8] =
             stale = sp.load_sp_material_spec("MI_WuWaStale", [td])
             self.assertIsNotNone(stale)
             self.assertEqual(stale.master, "wuwa")
-            self.assertEqual(stale.find_texture("base_map"), "T_3XingStar_D")
+            self.assertEqual(stale.find_texture("base_map"), "T_Cloth01_D")
             self.assertEqual(stale.find_texture("normal_map"), "T_Cloth01_N")
 
     def test_wuwa_roles_and_family(self):
@@ -797,12 +797,26 @@ TextureParameterValues[8] =
         })
         self.assertEqual(preferred["base_map"], "T_Desktop_D")
         self.assertEqual(preferred["type_mask"], "T_Leaf_FTM")
-        # Later desktop entries win even when the role came from a suffix guess.
+        # Explicit parameter names beat later texture-suffix guesses (root-default _D textures).
         later_suffix = sp.derive_wuwa_roles({
             "MainTex": "T_Body_D",
             "d": "T_Last_D",
         })
-        self.assertEqual(later_suffix["base_map"], "T_Last_D")
+        self.assertEqual(later_suffix["base_map"], "T_Body_D")
+        # Root-default lookalike params must not steal explicit MainTex/Ramp roles.
+        root_collisions = sp.derive_wuwa_roles({
+            "MainTexSwitchMap": "T_DefaultColorMainSwitchTex_D",
+            "HairRamp": "T_RemapColor_V01",
+            "MainTex": "T_Body_D",
+            "Ramp": "T_Skin",
+        })
+        self.assertEqual(root_collisions["base_map"], "T_Body_D")
+        self.assertEqual(root_collisions["ramp"], "T_Skin")
+        signal_priority = sp.derive_wuwa_roles({
+            "sdf": "T_X_SDF",
+            "MaskTex": "T_Hair_HM",
+        })
+        self.assertEqual(signal_priority["signal_mask"], "T_Hair_HM")
 
         # Default spec constructor stays compatible with existing callers.
         plain = sp.SPMaterialSpec()

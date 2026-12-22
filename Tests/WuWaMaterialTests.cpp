@@ -172,6 +172,42 @@ static void TestWuWaRolesAndSwitches()
         CHECK_STR(*PreferDesktop.FindBinding(ESPTextureRole::BaseMap)->TextureName, "T_Desktop_D");
     CHECK(PreferDesktop.Textures[1].Role == ESPTextureRole::None);
 
+    // Explicit parameter names beat later inherited root-default suffix guesses.
+    FSPMaterialSpec PreferExplicit;
+    AddWuWaTex(PreferExplicit, "MainTex", "T_Body_D");
+    AddWuWaTex(PreferExplicit, "WC_CausticsTex", "T_DefaultColorWhite_D");
+    AddWuWaTex(PreferExplicit, "CustomAux", "T_Last_D");
+    WuWaAssignRoles(PreferExplicit);
+    CHECK(PreferExplicit.FindBinding(ESPTextureRole::BaseMap) != NULL);
+    if (PreferExplicit.FindBinding(ESPTextureRole::BaseMap))
+        CHECK_STR(*PreferExplicit.FindBinding(ESPTextureRole::BaseMap)->TextureName, "T_Body_D");
+    CHECK(PreferExplicit.Textures[1].Role == ESPTextureRole::None);
+    CHECK(PreferExplicit.Textures[2].Role == ESPTextureRole::None);
+
+    FSPMaterialSpec RootDefaultCollisions;
+    AddWuWaTex(RootDefaultCollisions, "MainTexSwitchMap", "T_DefaultColorMainSwitchTex_D");
+    AddWuWaTex(RootDefaultCollisions, "HairRamp", "T_RemapColor_V01");
+    AddWuWaTex(RootDefaultCollisions, "MainTex", "T_Body_D");
+    AddWuWaTex(RootDefaultCollisions, "Ramp", "T_Skin");
+    WuWaAssignRoles(RootDefaultCollisions);
+    CHECK(RootDefaultCollisions.FindBinding(ESPTextureRole::BaseMap) != NULL);
+    if (RootDefaultCollisions.FindBinding(ESPTextureRole::BaseMap))
+        CHECK_STR(*RootDefaultCollisions.FindBinding(ESPTextureRole::BaseMap)->TextureName, "T_Body_D");
+    CHECK(RootDefaultCollisions.FindBinding(ESPTextureRole::Ramp) != NULL);
+    if (RootDefaultCollisions.FindBinding(ESPTextureRole::Ramp))
+        CHECK_STR(*RootDefaultCollisions.FindBinding(ESPTextureRole::Ramp)->TextureName, "T_Skin");
+    CHECK(RootDefaultCollisions.Textures[0].Role == ESPTextureRole::None);
+    CHECK(RootDefaultCollisions.Textures[1].Role == ESPTextureRole::None);
+
+    FSPMaterialSpec SignalPriority;
+    AddWuWaTex(SignalPriority, "sdf", "T_X_SDF");
+    AddWuWaTex(SignalPriority, "MaskTex", "T_Hair_HM");
+    WuWaAssignRoles(SignalPriority);
+    CHECK(SignalPriority.FindBinding(ESPTextureRole::SignalMask) != NULL);
+    if (SignalPriority.FindBinding(ESPTextureRole::SignalMask))
+        CHECK_STR(*SignalPriority.FindBinding(ESPTextureRole::SignalMask)->TextureName, "T_Hair_HM");
+    CHECK(SignalPriority.Textures[0].Role == ESPTextureRole::None);
+
     FSPMaterialSpec MobileOnly;
     AddWuWaTex(MobileOnly, "?mobile?TypeMask", "T_Mobile_FTM");
     WuWaAssignRoles(MobileOnly);
