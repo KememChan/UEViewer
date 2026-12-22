@@ -84,6 +84,14 @@ static void TestSPSpecNormalizationAndRoles()
 	CHECK_STR(SPTextureRoleName(ESPTextureRole::ReactorFlowMask), "reactor_flow_mask");
 	CHECK(!SPIsRootReferenceRoleAllowed(ESPMasterKind::Reactor, ESPTextureRole::ReactorCentralTex));
 	CHECK(SPClassifyTextureRole("UnknownParam", "T_Unknown") == ESPTextureRole::None);
+	// WuWa auxiliary parameters reference default _D/_N textures; they must not steal roles.
+	CHECK(SPClassifyTextureRole("MainTex", "T_R2T1AnnaMd10011Cloth01_D") == ESPTextureRole::BaseMap);
+	CHECK(SPClassifyTextureRole("Second_RGB", "T_DefaultColorWhite_D") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("TypeMask", "T_R2T1AnnaMd10011Cloth01_FTM") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("RegionIDTex", "T_R2T1AnnaMd10011Cloth01_RGID") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("Ramp", "T_R2T1AnnaMd10011_Skin") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("R_Noise_A_Mask", "T_DefaultMaskGreen_M") == ESPTextureRole::None);
+	CHECK(SPClassifyTextureRole("Normal_Roughness_Metallic", "T_R2T1AnnaMd10011Cloth01_N") == ESPTextureRole::NormalMap);
 	CHECK(SPClassifyTextureRole("BaseMap_Backface", "T_Back_D") == ESPTextureRole::None);
 	CHECK(SPClassifyTextureRole("MRA Map_Backface", "T_Back_MRA") == ESPTextureRole::None);
 	CHECK(SPClassifyTextureRole("NormalMap2", "T_Extra_N") == ESPTextureRole::None);

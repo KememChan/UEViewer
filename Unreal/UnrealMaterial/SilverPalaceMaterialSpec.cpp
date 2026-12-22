@@ -170,6 +170,14 @@ ESPTextureRole SPClassifyTextureRole(const char* ParameterName, const char* Text
 #define HAS(x, sub) (strstr((x), (sub)) != NULL)
 	// Secondary/backface variants must not override the primary texture roles.
 	if (HAS(p, "backface") || strcmp(p, "normalmap2") == 0 || strcmp(p, "normal map2") == 0 || strcmp(p, "basemap2") == 0 || strcmp(p, "mra map2") == 0) return ESPTextureRole::None;
+	// Generic secondary/auxiliary slots must not fall through to the texture-name
+	// suffix heuristic and steal BaseMap/NormalMap/etc roles. For example WuWa's
+	// "Second_RGB" often points at T_DefaultColorWhite_D; letting the "_D" suffix
+	// classify it as BaseMap overrides MainTex.
+	if (HAS(p, "second") || HAS(p, "typemask") || HAS(p, "type mask") ||
+		HAS(p, "regionid") || HAS(p, "region id") || HAS(p, "ramp") ||
+		HAS(p, "rnoise") || HAS(p, "r noise"))
+		return ESPTextureRole::None;
 	// Fire texture compound (HairFire).
 	if (HAS(p, "firetex") || HAS(p, "fire tex") || HAS(p, "fireall") || HAS(p, "fire all")) return ESPTextureRole::EmissiveFireMask;
 	// Specific roles first, before generic normal/base aliases.

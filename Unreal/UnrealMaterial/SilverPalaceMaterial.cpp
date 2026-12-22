@@ -66,6 +66,15 @@ static FSPVectorValue* FindVectorByName(FSPMaterialSpec& Spec, const FString& No
 const FSPMaterialSpec* SPResolveMaterial(const UUnrealMaterial* Mat)
 {
 	if (!Mat) return NULL;
+	// Wuthering Waves materials share generic parameter names (MainTex,
+	// MatCapTex, etc.) with Silver Palace and can pass the signature check, but
+	// their material model is UE4.26, not the Silver Palace UE5.4 shader.
+	// Never let the SP resolver override their legacy UE4 texture heuristics.
+	if (Mat->GetGame() == GAME_WutheringWaves)
+	{
+		CacheSpec(Mat, NULL);
+		return NULL;
+	}
 	int CacheIndex = FindCachedSpec(Mat);
 	if (CacheIndex >= 0) return GSPCachedSpecs[CacheIndex];
 
