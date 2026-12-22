@@ -692,6 +692,7 @@ const CShader &GL_UseGenericShader(GenericShaderType type)
 
 static int GSPMaxTexImageUnits = -1;
 static unsigned GSPTimeBase = 0;
+static unsigned GWuWaTimeBase = 0;
 
 static float SPGetScalar(const FSPMaterialSpec* Spec, const char* Name, float Default)
 {
@@ -830,14 +831,14 @@ static void SPBindRoleTexture(const FSPTexturePlan& Plan, const FSPMaterialSpec*
 	}
 }
 
-static bool GL_TryMakeShader(CShader& shader, const char* src, const char* defines)
+static bool GL_TryMakeShader(CShader& shader, const char* src, const char* defines, const char* label = "Silver Palace")
 {
 	TRY {
 		shader.Make(src, defines, NULL);
 	} CATCH {
 		shader.ReleaseOnFailure();
 #if DO_GUARD
-		appPrintf("Silver Palace shader compile error: %s\n", GError.History);
+		appPrintf("%s shader compile error: %s\n", label, GError.History);
 		GError.History[0] = 0;
 		GError.IsSwError = false;
 		GError.IsErrorLogged = false;
@@ -1235,11 +1236,261 @@ static bool GL_SilverPalaceShader(CShader& shader, CMaterialParams& Params)
 	unguard;
 }
 
+// -----------------------------------------------------------------------------
+// Wuthering Waves material shader support
+// -----------------------------------------------------------------------------
+
+static bool WuWaGetSwitch(const FSPMaterialSpec* Spec, const char* Name, bool Default)
+{
+	bool Value;
+	if (Spec && Spec->GetSwitch(Name, Value)) return Value;
+	return Default;
+}
+
+static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
+{
+	guard(GL_WuWaShader);
+
+	const FSPMaterialSpec* Spec = Params.SP;
+	if (!Spec || Spec->ShaderFailed) return false;
+
+	int MaxUnits = SPGetMaxTextureImageUnits();
+	FSPTexturePlan Plan;
+	SPPlanFixedRole(Plan, Spec, ESPTextureRole::BaseMap, 0, MaxUnits);
+	SPPlanFixedRole(Plan, Spec, ESPTextureRole::NormalMap, 1, MaxUnits);
+
+	int NextUnit = 2;
+	static const ESPTextureRole OptionalRoles[] =
+	{
+		ESPTextureRole::Ramp, ESPTextureRole::RegionId, ESPTextureRole::TypeMask,
+		ESPTextureRole::SignalMask, ESPTextureRole::Matcap, ESPTextureRole::HairUv,
+		ESPTextureRole::EyeEm, ESPTextureRole::EyeHighlight, ESPTextureRole::FxMap,
+		ESPTextureRole::SecondMap, ESPTextureRole::NoiseMask, ESPTextureRole::DetailMap,
+		ESPTextureRole::DissolveMap,
+	};
+	for (int i = 0; i < ARRAY_COUNT(OptionalRoles); i++)
+	{
+		if (NextUnit >= MaxUnits) break;
+		SPPlanOptionalRole(Plan, Spec, OptionalRoles[i], NextUnit, MaxUnits);
+	}
+
+#define WUWA_UNIT(role) (Plan.Unit[(int)ESPTextureRole::role])
+	bool HasBase = WUWA_UNIT(BaseMap) >= 0;
+	bool HasNormal = WUWA_UNIT(NormalMap) >= 0;
+	bool HasRamp = WUWA_UNIT(Ramp) >= 0;
+	bool HasRegion = WUWA_UNIT(RegionId) >= 0;
+	bool HasTypeMask = WUWA_UNIT(TypeMask) >= 0;
+	bool HasSignal = WUWA_UNIT(SignalMask) >= 0;
+	bool HasMatcap = WUWA_UNIT(Matcap) >= 0;
+	bool HasHairUv = WUWA_UNIT(HairUv) >= 0;
+	bool HasEyeEm = WUWA_UNIT(EyeEm) >= 0;
+	bool HasEyeHi = WUWA_UNIT(EyeHighlight) >= 0;
+	bool HasFx = WUWA_UNIT(FxMap) >= 0;
+	bool HasSecond = WUWA_UNIT(SecondMap) >= 0;
+	bool HasNoise = WUWA_UNIT(NoiseMask) >= 0;
+	bool HasDetail = WUWA_UNIT(DetailMap) >= 0;
+	bool HasDissolve = WUWA_UNIT(DissolveMap) >= 0;
+#undef WUWA_UNIT
+
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::BaseMap, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::NormalMap, SPFB_FlatNormal);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::Ramp, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::RegionId, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::TypeMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::SignalMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::Matcap, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::HairUv, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::EyeEm, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::EyeHighlight, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::FxMap, SPFB_Black);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::SecondMap, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::NoiseMask, SPFB_White);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::DetailMap, SPFB_Gray);
+	SPBindRoleTexture(Plan, Spec, ESPTextureRole::DissolveMap, SPFB_White);
+	glActiveTexture(GL_TEXTURE0);
+
+	EWuWaFamily Family = Spec->WuWaFamily;
+	if (Family == EWuWaFamily::Unknown) Family = WuWaClassifyFamily(*Spec);
+	bool bMasked = Spec->bIsMasked || Spec->BlendMode == BLEND_Masked;
+	bool bTranslucent = !bMasked && Spec->BlendMode != BLEND_Opaque;
+	bool bUsePBR = WuWaGetSwitch(Spec, "UsePBR", false);
+	bool bRamp = WuWaGetSwitch(Spec, "UseRampColor", true);
+	bool bMatcap = WuWaGetSwitch(Spec, "UseMatCap", true);
+	bool bTypeMask = WuWaGetSwitch(Spec, "UseTypeMask", false);
+
+	FLinearColor Emissive;
+	Emissive.Set(0.0f, 0.0f, 0.0f, 0.0f);
+	bool HasEmissive = Spec->GetVector("EmissiveColor", Emissive);
+	if (!HasEmissive) HasEmissive = Spec->GetVector("Emissive", Emissive);
+	if (HasEmissive) Emissive.A = 1.0f;
+
+	if (!shader.IsValid())
+	{
+		char defines[4096];
+		defines[0] = 0;
+#define WUWA_DEFINE(cond, name) if (cond) SPAddDefine(ARRAY_ARG(defines), name)
+		WUWA_DEFINE(HasBase, "WUWA_HAS_BASE");
+		WUWA_DEFINE(HasNormal, "WUWA_HAS_NORMAL");
+		WUWA_DEFINE(HasNormal && bUsePBR, "WUWA_HAS_PBR");
+		WUWA_DEFINE(HasRamp, "WUWA_HAS_RAMP");
+		WUWA_DEFINE(HasRegion, "WUWA_HAS_REGION");
+		WUWA_DEFINE(HasTypeMask, "WUWA_HAS_TYPEMASK");
+		WUWA_DEFINE(HasSignal, "WUWA_HAS_SIGNAL");
+		WUWA_DEFINE(HasHairUv, "WUWA_HAS_HAIRUV");
+		WUWA_DEFINE(HasEyeEm, "WUWA_HAS_EYEEM");
+		WUWA_DEFINE(HasEyeHi, "WUWA_HAS_EYEHI");
+		WUWA_DEFINE(HasMatcap, "WUWA_HAS_MATCAP");
+		WUWA_DEFINE(HasFx, "WUWA_HAS_FX");
+		WUWA_DEFINE(HasSecond, "WUWA_HAS_SECOND");
+		WUWA_DEFINE(HasNoise, "WUWA_HAS_NOISE");
+		WUWA_DEFINE(HasDetail, "WUWA_HAS_DETAIL");
+		WUWA_DEFINE(HasDissolve, "WUWA_HAS_DISSOLVE");
+		WUWA_DEFINE(Family == EWuWaFamily::Body, "WUWA_IS_BODY");
+		WUWA_DEFINE(Family == EWuWaFamily::Hair, "WUWA_IS_HAIR");
+		WUWA_DEFINE(Family == EWuWaFamily::Face, "WUWA_IS_FACE");
+		WUWA_DEFINE(Family == EWuWaFamily::Eye, "WUWA_IS_EYE");
+		WUWA_DEFINE(Family == EWuWaFamily::Effect, "WUWA_IS_EFFECT");
+		WUWA_DEFINE(Family == EWuWaFamily::Outline, "WUWA_IS_OUTLINE");
+		WUWA_DEFINE(Family == EWuWaFamily::Stencil, "WUWA_IS_STENCIL");
+		WUWA_DEFINE(bMasked, "WUWA_MASKED");
+		WUWA_DEFINE(bTranslucent, "WUWA_TRANSLUCENT");
+		WUWA_DEFINE(Spec->bTwoSided, "WUWA_TWO_SIDED");
+		WUWA_DEFINE(bRamp, "WUWA_USE_RAMP_COLOR");
+		WUWA_DEFINE(bMatcap, "WUWA_USE_MATCAP");
+		WUWA_DEFINE(bTypeMask, "WUWA_USE_TYPEMASK");
+		WUWA_DEFINE(HasEmissive, "WUWA_HAS_EMISSIVE");
+#undef WUWA_DEFINE
+		if (!GL_TryMakeShader(shader, WuWa_ush, defines, "WuWa"))
+		{
+			Spec->ShaderFailed = true;
+			appPrintf("WARNING: WuWa shader failed for %s, falling back to legacy shader\n", *Spec->Name);
+			return false;
+		}
+	}
+
+	shader.Use();
+	shader.SetUniform("lightingMode", GLightingMode);
+	shader.SetUniform("lightIntensity", GLightIntensity);
+	shader.SetUniform("hdriKeyDir", GetHDRIKeyDirection());
+	shader.SetUniform("wuwaLightDir", GetHDRIKeyDirection());
+
+	if (GWuWaTimeBase == 0) GWuWaTimeBase = appMilliseconds();
+	float Time = (float)(unsigned)(appMilliseconds() - GWuWaTimeBase) * 0.001f;
+	shader.SetUniform("wuwaTime", Time);
+
+	int Unit;
+#define WUWA_SET_SAMPLER(role, name) if ((Unit = Plan.Unit[(int)ESPTextureRole::role]) >= 0) shader.SetUniform(name, Unit)
+	WUWA_SET_SAMPLER(BaseMap, "wuwaBaseTex");
+	WUWA_SET_SAMPLER(NormalMap, "wuwaNormalTex");
+	WUWA_SET_SAMPLER(Ramp, "wuwaRampTex");
+	WUWA_SET_SAMPLER(RegionId, "wuwaRegionIdTex");
+	WUWA_SET_SAMPLER(TypeMask, "wuwaTypeMaskTex");
+	WUWA_SET_SAMPLER(SignalMask, "wuwaSignalTex");
+	WUWA_SET_SAMPLER(HairUv, "wuwaHairUvTex");
+	WUWA_SET_SAMPLER(EyeEm, "wuwaEyeEmTex");
+	WUWA_SET_SAMPLER(EyeHighlight, "wuwaEyeHiTex");
+	WUWA_SET_SAMPLER(Matcap, "wuwaMatcapTex");
+	WUWA_SET_SAMPLER(SecondMap, "wuwaSecondTex");
+	WUWA_SET_SAMPLER(NoiseMask, "wuwaNoiseTex");
+	WUWA_SET_SAMPLER(FxMap, "wuwaFxTex");
+	WUWA_SET_SAMPLER(DetailMap, "wuwaDetailTex");
+	WUWA_SET_SAMPLER(DissolveMap, "wuwaDissolveTex");
+#undef WUWA_SET_SAMPLER
+
+	float Clip = Spec->OpacityMaskClipValue;
+	if (Clip < 0.0f) Clip = 0.0f;
+	if (Clip > 1.0f) Clip = 1.0f;
+	shader.SetUniform("wuwaClip", Clip);
+
+	float Opacity;
+	if (!Spec->GetScalar("OpacityIntensity", Opacity))
+		Opacity = SPGetScalar(Spec, "OpacityStrength", 1.0f);
+	shader.SetUniform("wuwaOpacity", Opacity);
+
+	shader.SetUniform("wuwaPbrRate", SPGetScalar(Spec, "PBRRateIntensity", 1.0f));
+	shader.SetUniform("wuwaSpecularColor", SPVec4(SPGetVector(Spec, "PBRSpecularColor", 1.0f, 1.0f, 1.0f, 1.0f)));
+
+	float Metallic = 0.0f;
+	float Roughness = 0.55f;
+	float AO = 1.0f;
+	Spec->GetScalar("Metallic", Metallic);
+	Spec->GetScalar("Roughness", Roughness);
+	if (!Spec->GetScalar("Ambient Occlusion", AO)) Spec->GetScalar("AO", AO);
+	float Specular = SPGetScalar(Spec, "Specular", 0.2f);
+	shader.SetUniform("wuwaPbrFallback", SPVec4(Metallic, Roughness, AO, Specular * 5.0f));
+
+	shader.SetUniform("wuwaRampInt", SPGetScalar(Spec, "RampInt", 0.3f));
+	shader.SetUniform("wuwaRampIndex", SPGetScalar(Spec, "RampIndex", 0.0f));
+	float RampIds[4] = { -999.0f, -999.0f, -999.0f, -999.0f };
+	float RampId4 = -999.0f;
+	for (int i = 0; i < 5; i++)
+	{
+		char Name[32];
+		appSprintf(ARRAY_ARG(Name), "%d_RampID", i);
+		float Value;
+		if (Spec->GetScalar(Name, Value))
+		{
+			if (i < 4) RampIds[i] = Value;
+			else RampId4 = Value;
+		}
+	}
+	shader.SetUniform("wuwaRampIds", SPVec4(RampIds[0], RampIds[1], RampIds[2], RampIds[3]));
+	shader.SetUniform("wuwaRampId4", RampId4);
+
+	shader.SetUniform("wuwaMatcapColor", SPVec4(SPGetVector(Spec, "MatcapColor", 1.0f, 1.0f, 1.0f, 1.0f)));
+	shader.SetUniform("wuwaMatcapParams", SPVec4(
+		SPGetScalar(Spec, "NonMetallicMatCapInt", 0.0f),
+		SPGetScalar(Spec, "MetalMatCapInt", 0.0f), 0.0f, 0.0f));
+
+	shader.SetUniform("wuwaBaseColorTint", SPVec4(SPGetVector(Spec, "BaseColorTint", 1.0f, 1.0f, 1.0f, 1.0f)));
+	FLinearColor BaseFallback;
+	if (!Spec->GetVector("BaseColorTint", BaseFallback))
+	{
+		if (!Spec->GetVector("BaseColor", BaseFallback))
+			BaseFallback.Set(0.8f, 0.8f, 0.8f, 1.0f);
+	}
+	shader.SetUniform("wuwaBaseFallback", SPVec4(BaseFallback));
+
+	shader.SetUniform("wuwaShadowWidth", SPGetScalar(Spec, "ShadowWidth", 0.5f));
+	shader.SetUniform("wuwaShadowProcess", SPGetScalar(Spec, "ShadowProcess", 0.5f));
+	shader.SetUniform("wuwaEmissiveColor", SPVec4(Emissive));
+
+	// Scaffolding for secondary features (hair, face, eye, effects).
+	shader.SetUniform("wuwaSdfSmoothness", SPGetScalar(Spec, "SDFSmoothness", 0.001f));
+	shader.SetUniform("wuwaSdfColor", SPVec4(SPGetVector(Spec, "SDFColor", 0.0f, 0.0f, 0.0f, 1.0f)));
+	shader.SetUniform("wuwaExtraShadowColor", SPVec4(SPGetVector(Spec, "ExtraShadowColor", 0.4f, 0.4f, 0.4f, 1.0f)));
+	FLinearColor EmissionColor;
+	EmissionColor.Set(0.0f, 0.0f, 0.0f, 0.0f);
+	if (Spec->GetVector("EmissionColor", EmissionColor)) EmissionColor.A = 1.0f;
+	shader.SetUniform("wuwaEmissionColor", SPVec4(EmissionColor));
+	shader.SetUniform("wuwaLightEmissive", SPGetScalar(Spec, "LightEmissiveInt", 1.0f));
+	shader.SetUniform("wuwaEmissiveStrength", SPGetScalar(Spec, "EmissiveStrength", 1.0f));
+	shader.SetUniform("wuwaTimeScale", SPVec4(
+		SPGetScalar(Spec, "timeScaleR", 0.0f),
+		SPGetScalar(Spec, "timeScaleG", 0.0f), 0.0f, 0.0f));
+	float HairGradient;
+	if (!Spec->GetScalar("UseHairColorGradient", HairGradient))
+		HairGradient = WuWaGetSwitch(Spec, "UseHairColorGradient", false) ? 1.0f : 0.0f;
+	shader.SetUniform("wuwaHairGradient", HairGradient);
+
+	return true;
+
+	unguard;
+}
+
 void GL_NormalmapShader(CShader &shader, CMaterialParams &Params)
 {
 	guard(GL_NormalmapShader);
 
-	if (Params.SP && GL_SilverPalaceShader(shader, Params)) return;
+	if (Params.SP)
+	{
+		if (Params.SP->MasterKind == ESPMasterKind::Wuwa)
+		{
+			if (GL_WuWaShader(shader, Params)) return;
+			Params.SP->ShaderFailed = true;
+		}
+		else if (GL_SilverPalaceShader(shader, Params)) return;
+	}
 
 	const char *subst[10];
 	char  defines[512];

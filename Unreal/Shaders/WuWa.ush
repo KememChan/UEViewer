@@ -1,0 +1,361 @@
+/******************************************************************************
+ * Wuthering Waves character/object material shader (GLSL 1.20)
+ * Reconstructs the WuWa material feature set from the resolved material
+ * specification (roles, scalars, vectors, switches and family).
+ *****************************************************************************/
+
+varying vec4 diffuse, ambient, specular;
+varying vec3 tangentLightDir;
+varying mat3 tbn;
+varying vec3 eyeVertexPos;
+varying vec3 objectViewDir;
+varying mat3 tangentToWorld;
+
+attribute vec4 normal;
+attribute vec3 tangent;
+
+#if WUWA_HAS_BASE
+uniform sampler2D wuwaBaseTex;
+#endif
+#if WUWA_HAS_NORMAL
+uniform sampler2D wuwaNormalTex;
+#endif
+#if WUWA_HAS_RAMP
+uniform sampler2D wuwaRampTex;
+#endif
+#if WUWA_HAS_REGION
+uniform sampler2D wuwaRegionIdTex;
+#endif
+#if WUWA_HAS_TYPEMASK
+uniform sampler2D wuwaTypeMaskTex;
+#endif
+#if WUWA_HAS_SIGNAL
+uniform sampler2D wuwaSignalTex;
+#endif
+#if WUWA_HAS_HAIRUV
+uniform sampler2D wuwaHairUvTex;
+#endif
+#if WUWA_HAS_EYEEM
+uniform sampler2D wuwaEyeEmTex;
+#endif
+#if WUWA_HAS_EYEHI
+uniform sampler2D wuwaEyeHiTex;
+#endif
+#if WUWA_HAS_MATCAP
+uniform sampler2D wuwaMatcapTex;
+#endif
+#if WUWA_HAS_SECOND
+uniform sampler2D wuwaSecondTex;
+#endif
+#if WUWA_HAS_NOISE
+uniform sampler2D wuwaNoiseTex;
+#endif
+#if WUWA_HAS_FX
+uniform sampler2D wuwaFxTex;
+#endif
+#if WUWA_HAS_DETAIL
+uniform sampler2D wuwaDetailTex;
+#endif
+#if WUWA_HAS_DISSOLVE
+uniform sampler2D wuwaDissolveTex;
+#endif
+
+uniform int lightingMode;
+uniform float lightIntensity;
+uniform float wuwaTime;
+uniform float wuwaClip;
+uniform float wuwaOpacity;
+uniform vec3 hdriKeyDir;
+uniform vec3 wuwaLightDir;
+uniform vec4 wuwaPbrFallback;
+uniform float wuwaPbrRate;
+uniform vec4 wuwaSpecularColor;
+uniform float wuwaRampInt;
+uniform float wuwaRampIndex;
+uniform vec4 wuwaRampIds;
+uniform float wuwaRampId4;
+uniform vec4 wuwaMatcapColor;
+uniform vec4 wuwaMatcapParams;
+uniform vec4 wuwaBaseColorTint;
+uniform vec4 wuwaBaseFallback;
+uniform float wuwaShadowWidth;
+uniform float wuwaShadowProcess;
+uniform vec4 wuwaEmissiveColor;
+// Scaffolding uniforms for secondary family features.
+uniform float wuwaSdfSmoothness;
+uniform vec4 wuwaSdfColor;
+uniform vec4 wuwaExtraShadowColor;
+uniform vec4 wuwaEmissionColor;
+uniform float wuwaLightEmissive;
+uniform float wuwaEmissiveStrength;
+uniform vec4 wuwaTimeScale;
+uniform float wuwaHairGradient;
+
+// Procedural studio/outdoor HDRI environment shared with SilverPalace.ush.
+vec3 hdriKeyDirection()
+{
+	return normalize(hdriKeyDir);
+}
+
+vec3 hdriFillDirection()
+{
+	vec3 keyDir = hdriKeyDirection();
+	float yaw = atan(keyDir.y, keyDir.x) + 2.44346095; // +140 deg
+	float pitch = -0.43633231; // -25 deg
+	return vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+}
+
+vec3 hdriRimDirection()
+{
+	vec3 keyDir = hdriKeyDirection();
+	float yaw = atan(keyDir.y, keyDir.x) + 3.14159265; // +180 deg
+	float pitch = 0.78539816; // +45 deg
+	return vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+}
+
+vec3 hdriIrradiance(vec3 normalDir)
+{
+	vec3 keyDir = hdriKeyDirection();
+	vec3 fillDir = hdriFillDirection();
+	vec3 rimDir = hdriRimDirection();
+	float sunMode = (lightingMode == 2) ? 1.0 : 0.0;
+	float up = clamp(normalDir.z, -1.0, 1.0);
+	vec3 zenith = mix(vec3(0.34, 0.40, 0.52), vec3(0.28, 0.40, 0.60), sunMode);
+	vec3 horizon = mix(vec3(0.44, 0.49, 0.60), vec3(0.52, 0.58, 0.68), sunMode);
+	vec3 ground = mix(vec3(0.16, 0.165, 0.19), vec3(0.16, 0.15, 0.13), sunMode);
+	vec3 col = mix(ground, mix(horizon, zenith, smoothstep(0.0, 1.0, up)), smoothstep(-0.35, 0.45, up));
+	float keyWrap = max(dot(normalDir, keyDir) * 0.6 + 0.4, 0.0);
+	float fillWrap = max(dot(normalDir, fillDir) * 0.6 + 0.4, 0.0);
+	float rimWrap = max(dot(normalDir, rimDir) * 0.6 + 0.4, 0.0);
+	vec3 keyTint = mix(vec3(1.0, 0.95, 0.88), vec3(1.0, 0.86, 0.68), sunMode);
+	vec3 fillTint = mix(vec3(0.72, 0.80, 0.95), vec3(0.68, 0.78, 0.95), sunMode);
+	vec3 rimTint = mix(vec3(0.80, 0.88, 1.0), vec3(0.95, 0.84, 0.68), sunMode);
+	col += keyTint * (0.09 + 0.16 * keyWrap * keyWrap) * mix(1.0, 1.25, sunMode);
+	col += fillTint * (0.05 + 0.06 * fillWrap * fillWrap);
+	col += rimTint * (0.04 + 0.06 * rimWrap * rimWrap * rimWrap);
+	return col * max(lightIntensity, 0.0) * 1.22;
+}
+
+vec3 hdriRadiance(vec3 reflectDir, float roughness)
+{
+	vec3 dir = normalize(reflectDir);
+	vec3 keyDir = hdriKeyDirection();
+	vec3 fillDir = hdriFillDirection();
+	vec3 rimDir = hdriRimDirection();
+	float sunMode = (lightingMode == 2) ? 1.0 : 0.0;
+	float rough = clamp(roughness, 0.04, 1.0);
+	float up = clamp(dir.z, -1.0, 1.0);
+	vec3 zenith = mix(vec3(0.035, 0.045, 0.06), vec3(0.05, 0.12, 0.26), sunMode);
+	vec3 horizon = mix(vec3(0.09, 0.10, 0.125), vec3(0.22, 0.28, 0.38), sunMode);
+	vec3 ground = mix(vec3(0.02, 0.022, 0.028), vec3(0.03, 0.028, 0.025), sunMode);
+	vec3 env = mix(ground, mix(horizon, zenith, smoothstep(0.0, 1.0, up)), smoothstep(-0.08, 0.65, up));
+	env += horizon * exp(-abs(up) * 6.0) * mix(0.20, 0.25, sunMode);
+	float kd = max(dot(dir, keyDir), 0.0);
+	float fd = max(dot(dir, fillDir), 0.0);
+	float rd = max(dot(dir, rimDir), 0.0);
+	float keyEdge0 = mix(mix(0.92, 0.45, rough), mix(0.94, 0.60, rough), sunMode);
+	float keyEdge1 = mix(mix(0.99, 0.75, rough), mix(0.997, 0.86, rough), sunMode);
+	float keyBox = smoothstep(keyEdge0, keyEdge1, kd);
+	float keyGlint = pow(kd, mix(180.0, 12.0, rough));
+	float fillEdge0 = mix(0.82, 0.25, rough);
+	float fillEdge1 = mix(0.97, 0.65, rough);
+	float fillBox = smoothstep(fillEdge0, fillEdge1, fd);
+	float rimEdge0 = mix(0.86, 0.35, rough);
+	float rimEdge1 = mix(0.985, 0.72, rough);
+	float rimBox = smoothstep(rimEdge0, rimEdge1, rd);
+	vec3 keyColor = mix(vec3(1.0, 0.94, 0.84), vec3(1.0, 0.83, 0.60), sunMode);
+	vec3 fillColor = mix(vec3(0.62, 0.74, 0.92), vec3(0.58, 0.72, 0.94), sunMode);
+	vec3 rimColor = mix(vec3(0.72, 0.82, 0.95), vec3(0.95, 0.83, 0.66), sunMode);
+	float energy = pow(1.0 - rough, 1.35);
+	float keyPeak = mix(6.0, 9.0, sunMode) * energy;
+	float fillPeak = mix(0.55, 0.25, sunMode) * pow(1.0 - rough, 1.1);
+	float rimPeak = mix(1.2, 0.6, sunMode) * pow(1.0 - rough, 1.1);
+	env += keyColor * keyBox * keyPeak;
+	env += keyColor * keyGlint * keyPeak * 0.28;
+	env += fillColor * fillBox * fillPeak;
+	env += rimColor * rimBox * rimPeak;
+	env += mix(vec3(0.55, 0.66, 0.85), vec3(0.45, 0.62, 0.90), sunMode) * pow(max(dir.z, 0.0), 6.0) * mix(0.20, 0.12, sunMode);
+	return env * max(lightIntensity, 0.0);
+}
+
+void VertexShaderMain()
+{
+	diffuse = gl_Color * gl_LightSource[0].diffuse;
+	ambient = gl_Color * (gl_LightSource[0].ambient + gl_LightSource[1].ambient + gl_LightSource[2].ambient + gl_LightModel.ambient);
+	specular = gl_FrontMaterial.specular * gl_LightSource[0].specular;
+	gl_TexCoord[0] = gl_MultiTexCoord0;
+	gl_Position = ftransform();
+	vec3 n = normalize(normal.xyz);
+	vec3 t = normalize(tangent);
+	vec3 b = cross(n, t) * normal.w;
+	tbn = transpose(mat3(gl_ModelViewMatrix) * mat3(t, b, n));
+	eyeVertexPos = (gl_ModelViewMatrix * gl_Vertex).xyz;
+	vec3 eyeLightPos = (gl_LightSource[0].position.w == 0.0) ? gl_LightSource[0].position.xyz : (gl_LightSource[0].position.xyz - eyeVertexPos);
+	tangentLightDir = normalize(tbn * eyeLightPos);
+	tangentToWorld = mat3(t, b, n);
+	vec3 cameraObject = (gl_ModelViewMatrixInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	objectViewDir = normalize(cameraObject - gl_Vertex.xyz);
+}
+
+void PixelShaderMain()
+{
+	vec2 uv = gl_TexCoord[0].st;
+
+#if WUWA_IS_STENCIL
+	gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+	discard;
+#endif
+
+#if WUWA_HAS_BASE
+	vec4 baseSample = texture2D(wuwaBaseTex, uv);
+	vec3 baseColor = baseSample.rgb;
+	float baseAlpha = baseSample.a;
+#else
+	vec3 baseColor = wuwaBaseFallback.rgb;
+	float baseAlpha = 1.0;
+#endif
+	float alpha = clamp(baseAlpha * wuwaOpacity, 0.0, 1.0);
+#if WUWA_MASKED
+	if (alpha < wuwaClip) discard;
+	alpha = 1.0;
+#endif
+#if WUWA_TRANSLUCENT
+	float outAlpha = alpha;
+#else
+	float outAlpha = 1.0;
+#endif
+
+#if WUWA_IS_OUTLINE
+	// Flat outline: base texture or near-black, no PBR/ramp/emission.
+#if WUWA_HAS_BASE
+	gl_FragColor = vec4(baseColor * lightIntensity, outAlpha);
+#else
+	gl_FragColor = vec4(vec3(0.02, 0.02, 0.02) * lightIntensity, outAlpha);
+#endif
+	return;
+#endif
+
+	if (lightingMode == 0)
+	{
+		gl_FragColor = vec4(baseColor * lightIntensity, outAlpha);
+		return;
+	}
+
+	vec3 normal = vec3(0.0, 0.0, 1.0);
+	float metallic = clamp(wuwaPbrFallback.x, 0.0, 1.0);
+	float roughness = clamp(wuwaPbrFallback.y, 0.05, 1.0);
+	float ao = clamp(wuwaPbrFallback.z, 0.0, 1.0);
+	float specScale = clamp(wuwaPbrFallback.w, 0.1, 2.0);
+#if WUWA_HAS_NORMAL
+	vec4 nr = texture2D(wuwaNormalTex, uv);
+	float nx = nr.r * 2.0 - 1.0;
+	float ny = 1.0 - nr.g * 2.0;
+	normal = vec3(nx, ny, sqrt(max(1.0 - nx * nx - ny * ny, 0.0001)));
+#if WUWA_HAS_PBR
+	metallic = clamp(nr.b * wuwaPbrRate, 0.0, 1.0);
+	roughness = clamp(nr.a, 0.05, 1.0);
+#endif
+#endif
+#if WUWA_TWO_SIDED
+	if (!gl_FrontFacing) normal = -normal;
+#endif
+	normal = normalize(normal);
+
+	vec3 nLightDir = normalize(tangentLightDir);
+	vec3 nEye = normalize(tbn * -eyeVertexPos);
+	vec3 fillDirEye = (gl_LightSource[1].position.w == 0.0) ? gl_LightSource[1].position.xyz : (gl_LightSource[1].position.xyz - eyeVertexPos);
+	vec3 nFillDir = normalize(tbn * fillDirEye);
+	vec3 rimDirEye = (gl_LightSource[2].position.w == 0.0) ? gl_LightSource[2].position.xyz : (gl_LightSource[2].position.xyz - eyeVertexPos);
+	vec3 nRimDir = normalize(tbn * rimDirEye);
+	vec3 worldNormal = normalize(tangentToWorld * normal);
+	vec3 worldViewDir = normalize(objectViewDir);
+	float worldNdotL = dot(worldNormal, normalize(wuwaLightDir));
+	float uLit = clamp(worldNdotL * 0.5 + 0.5, 0.0, 1.0);
+
+#if WUWA_HAS_RAMP
+#if WUWA_USE_RAMP_COLOR
+	float region = 0.0;
+#if WUWA_HAS_REGION
+	vec3 rgid = texture2D(wuwaRegionIdTex, uv).rgb;
+	region = clamp(floor(rgid.r * 255.0 / 16.0 + 0.5), 0.0, 4.0);
+#endif
+	float rampRow = wuwaRampIndex;
+	if (wuwaRampIds.x > -999.0 && abs(region - 0.0) < 0.5) rampRow = wuwaRampIds.x;
+	if (wuwaRampIds.y > -999.0 && abs(region - 1.0) < 0.5) rampRow = wuwaRampIds.y;
+	if (wuwaRampIds.z > -999.0 && abs(region - 2.0) < 0.5) rampRow = wuwaRampIds.z;
+	if (wuwaRampIds.w > -999.0 && abs(region - 3.0) < 0.5) rampRow = wuwaRampIds.w;
+	if (wuwaRampId4 > -999.0 && abs(region - 4.0) < 0.5) rampRow = wuwaRampId4;
+	rampRow = clamp(rampRow, 0.0, 4.0);
+	float rampV = 1.0 - (rampRow + 0.5) / 5.0;
+	vec3 rampRgb = texture2D(wuwaRampTex, vec2(uLit, rampV)).rgb;
+	float rampAmount = clamp(wuwaRampInt * 0.75, 0.0, 1.0);
+#if WUWA_USE_TYPEMASK
+#if WUWA_HAS_TYPEMASK
+	rampAmount = clamp(rampAmount * texture2D(wuwaTypeMaskTex, uv).r, 0.0, 1.0);
+#endif
+#endif
+	baseColor *= mix(vec3(1.0), rampRgb * 2.0, rampAmount);
+#endif
+#endif
+
+#if WUWA_HAS_MATCAP
+#if WUWA_USE_MATCAP
+	vec3 eyeN = normalize(transpose(tbn) * normal);
+	vec2 matcapUV = clamp(eyeN.xy * 0.5 + 0.5, 0.0, 1.0);
+	vec3 matcapRgb = texture2D(wuwaMatcapTex, matcapUV).rgb * wuwaMatcapColor.rgb;
+	float matcapRaw = (wuwaMatcapParams.x != 0.0) ? wuwaMatcapParams.x : wuwaMatcapParams.y;
+	float matcapAmount = clamp(matcapRaw / 5.0, 0.0, 1.0) * 0.35;
+	baseColor = mix(baseColor, mix(baseColor, matcapRgb, matcapAmount), matcapAmount);
+#endif
+#endif
+
+#if WUWA_IS_HAIR
+	// Secondary hair features (HM/HN flow highlight and gradient) are added in Task 9.
+#endif
+#if WUWA_IS_FACE
+	// Secondary face SDF shadow features are added in Task 9.
+#endif
+
+	vec3 keyColor = diffuse.rgb;
+	vec3 fillColor = gl_Color.rgb * gl_LightSource[1].diffuse.rgb;
+	vec3 rimColor = gl_Color.rgb * gl_LightSource[2].diffuse.rgb;
+	float NdotL = max(dot(normal, nLightDir), 0.0);
+	float NdotLFill = max(dot(normal, nFillDir), 0.0);
+	float NdotLRim = max(dot(normal, nRimDir), 0.0);
+	float NdotV = max(dot(normal, nEye), 0.001);
+	vec3 halfVec = normalize(nLightDir + nEye);
+	float NdotH = max(dot(normal, halfVec), 0.0);
+	float VdotH = max(dot(nEye, halfVec), 0.0);
+
+	float a = max(roughness * roughness, 0.002);
+	float a2 = a * a;
+	float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+	float D = a2 / max(3.14159265 * denom * denom, 0.0001);
+	float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+	float G = (NdotL / max(NdotL * (1.0 - k) + k, 0.0001)) * (NdotV / max(NdotV * (1.0 - k) + k, 0.0001));
+	vec3 F0 = mix(vec3(0.04 * specScale), baseColor, metallic);
+	vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
+	vec3 specBRDF = D * G * F / max(4.0 * NdotL * NdotV, 0.001);
+	vec3 diffuseColor = baseColor * (1.0 - metallic);
+	vec3 iblAmbient = hdriIrradiance(worldNormal);
+
+	vec3 ambientLight = iblAmbient * ao;
+	vec3 diffuseLight = ambientLight + keyColor * NdotL + fillColor * NdotLFill * 0.55 + rimColor * NdotLRim * 0.45;
+	vec3 color = diffuseColor * mix(diffuseLight, diffuseLight * ao, 0.35);
+	color += specBRDF * wuwaSpecularColor.rgb * keyColor * NdotL * 1.25;
+	vec3 halfFill = normalize(nFillDir + nEye);
+	float NdotHFill = max(dot(normal, halfFill), 0.0);
+	color += F * pow(NdotHFill, mix(8.0, 96.0, 1.0 - roughness)) * fillColor * 0.35;
+	vec3 worldReflection = reflect(-worldViewDir, worldNormal);
+	vec3 hdriSpecular = hdriRadiance(worldReflection, roughness);
+	float worldNdotV = clamp(dot(worldNormal, worldViewDir), 0.0, 1.0);
+	vec3 envF0 = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - worldNdotV, 5.0);
+	float envSpecLevel = mix(0.15, 1.0, metallic) * pow(1.0 - roughness * 0.82, 2.0);
+	color += hdriSpecular * envF0 * envSpecLevel * mix(1.0, ao, 0.35);
+
+#if WUWA_HAS_EMISSIVE && !WUWA_IS_OUTLINE && !WUWA_IS_STENCIL && !WUWA_IS_EYE && !WUWA_IS_EFFECT
+	color += wuwaEmissiveColor.rgb;
+#endif
+
+	gl_FragColor = vec4(color, outAlpha);
+}
