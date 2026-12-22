@@ -1303,3 +1303,251 @@ def update_wuwa_material_tuning(material, options):
             except Exception:
                 pass
     return True
+
+
+# ---------------------------------------------------------------------------
+# WuWa inverted-hull outline shell
+# ---------------------------------------------------------------------------
+
+_WUWA_OUTLINE_SUFFIX = "_WUWA_Outline"
+_WUWA_OUTLINE_MATERIAL_NAME = "UEViewer_WuWa_Outline"
+_WUWA_OUTLINE_COLOR = (0.02, 0.02, 0.02, 1.0)
+_WUWA_OUTLINE_THICKNESS = 0.0015
+
+
+def _get_or_create_wuwa_outline_material():
+    """Return the shared flat dark emission material used by outline shells."""
+    materials = getattr(getattr(bpy, "data", None), "materials", None)
+    if materials is None:
+        return None
+    material = materials.get(_WUWA_OUTLINE_MATERIAL_NAME)
+    if material is None:
+        material = materials.new(_WUWA_OUTLINE_MATERIAL_NAME)
+    try:
+        material.use_nodes = True
+    except Exception:
+        pass
+    nt = getattr(material, "node_tree", None)
+    if nt is not None:
+        nt.nodes.clear()
+        output_node = spn._new_node(
+            nt, "ShaderNodeOutputMaterial", name="WUWA_OutlineOutput", loc=(240, 0),
+        )
+        emission = spn._new_node(
+            nt, "ShaderNodeEmission", name="WUWA_OutlineEmission", loc=(-40, 0),
+        )
+        color_socket = None
+        try:
+            color_socket = emission.inputs["Color"]
+        except Exception:
+            try:
+                color_socket = emission.inputs[0]
+            except Exception:
+                color_socket = None
+        if color_socket is not None:
+            try:
+                color_socket.default_value = _WUWA_OUTLINE_COLOR
+            except Exception:
+                pass
+        strength_socket = None
+        try:
+            strength_socket = emission.inputs["Strength"]
+        except Exception:
+            try:
+                strength_socket = emission.inputs[1]
+            except Exception:
+                strength_socket = None
+        if strength_socket is not None:
+            try:
+                strength_socket.default_value = 1.0
+            except Exception:
+                pass
+        surface_socket = None
+        try:
+            surface_socket = output_node.inputs["Surface"]
+        except Exception:
+            try:
+                surface_socket = output_node.inputs[0]
+            except Exception:
+                surface_socket = None
+        if surface_socket is not None:
+            try:
+                nt.links.new(emission.outputs[0], surface_socket)
+            except Exception:
+                pass
+    for attr, value in (
+        ("use_backface_culling", True),
+        ("blend_method", "OPAQUE"),
+        ("shadow_method", "OPAQUE"),
+        ("surface_render_method", "DITHERED"),
+    ):
+        if hasattr(material, attr):
+            try:
+                setattr(material, attr, value)
+            except Exception:
+                pass
+    try:
+        material["ueviewer_wuwa_outline_shell"] = 1
+        material["ueviewer_wuwa_family"] = sp.WUWA_FAMILY_OUTLINE
+    except Exception:
+        pass
+    return material
+
+
+def _copy_wuwa_outline_parent_and_transform(source, outline_obj):
+    """Copy parent relation and world transform from the source mesh object."""
+    try:
+        outline_obj.parent = source.parent
+    except Exception:
+        pass
+    for attr in ("parent_type", "parent_bone"):
+        if hasattr(source, attr) and hasattr(outline_obj, attr):
+            try:
+                setattr(outline_obj, attr, getattr(source, attr))
+            except Exception:
+                pass
+    try:
+        outline_obj.matrix_parent_inverse = source.matrix_parent_inverse.copy()
+    except Exception:
+        pass
+    try:
+        outline_obj.matrix_world = source.matrix_world.copy()
+    except Exception:
+        pass
+
+
+def _sync_wuwa_outline_modifiers(outline_obj, source):
+    """Copy source armature modifiers and add the inverted-hull solidify."""
+    try:
+        outline_obj.modifiers.clear()
+    except Exception:
+        try:
+            while len(outline_obj.modifiers):
+                outline_obj.modifiers.remove(outline_obj.modifiers[0])
+        except Exception:
+            pass
+    for mod in list(getattr(source, "modifiers", []) or []):
+        if getattr(mod, "type", None) != "ARMATURE":
+            continue
+        try:
+            copied = outline_obj.modifiers.new(name=getattr(mod, "name", "Armature"), type="ARMATURE")
+        except Exception:
+            continue
+        for attr in (
+            "object",
+            "use_vertex_groups",
+            "use_bone_envelopes",
+            "use_deform_preserve_volume",
+            "vertex_group",
+            "invert_vertex_group",
+            "use_multi_modifier",
+        ):
+            if hasattr(mod, attr) and hasattr(copied, attr):
+                try:
+                    setattr(copied, attr, getattr(mod, attr))
+                except Exception:
+                    pass
+    try:
+        solidify = outline_obj.modifiers.new(name="WUWA_Outline", type="SOLIDIFY")
+    except Exception:
+        return None
+    for attr, value in (
+        ("thickness", _WUWA_OUTLINE_THICKNESS),
+        ("offset", 1.0),
+        ("use_rim", False),
+        ("use_flip_normals", True),
+        ("material_offset", 0),
+    ):
+        try:
+            setattr(solidify, attr, value)
+        except Exception:
+            pass
+    return solidify
+
+
+def ensure_wuwa_outline_shell(obj, options):
+    """Create or reuse the inverted-hull outline duplicate for a character mesh.
+
+    Returns the outline object, or None when skipped or unsupported.
+    """
+    if obj is None:
+        return None
+    try:
+        if obj.get("ueviewer_wuwa_outline_skip"):
+            return None
+    except Exception:
+        pass
+    if getattr(obj, "type", None) != "MESH":
+        return None
+    data = getattr(bpy, "data", None)
+    objects = getattr(data, "objects", None)
+    if objects is None:
+        return None
+    source_name = getattr(obj, "name", None)
+    if not source_name:
+        return None
+    outline_name = source_name + _WUWA_OUTLINE_SUFFIX
+    outline_obj = objects.get(outline_name)
+    if outline_obj is None:
+        try:
+            outline_obj = obj.copy()
+        except Exception:
+            return None
+        try:
+            outline_obj.name = outline_name
+        except Exception:
+            pass
+        try:
+            if getattr(outline_obj, "data", None) is not None:
+                outline_obj.data = outline_obj.data.copy()
+        except Exception:
+            pass
+        try:
+            outline_obj["ueviewer_wuwa_outline"] = 1
+            outline_obj["ueviewer_wuwa_outline_source"] = source_name
+            outline_obj["ueviewer_wuwa_outline_skip"] = True
+        except Exception:
+            pass
+
+    material = _get_or_create_wuwa_outline_material()
+    mesh = getattr(outline_obj, "data", None)
+    if material is not None and mesh is not None:
+        try:
+            mesh.materials.clear()
+            mesh.materials.append(material)
+        except Exception:
+            pass
+        try:
+            for poly in mesh.polygons:
+                poly.material_index = 0
+        except Exception:
+            pass
+        try:
+            for slot in outline_obj.material_slots:
+                if getattr(slot, "link", "DATA") != "DATA":
+                    slot.link = "DATA"
+                if slot.material is not material:
+                    slot.material = material
+        except Exception:
+            pass
+
+    source_collections = list(getattr(obj, "users_collection", []) or [])
+    try:
+        for coll in list(getattr(outline_obj, "users_collection", []) or []):
+            if coll not in source_collections:
+                try:
+                    coll.objects.unlink(outline_obj)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    for coll in source_collections:
+        try:
+            if outline_obj.name not in coll.objects:
+                coll.objects.link(outline_obj)
+        except Exception:
+            pass
+
+    _copy_wuwa_outline_parent_and_transform(obj, outline_obj)
+    _sync_wuwa_outline_modifiers(outline_obj, obj)
+    return outline_obj

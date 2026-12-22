@@ -900,10 +900,27 @@ def setup_material_for_object(obj, search_dirs, options):
         return 0
 
     count = 0
+    has_wuwa_character_family = False
     for slot in obj.material_slots:
         mat = slot.material
         if mat and setup_material(mat, search_dirs, options):
             count += 1
+        if mat:
+            try:
+                family = mat.get("ueviewer_wuwa_family", None)
+            except Exception:
+                family = None
+            if family in ("body", "hair", "face"):
+                has_wuwa_character_family = True
+    if has_wuwa_character_family and bool(getattr(options, "enable_wuwa_outline", True)):
+        try:
+            try:
+                from . import wuwa_material_nodes
+            except ImportError:
+                import wuwa_material_nodes
+            wuwa_material_nodes.ensure_wuwa_outline_shell(obj, options)
+        except Exception as exc:
+            print(f"[UEViewer] WuWa outline shell failed for {getattr(obj, 'name', '?')}: {exc}")
     return count
 
 

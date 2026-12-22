@@ -230,6 +230,12 @@ class UEViewerSceneProperties(bpy.types.PropertyGroup):
         default=False,
         update=update_material_features_live,
     )
+    enable_wuwa_outline: BoolProperty(
+        name="WuWa Outline Shell",
+        description="Create an inverted-hull outline object for WuWa character meshes (body, hair, face) during material setup",
+        default=True,
+        update=update_material_features_live,
+    )
 
 def menu_func_import(self, context):
     self.layout.operator(operators.UEVIEWER_OT_import_silverpalace.bl_idname, text="Silver Palace Model (UEViewer with Materials) (.uemodel, .psk, .pskx)")

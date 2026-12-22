@@ -270,6 +270,7 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
         col.prop(props, "enable_fire_glitter")
         col.prop(props, "enable_matcap")
         col.prop(props, "enable_reactor")
+        col.prop(props, "enable_wuwa_outline")
 
         col.separator()
         row_btn = col.row(align=True)

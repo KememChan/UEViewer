@@ -44,6 +44,16 @@ An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX
 
 ---
 
+## Wuthering Waves Materials
+
+- **Families and roles**: Resolved `.mat` / `.props.txt` exports and `.spmat.json` format v2 sidecars classify WuWa materials into `body`, `hair`, `face`, `eye`, `outline`, `stencil`, `weapon`, `effect` and `generic` families. Roles such as `MainTex`/BaseMap, `Normal_Roughness_Metallic`, `TypeMask`, `RegionIDTex`, `Ramp`, `MatCapTex`, `MaskTex`/SDF, `EM`, `HeightLightMap`, `FxMap`, `DetailMap` and `RNoiseMask` drive the graphs; auxiliary placeholder slots (`Second_RGB`, `R_Noise_A_Mask`, default textures) do not replace the real base map. Stale pre-v2 WuWa sidecars are re-derived from the source `.mat`/`.props.txt`.
+- **Default game-style graph**: Builds a Principled graph with WuWa normal reconstruction (RG normal XY, B metallic, A roughness scaled by `PBRRateIntensity` with roughness clamps), ramp and matcap shading, hair gradient/highlight, face SDF shadow, eye emission/highlight, effect scrolling/emission, stencil transparency and generic parameter/emission fallbacks. Texture roles use sRGB color or linear data as appropriate, masked materials clip diffuse alpha at the material threshold, and toon lighting uses the default viewer light direction (yaw 45°, pitch 35°).
+- **Outline shell option**: **Optional Material Features → WuWa Outline Shell** (default on) creates `<mesh>_WUWA_Outline` for meshes using a `body`, `hair` or `face` material. The duplicate shares the source collections/parent transform/armature modifiers, owns a single flat dark emission material with backface culling, and adds a SOLIDIFY modifier (`thickness=0.0015`, `offset=1.0`, rim off, flipped normals, `material_offset=0`) so only inverted-hull backfaces show. Existing shells are reused; set custom property `ueviewer_wuwa_outline_skip` on a source object to opt out.
+- **Sidecar v2**: `.spmat.json` format v2 stores the resolved family, roles, scalars, vectors and switches; format v1 WuWa sidecars without root defaults/switches are treated as stale and rebuilt from `.mat`/`.props.txt`.
+- **Known limits**: Cooked assets do not expose readable UE5 HLSL, so graphs are reconstructed from parameters, texture roles and mask channels. There is no engine render-pipeline/HLSL parity, and game post-processing, bloom, depth/stencil passes, translucent sorting and screen-space outline/post effects are not reproduced; Blender output is not pixel-identical to the game renderer.
+
+---
+
 ## Installation
 
 ### For Blender 4.2+ (Modern Extensions Platform)
