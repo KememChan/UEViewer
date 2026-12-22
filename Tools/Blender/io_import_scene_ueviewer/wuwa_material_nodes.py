@@ -177,7 +177,10 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
     sep, r_sock, g_sock, b_sock = spn._separate_color(
         nt, normal_tex.outputs["Color"], name="WUWA_PbrSeparate", loc=(-820, -320),
     )
-    a_sock = sep.outputs["Alpha"] if "Alpha" in sep.outputs else sep.outputs["A"]
+    # Blender's ShaderNodeSeparateColor has only R/G/B outputs and its Color
+    # input drops alpha, so roughness alpha must come from the image node.
+    # load_image sets alpha_mode="CHANNEL_PACKED" so this is raw A data.
+    a_sock = normal_tex.outputs["Alpha"]
 
     # DirectX -> OpenGL green inversion. Keep a dedicated node so live tuning
     # can toggle inversion without rebuilding the graph.
@@ -226,7 +229,16 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
 
     rough_sock = material_builder.get_principled_socket(bsdf, ["Roughness"])
     if rough_sock is not None:
-        spn._set_or_link(nt, rough_sock, a_sock)
+        # Shared WuWa formula: roughness = clamp(A, 0.05, 1.0).
+        rough_min = spn._math(
+            nt, "MAXIMUM", a_sock, 0.05,
+            name="WUWA_RoughnessClampMin", loc=(140, -500),
+        )
+        rough_sig = spn._math(
+            nt, "MINIMUM", rough_min, 1.0,
+            name="WUWA_RoughnessClampMax", loc=(300, -500),
+        )
+        spn._set_or_link(nt, rough_sock, rough_sig)
 
 
 def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):

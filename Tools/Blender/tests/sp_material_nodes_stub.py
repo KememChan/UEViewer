@@ -58,6 +58,9 @@ class FakeSockets:
     def __contains__(self, key):
         return self._resolve(key) is not None
 
+# Socket shapes must match real bpy (Builder). For example,
+# ShaderNodeSeparateColor exposes only Red/Green/Blue outputs; its Color input
+# drops alpha, so roughness alpha must come from the image node's Alpha output.
 NODE_SOCKETS = {
     "ShaderNodeOutputMaterial": (["Surface", "Volume", "Displacement"], []),
     "ShaderNodeBsdfPrincipled": (
@@ -72,7 +75,7 @@ NODE_SOCKETS = {
     "ShaderNodeMix": (["Factor", "FactorVec", "A_Float", "B_Float", "A_Vec", "B_Vec", "A_Color", "B_Color"], ["ResultFloat", "ResultVec", "ResultColor"]),
     "ShaderNodeMixRGB": (["Fac", "Color1", "Color2"], ["Color"]),
     "ShaderNodeRGBToBW": (["Color"], ["Val"]),
-    "ShaderNodeSeparateColor": (["Color"], ["Red", "Green", "Blue", "Alpha"]),
+    "ShaderNodeSeparateColor": (["Color"], ["Red", "Green", "Blue"]),
     "ShaderNodeSeparateXYZ": (["Vector"], ["X", "Y", "Z"]),
     "ShaderNodeCombineXYZ": (["X", "Y", "Z"], ["Vector"]),
     "ShaderNodeMapping": (["Vector", "Location", "Rotation", "Scale"], ["Vector"]),
@@ -611,7 +614,7 @@ with tempfile.TemporaryDirectory() as wd:
             "type_mask": "T_FTM", "region_id": "T_RGID",
             "ramp": "T_Ramp", "matcap": "T_MC",
         },
-        "scalars": {},
+        "scalars": {"PBRRateIntensity": 0.5},
         "vectors": {},
         "switches": {},
     }
@@ -654,13 +657,28 @@ with tempfile.TemporaryDirectory() as wd:
     assert base_image.alpha_mode == "CHANNEL_PACKED"
     assert normal_image.alpha_mode == "CHANNEL_PACKED"
     sep_wuwa = wuwa_nodes["WUWA_PbrSeparate"]
+    assert list(sep_wuwa.outputs._keys) == ["Red", "Green", "Blue"], list(sep_wuwa.outputs._keys)
     b_sock = sep_wuwa.outputs["Blue"] if "Blue" in sep_wuwa.outputs else sep_wuwa.outputs["B"]
-    a_sock = sep_wuwa.outputs["Alpha"] if "Alpha" in sep_wuwa.outputs else sep_wuwa.outputs["A"]
+    a_sock = wuwa_nodes["WUWA_Tex_normal"].outputs["Alpha"]
     reconstruct = wuwa_nodes["WUWA_NormalReconstruct"]
     assert not any(link.from_socket is b_sock for link in reconstruct.inputs["Z"].links), \
         "normal B channel must not feed reconstructed Z"
-    assert bsdf_wuwa.inputs["Metallic"].links[0].from_socket is b_sock
-    assert bsdf_wuwa.inputs["Roughness"].links[0].from_socket is a_sock
+    metal_link = bsdf_wuwa.inputs["Metallic"].links[0]
+    assert metal_link.from_node.name == "WUWA_PBRRateIntensity"
+    assert metal_link.from_node.operation == "MULTIPLY"
+    assert bool(metal_link.from_node.use_clamp) is True
+    assert metal_link.from_socket is metal_link.from_node.outputs[0]
+    assert metal_link.from_node.inputs[0].links[0].from_socket is b_sock
+    assert abs(float(metal_link.from_node.inputs[1].default_value) - 0.5) < 1e-6
+    rough_max = bsdf_wuwa.inputs["Roughness"].links[0].from_node
+    assert rough_max.name == "WUWA_RoughnessClampMax"
+    assert rough_max.operation == "MINIMUM"
+    assert abs(float(rough_max.inputs[1].default_value) - 1.0) < 1e-6
+    rough_min = rough_max.inputs[0].links[0].from_node
+    assert rough_min.name == "WUWA_RoughnessClampMin"
+    assert rough_min.operation == "MAXIMUM"
+    assert abs(float(rough_min.inputs[1].default_value) - 0.05) < 1e-6
+    assert rough_min.inputs[0].links[0].from_socket is a_sock
     count_before_tuning = len(mat_wuwa.node_tree.nodes)
     assert mb.update_material_shader_params(mat_wuwa, wuwa_options)
     assert len(mat_wuwa.node_tree.nodes) == count_before_tuning
