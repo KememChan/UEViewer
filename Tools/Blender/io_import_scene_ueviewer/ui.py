@@ -262,6 +262,16 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
         col.prop(props, "roughness_offset", slider=True)
 
         col.separator()
+        col.label(text="Optional Material Features (Apply to rebuild):")
+        col.prop(props, "enable_emission")
+        col.prop(props, "enable_pbr_maps")
+        col.prop(props, "enable_toon_fresnel")
+        col.prop(props, "enable_wet_rain")
+        col.prop(props, "enable_fire_glitter")
+        col.prop(props, "enable_matcap")
+        col.prop(props, "enable_reactor")
+
+        col.separator()
         row_btn = col.row(align=True)
         row_btn.operator("ueviewer.update_shader_settings", text="Apply to Selected", icon="FILE_REFRESH").all_materials = False
         row_btn.operator("ueviewer.update_shader_settings", text="Apply to All", icon="SCENE_DATA").all_materials = True

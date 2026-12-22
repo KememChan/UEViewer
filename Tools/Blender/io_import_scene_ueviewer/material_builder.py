@@ -5,6 +5,7 @@ Constructs shader node trees reproducing UEViewer's model viewer appearance.
 Supports both UE4/modern PBR and UE1-UE3 classic Blinn-Phong specular materials.
 """
 
+import json
 import os
 import re
 import bpy
@@ -52,6 +53,36 @@ class MaterialOptions:
         self.reconstruct_normal_z = True  # Reconstruct Z for 2-channel BC5 / RG normal maps
         self.specular_scale = 0.25        # Model viewer specular scale
         self.roughness_offset = 0.0       # Global roughness offset (-0.5 to 0.5)
+        # Optional material feature groups (all off by default: base color, normal, alpha only).
+        self.enable_emission = False
+        self.enable_pbr_maps = False
+        self.enable_toon_fresnel = False
+        self.enable_wet_rain = False
+        self.enable_fire_glitter = False
+        self.enable_matcap = False
+        self.enable_reactor = False
+
+
+def options_from_props(props, base=None):
+    """Copy persisted scene/addon properties into a MaterialOptions instance."""
+    opts = base if base is not None else MaterialOptions()
+    if not props:
+        return opts
+    opts.invert_normal_y = bool(getattr(props, "invert_normal_y", opts.invert_normal_y))
+    opts.reconstruct_normal_z = bool(getattr(props, "reconstruct_normal_z", opts.reconstruct_normal_z))
+    opts.workflow = getattr(props, "workflow", opts.workflow)
+    opts.blend_method = getattr(props, "blend_method", opts.blend_method)
+    opts.emissive_multiplier = float(getattr(props, "emissive_mult", opts.emissive_multiplier))
+    opts.specular_scale = float(getattr(props, "specular_scale", opts.specular_scale))
+    opts.roughness_offset = float(getattr(props, "roughness_offset", opts.roughness_offset))
+    opts.enable_emission = bool(getattr(props, "enable_emission", opts.enable_emission))
+    opts.enable_pbr_maps = bool(getattr(props, "enable_pbr_maps", opts.enable_pbr_maps))
+    opts.enable_toon_fresnel = bool(getattr(props, "enable_toon_fresnel", opts.enable_toon_fresnel))
+    opts.enable_wet_rain = bool(getattr(props, "enable_wet_rain", opts.enable_wet_rain))
+    opts.enable_fire_glitter = bool(getattr(props, "enable_fire_glitter", opts.enable_fire_glitter))
+    opts.enable_matcap = bool(getattr(props, "enable_matcap", opts.enable_matcap))
+    opts.enable_reactor = bool(getattr(props, "enable_reactor", opts.enable_reactor))
+    return opts
 
 
 # Global cache for texture indexing across UmodelExport / Game tree
@@ -378,7 +409,7 @@ def get_principled_socket(bsdf_node, socket_names):
 
 
 def disable_principled_emission(nt, bsdf_node):
-    """Ensure a Principled BSDF never emits light (no emission texture/tint/strength)."""
+    """Ensure a Principled BSDF does not emit light when emission is disabled."""
     if bsdf_node is None:
         return
     emis_color_sock = get_principled_socket(bsdf_node, ["Emission Color", "Emission"])
@@ -566,14 +597,15 @@ def get_or_create_normal_converter_group(invert_y=True, reconstruct_z=True):
 
 def build_shader_tree(material, mat_info, search_dirs, options):
     """
-    Constructs a minimal Principled BSDF node network containing only:
-    base color texture, normal map, and alpha/transparency.
-    No emission, roughness, metallic, specular, or toon/fresnel/wet/fire graphs.
+    Constructs Blender Principled BSDF node network for UEViewer materials.
+    Base color texture, normal map, and alpha/transparency are always built.
+    Extra feature groups are opt-in through MaterialOptions toggles.
     """
     material.use_nodes = True
     nt = material.node_tree
     nt.nodes.clear()
 
+    # 1. Output and Principled BSDF nodes
     out_node = nt.nodes.new("ShaderNodeOutputMaterial")
     out_node.location = (600, 0)
 
@@ -582,22 +614,41 @@ def build_shader_tree(material, mat_info, search_dirs, options):
     nt.links.new(bsdf_node.outputs["BSDF"], out_node.inputs["Surface"])
     disable_principled_emission(nt, bsdf_node)
 
+    enable_pbr = bool(getattr(options, "enable_pbr_maps", False))
+    enable_emission = bool(getattr(options, "enable_emission", False))
+
+    # Resolve texture files (only resolve extra maps when their toggle is enabled).
     diff_file = find_texture_file(mat_info.diffuse, search_dirs)
     norm_file = find_texture_file(mat_info.normal, search_dirs)
     opac_file = find_texture_file(mat_info.opacity, search_dirs)
+    spec_file = spow_file = mask_file = None
+    emis_file = None
+    if enable_pbr:
+        spec_file = find_texture_file(mat_info.specular, search_dirs)
+        spow_file = find_texture_file(mat_info.spec_power, search_dirs)
+        mask_file = find_texture_file(mat_info.mask, search_dirs)
+    if enable_emission:
+        emis_file = find_texture_file(mat_info.emissive, search_dirs)
 
     has_transparency = False
     diffuse_tex_node = None
 
+    # -------------------------------------------------------------------------
+    # A. Diffuse / Base Color
+    # -------------------------------------------------------------------------
     base_color_sock = get_principled_socket(bsdf_node, ["Base Color", "BaseColor"])
-    if diff_file and base_color_sock:
+    if diff_file:
         img = load_image(diff_file, is_color=True)
         if img:
             diffuse_tex_node = nt.nodes.new("ShaderNodeTexImage")
             diffuse_tex_node.image = img
             diffuse_tex_node.location = (-600, 200)
-            nt.links.new(diffuse_tex_node.outputs["Color"], base_color_sock)
+            if base_color_sock:
+                nt.links.new(diffuse_tex_node.outputs["Color"], base_color_sock)
 
+    # -------------------------------------------------------------------------
+    # B. Normal Map (with DirectX -> OpenGL green inversion and BC5 Z reconstruction)
+    # -------------------------------------------------------------------------
     normal_sock = get_principled_socket(bsdf_node, ["Normal"])
     if norm_file and normal_sock:
         img = load_image(norm_file, is_color=False)
@@ -616,8 +667,102 @@ def build_shader_tree(material, mat_info, search_dirs, options):
             group_node.location = (-550, -300)
             nt.links.new(norm_tex_node.outputs["Color"], group_node.inputs["Color"])
             nt.links.new(group_node.outputs["Color"], normal_map_node.inputs["Color"])
+
             nt.links.new(normal_map_node.outputs["Normal"], normal_sock)
 
+    # -------------------------------------------------------------------------
+    # C. Optional Roughness / Metallic / Specular maps
+    # -------------------------------------------------------------------------
+    if enable_pbr:
+        rough_sock = get_principled_socket(bsdf_node, ["Roughness"])
+        metal_sock = get_principled_socket(bsdf_node, ["Metallic"])
+        spec_sock = get_principled_socket(bsdf_node, ["Specular IOR Level", "Specular"])
+
+        name_low = mat_info.name.lower()
+        is_skin_face = any(x in name_low for x in ["face", "skin", "head", "body", "eye"])
+        default_roughness = 0.65 if is_skin_face else 0.55
+
+        if metal_sock:
+            metal_sock.default_value = 0.0
+        if spec_sock:
+            spec_sock.default_value = getattr(options, "specular_scale", 0.25)
+        if rough_sock:
+            r_offset = getattr(options, "roughness_offset", 0.0)
+            rough_sock.default_value = max(0.0, min(1.0, default_roughness + r_offset))
+
+        # Determine PBR vs Specular workflow.
+        is_pbr = mat_info.pbr_material
+        if options.workflow == "PBR":
+            is_pbr = True
+        elif options.workflow == "SPECULAR":
+            is_pbr = False
+        elif not is_pbr:
+            for path in [spow_file, spec_file, mask_file]:
+                if path:
+                    p_low = os.path.basename(path).lower()
+                    if any(x in p_low for x in ["orm", "mra", "rough", "metal"]):
+                        is_pbr = True
+                        break
+
+        if is_pbr:
+            target_pbr_file = spow_file or mask_file or spec_file
+            is_orm = False
+            if target_pbr_file:
+                t_low = os.path.basename(target_pbr_file).lower()
+                is_orm = any(x in t_low for x in ["orm", "mra", "mask", "packed"])
+
+            if target_pbr_file:
+                img = load_image(target_pbr_file, is_color=False)
+                if img:
+                    pbr_tex_node = nt.nodes.new("ShaderNodeTexImage")
+                    pbr_tex_node.image = img
+                    pbr_tex_node.location = (-600, -50)
+
+                    if is_orm:
+                        sep_class = "ShaderNodeSeparateColor" if hasattr(bpy.types, "ShaderNodeSeparateColor") else "ShaderNodeSeparateRGB"
+                        sep_pbr = nt.nodes.new(sep_class)
+                        sep_pbr.location = (-350, -50)
+                        nt.links.new(pbr_tex_node.outputs["Color"], sep_pbr.inputs["Color" if "Color" in sep_pbr.inputs else "Image"])
+
+                        g_out = "Green" if "Green" in sep_pbr.outputs else "G"
+                        b_out = "Blue" if "Blue" in sep_pbr.outputs else "B"
+
+                        if rough_sock:
+                            nt.links.new(sep_pbr.outputs[g_out], rough_sock)
+                        if metal_sock:
+                            nt.links.new(sep_pbr.outputs[b_out], metal_sock)
+                    else:
+                        if rough_sock:
+                            nt.links.new(pbr_tex_node.outputs["Color"], rough_sock)
+        else:
+            if mat_info.specular_from_alpha and diffuse_tex_node and spec_sock:
+                nt.links.new(diffuse_tex_node.outputs["Alpha"], spec_sock)
+            elif spec_file and spec_sock:
+                img = load_image(spec_file, is_color=False)
+                if img:
+                    spec_tex_node = nt.nodes.new("ShaderNodeTexImage")
+                    spec_tex_node.image = img
+                    spec_tex_node.location = (-600, -50)
+                    nt.links.new(spec_tex_node.outputs["Color"], spec_sock)
+
+            if spow_file and rough_sock:
+                img = load_image(spow_file, is_color=False)
+                if img:
+                    spow_tex_node = nt.nodes.new("ShaderNodeTexImage")
+                    spow_tex_node.image = img
+                    spow_tex_node.location = (-600, -180)
+
+                    inv_power = nt.nodes.new("ShaderNodeMath")
+                    inv_power.operation = "SUBTRACT"
+                    inv_power.inputs[0].default_value = 1.0
+                    inv_power.location = (-350, -180)
+
+                    nt.links.new(spow_tex_node.outputs["Color"], inv_power.inputs[1])
+                    nt.links.new(inv_power.outputs["Value"], rough_sock)
+
+    # -------------------------------------------------------------------------
+    # D. Opacity & Transparency
+    # -------------------------------------------------------------------------
     alpha_sock = get_principled_socket(bsdf_node, ["Alpha"])
     if alpha_sock:
         if opac_file:
@@ -633,6 +778,46 @@ def build_shader_tree(material, mat_info, search_dirs, options):
             nt.links.new(diffuse_tex_node.outputs["Alpha"], alpha_sock)
             has_transparency = True
 
+    # -------------------------------------------------------------------------
+    # E. Optional Emission / Glow
+    # -------------------------------------------------------------------------
+    emis_color_sock = get_principled_socket(bsdf_node, ["Emission Color", "Emission"])
+    emis_strength_sock = get_principled_socket(bsdf_node, ["Emission Strength"])
+
+    if enable_emission and emis_file and emis_color_sock:
+        img = load_image(emis_file, is_color=True)
+        if img:
+            emis_tex_node = nt.nodes.new("ShaderNodeTexImage")
+            emis_tex_node.image = img
+            emis_tex_node.location = (-600, -450)
+
+            tint = mat_info.emissive_color
+            if tint and (tint[0] < 0.99 or tint[1] < 0.99 or tint[2] < 0.99):
+                mix_class = "ShaderNodeMix" if hasattr(bpy.types, "ShaderNodeMix") else "ShaderNodeMixRGB"
+                tint_node = nt.nodes.new(mix_class)
+                tint_node.location = (-350, -450)
+                if mix_class == "ShaderNodeMix":
+                    tint_node.data_type = "RGBA"
+                    tint_node.blend_type = "MULTIPLY"
+                    tint_node.inputs[0].default_value = 1.0
+                    nt.links.new(emis_tex_node.outputs["Color"], tint_node.inputs[6])
+                    tint_node.inputs[7].default_value = (tint[0], tint[1], tint[2], 1.0)
+                    nt.links.new(tint_node.outputs[2], emis_color_sock)
+                else:
+                    tint_node.blend_type = "MULTIPLY"
+                    tint_node.inputs["Fac"].default_value = 1.0
+                    nt.links.new(emis_tex_node.outputs["Color"], tint_node.inputs["Color1"])
+                    tint_node.inputs["Color2"].default_value = (tint[0], tint[1], tint[2], 1.0)
+                    nt.links.new(tint_node.outputs["Color"], emis_color_sock)
+            else:
+                nt.links.new(emis_tex_node.outputs["Color"], emis_color_sock)
+
+            if emis_strength_sock:
+                emis_strength_sock.default_value = 1.5 * options.emissive_multiplier
+
+    # -------------------------------------------------------------------------
+    # F. Viewport & Transparency Settings
+    # -------------------------------------------------------------------------
     if has_transparency:
         if hasattr(material, "blend_method"):
             material.blend_method = options.blend_method
@@ -647,6 +832,48 @@ def build_shader_tree(material, mat_info, search_dirs, options):
             material.shadow_method = "OPAQUE"
 
 
+def setup_material(mat, search_dirs, options):
+    """Set up one material from its resolved Silver Palace spec or .mat metadata."""
+    if not mat:
+        return False
+
+    # Preferred path: resolved Silver Palace game material spec.
+    try:
+        sp_spec = sp_material_spec.load_sp_material_spec(mat.name, search_dirs)
+    except Exception:
+        sp_spec = None
+    if sp_spec is not None and sp_spec.is_recognized():
+        try:
+            try:
+                from . import sp_material_nodes
+            except ImportError:
+                import sp_material_nodes
+            if sp_material_nodes.build_silverpalace_material(mat, sp_spec, search_dirs, options):
+                try:
+                    mat["ueviewer_search_dirs"] = json.dumps(list(search_dirs or []))
+                except Exception:
+                    pass
+                return True
+        except Exception as exc:
+            print(f"[UEViewer] Silver Palace material setup failed for {mat.name}: {exc}; using legacy path")
+
+    mat_info = MaterialInfo(mat.name)
+    mat_path = find_mat_file(mat.name, search_dirs)
+    if mat_path:
+        parse_mat_file(mat_path, mat_info)
+
+    # Run heuristic fallback if primary maps are missing
+    heuristic_texture_scan(mat.name, search_dirs, mat_info)
+
+    # Build shader tree
+    build_shader_tree(mat, mat_info, search_dirs, options)
+    try:
+        mat["ueviewer_search_dirs"] = json.dumps(list(search_dirs or []))
+    except Exception:
+        pass
+    return True
+
+
 def setup_material_for_object(obj, search_dirs, options):
     """
     Scans materials on a Blender object, reads .mat files, finds textures,
@@ -658,49 +885,20 @@ def setup_material_for_object(obj, search_dirs, options):
     count = 0
     for slot in obj.material_slots:
         mat = slot.material
-        if not mat:
-            continue
-
-        # Preferred path: resolved Silver Palace game material spec.
-        try:
-            sp_spec = sp_material_spec.load_sp_material_spec(mat.name, search_dirs)
-        except Exception:
-            sp_spec = None
-        if sp_spec is not None and sp_spec.is_recognized():
-            try:
-                try:
-                    from . import sp_material_nodes
-                except ImportError:
-                    import sp_material_nodes
-                sp_material_nodes.build_silverpalace_material(mat, sp_spec, search_dirs, options)
-                count += 1
-                continue
-            except Exception as exc:
-                print(f"[UEViewer] Silver Palace material setup failed for {mat.name}: {exc}; using legacy path")
-
-        mat_info = MaterialInfo(mat.name)
-        mat_path = find_mat_file(mat.name, search_dirs)
-        if mat_path:
-            parse_mat_file(mat_path, mat_info)
-
-        # Run heuristic fallback if primary maps are missing
-        heuristic_texture_scan(mat.name, search_dirs, mat_info)
-
-        # Build shader tree
-        build_shader_tree(mat, mat_info, search_dirs, options)
-        count += 1
-
+        if mat and setup_material(mat, search_dirs, options):
+            count += 1
     return count
 
 
 def update_material_shader_params(material, options):
     """
-    Updates normal converter wiring and transparency blend mode on an existing material.
-    Deliberately does not add roughness/specular/emission/tuning values or nodes.
+    Updates optional feature values, normal converter wiring, and transparency
+    blend mode on an existing material without adding disabled feature graphs.
     """
     if not material or not material.use_nodes or not material.node_tree:
         return False
 
+    # Silver Palace materials use an explicit SP tuning node group.
     is_sp_material = bool(material.get("ueviewer_sp_material", 0))
     if not is_sp_material:
         for node in material.node_tree.nodes:
@@ -726,9 +924,32 @@ def update_material_shader_params(material, options):
     if not bsdf:
         return False
 
-    disable_principled_emission(material.node_tree, bsdf)
-
+    enable_pbr = bool(getattr(options, "enable_pbr_maps", False))
+    enable_emission = bool(getattr(options, "enable_emission", False))
     blend_mode = getattr(options, "blend_method", "CLIP")
+
+    if enable_pbr:
+        spec_sock = get_principled_socket(bsdf, ["Specular IOR Level", "Specular"])
+        rough_sock = get_principled_socket(bsdf, ["Roughness"])
+        spec_val = getattr(options, "specular_scale", 0.25)
+        r_offset = getattr(options, "roughness_offset", 0.0)
+        if spec_sock and not spec_sock.is_linked:
+            spec_sock.default_value = spec_val
+        if rough_sock and not rough_sock.is_linked:
+            name_low = material.name.lower()
+            is_skin = any(x in name_low for x in ["face", "skin", "head", "body", "eye"])
+            base_r = 0.65 if is_skin else 0.55
+            rough_sock.default_value = max(0.0, min(1.0, base_r + r_offset))
+
+    emis_color_sock = get_principled_socket(bsdf, ["Emission Color", "Emission"])
+    emis_strength_sock = get_principled_socket(bsdf, ["Emission Strength"])
+    if enable_emission:
+        if (emis_color_sock is not None and emis_color_sock.is_linked and
+                emis_strength_sock is not None and not emis_strength_sock.is_linked):
+            emis_mult = getattr(options, "emissive_mult", getattr(options, "emissive_multiplier", 1.0))
+            emis_strength_sock.default_value = 1.5 * emis_mult
+    else:
+        disable_principled_emission(material.node_tree, bsdf)
 
     alpha_sock = get_principled_socket(bsdf, ["Alpha"])
     if alpha_sock and alpha_sock.is_linked:

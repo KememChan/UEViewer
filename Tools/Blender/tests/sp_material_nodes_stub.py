@@ -362,6 +362,8 @@ with tempfile.TemporaryDirectory() as td:
             "Drips Tilling&Offset": (10, 8, 0.25, 0.5),
             "Drop Tilling&Offset": (150, 120, 0.3, 0.75),
             "Glitter1 Tilling&Offset": (150, 150, 0.4, 0.8),
+            "Fresnel In Light Color": (1.0, 0.5, 0.2, 1.0),
+            "Fresnel In Shade Color": (0.1, 0.2, 0.4, 1.0),
         },
         ancestors=["M_CharacterPBR", "MI_All"],
     )
@@ -481,4 +483,100 @@ with tempfile.TemporaryDirectory() as td:
     gen_nodes = {n.name for n in mat_generic.node_tree.nodes}
     assert not any("emission" in n.lower() or "fire" in n.lower() for n in gen_nodes)
     assert mat_generic.blend_method == "CLIP"
+    feature_names = (
+        "enable_emission", "enable_pbr_maps", "enable_toon_fresnel",
+        "enable_wet_rain", "enable_fire_glitter", "enable_matcap", "enable_reactor",
+    )
+    def reset_features():
+        for fname in feature_names:
+            setattr(options, fname, False)
+    def build_with_features(**features):
+        reset_features()
+        for fname, value in features.items():
+            setattr(options, fname, bool(value))
+        m = FakeMaterial("MI_Feature_" + "_".join(k for k, v in features.items() if v))
+        assert spn.build_silverpalace_material(m, spec, [td], options)
+        return m, {n.name for n in m.node_tree.nodes}, next(
+            n for n in m.node_tree.nodes if n.type == "BSDFPRINCIPLED"
+        )
+
+    # PBR maps toggle.
+    m_pbr, names_pbr, bsdf_pbr = build_with_features(enable_pbr_maps=True)
+    for expected in ("SP_Tuning", "SP_MRASeparate", "SP_RoughnessAdd", "SP_AmbientOcclusion"):
+        assert expected in names_pbr, "pbr toggle missing " + expected
+    for forbidden in ("SP_FresnelLayer", "SP_WetMaskBW", "SP_FireMapping", "SP_GlitterMapping",
+                      "SP_MatcapMix", "SP_ReactorGlow"):
+        assert forbidden not in names_pbr, "pbr toggle unexpectedly has " + forbidden
+    assert bsdf_pbr.inputs["Roughness"].is_linked
+    assert bsdf_pbr.inputs["Metallic"].is_linked
+    assert not bsdf_pbr.inputs["Emission Color"].is_linked
+
+    # Wet/rain toggle (must work without PBR maps).
+    m_wet, names_wet, bsdf_wet = build_with_features(enable_wet_rain=True)
+    for expected in ("SP_TexCoord", "SP_Time", "SP_WetMaskBW", "SP_DripsMapping", "SP_RainMapping"):
+        assert expected in names_wet, "wet toggle missing " + expected
+    assert not any(n.startswith("SP_MRASeparate") for n in names_wet)
+    assert not bsdf_wet.inputs["Roughness"].is_linked
+    assert not bsdf_wet.inputs["Emission Color"].is_linked
+
+    # Toon/Fresnel toggle; emission glow only when emission toggle also enabled.
+    m_toon, names_toon, bsdf_toon = build_with_features(enable_toon_fresnel=True)
+    for expected in ("SP_FresnelLayer", "SP_ToonBase", "SP_FaceLineBW", "SP_HairGradientBW"):
+        assert expected in names_toon, "toon toggle missing " + expected
+    assert "SP_FresnelRim" not in names_toon
+    assert "SP_CrownLightEmission" not in names_toon
+    assert not bsdf_toon.inputs["Emission Color"].is_linked
+    m_toon_emit, names_toon_emit, bsdf_toon_emit = build_with_features(
+        enable_toon_fresnel=True, enable_emission=True
+    )
+    assert "SP_FresnelRim" in names_toon_emit
+    assert "SP_CrownLightEmission" in names_toon_emit
+    assert bsdf_toon_emit.inputs["Emission Color"].is_linked
+    assert bsdf_toon_emit.inputs["Emission Strength"].is_linked
+
+    # Fire / Glitter toggle.
+    m_fire, names_fire, bsdf_fire = build_with_features(enable_fire_glitter=True)
+    for expected in ("SP_TexCoord", "SP_Time", "SP_FireMapping", "SP_FireEmission",
+                     "SP_GlitterMapping", "SP_GlitterEmission"):
+        assert expected in names_fire, "fire/glitter toggle missing " + expected
+    assert bsdf_fire.inputs["Emission Color"].is_linked
+    assert not any(n.startswith("SP_MRASeparate") for n in names_fire)
+
+    # Matcap toggle.
+    m_matcap, names_matcap, bsdf_matcap = build_with_features(enable_matcap=True)
+    assert "SP_MatcapMix" in names_matcap
+    assert not any(n.startswith("SP_MRASeparate") for n in names_matcap)
+    assert not bsdf_matcap.inputs["Emission Color"].is_linked
+
+    # Reactor toggle (independent of other feature toggles).
+    mat_reactor_on = FakeMaterial("MI_ReactorOn")
+    reset_features()
+    options.enable_reactor = True
+    assert spn.build_silverpalace_material(mat_reactor_on, spec_reactor, [td], options)
+    reactor_on_nodes = {n.name for n in mat_reactor_on.node_tree.nodes}
+    for expected in ("SP_ReactorTint", "SP_ReactorCentralGlow", "SP_ReactorFlowTint", "SP_ReactorGlow"):
+        assert expected in reactor_on_nodes, "reactor toggle missing " + expected
+    bsdf_reactor = next(n for n in mat_reactor_on.node_tree.nodes if n.type == "BSDFPRINCIPLED")
+    assert bsdf_reactor.inputs["Emission Color"].is_linked
+
+    # Generic builder feature toggles: emission and PBR maps.
+    reset_features()
+    options.enable_emission = True
+    mat_em = FakeMaterial("MI_GenericEmission")
+    mb.build_shader_tree(mat_em, info, [td], options)
+    bsdf_em = next(n for n in mat_em.node_tree.nodes if n.type == "BSDFPRINCIPLED")
+    assert bsdf_em.inputs["Emission Color"].is_linked
+    assert float(bsdf_em.inputs["Emission Strength"].default_value) > 0.0
+    assert not bsdf_em.inputs["Roughness"].is_linked
+    reset_features()
+    options.enable_pbr_maps = True
+    mat_pbr = FakeMaterial("MI_GenericPBR")
+    mb.build_shader_tree(mat_pbr, info, [td], options)
+    bsdf_pbr_generic = next(n for n in mat_pbr.node_tree.nodes if n.type == "BSDFPRINCIPLED")
+    assert bsdf_pbr_generic.inputs["Roughness"].is_linked
+    assert bsdf_pbr_generic.inputs["Metallic"].is_linked
+    assert not bsdf_pbr_generic.inputs["Emission Color"].is_linked
+    assert float(bsdf_pbr_generic.inputs["Emission Strength"].default_value) == 0.0
+    reset_features()
+
     print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))

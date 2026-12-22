@@ -11,15 +11,15 @@ An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX
    - Automatically locates textures (`.png`, `.tga`, `.dds`, `.jpg`) in the model directory or subdirectories (`Texture2D/`, `Textures/`, etc.). UEViewer's default flat export puts the `.uemodel`/`.psk`, `.mat`/`.spmat.json` and textures together in a folder named after the model inside the selected export path, so they are discovered immediately.
    - Includes a smart heuristic scanner detecting Diffuse/BaseColor, Normal (BC5 / DirectX / OpenGL), and Opacity maps.
 
-2. **Minimal Blender Material Setup**:
+2. **Blender Material Setup with Optional Feature Toggles**:
    - **Base Color / Diffuse**: Correct sRGB texture binding.
    - **BC5 Normal Z-Reconstruction & DirectX Inversion**: Computes missing Normal Z channel ($Z = \sqrt{\max(1.0 - X^2 - Y^2, 0.0001)}$) and inverts the Green (+Y) channel to fix inverted shading.
    - **Zero-Alpha Blackout Prevention**: Sets texture alpha to `CHANNEL_PACKED` so RGB data is preserved without EEVEE Next rendering blackouts.
    - **Transparency Only**: Configures Alpha transparency and viewport blend modes (`Alpha Clip`, `Alpha Hashed`, or `Alpha Blend`).
-   - **No Extra Shading**: Imported materials do not create roughness/metallic/specular maps, emission/glow, toon/fresnel, wet/rain, fire/glitter, matcap, reactor, or other procedural nodes. The graph contains only the base color texture, normal map, and alpha/transparency.
+   - **No Extra Shading by Default**: Imported materials contain only base color texture, normal map, and alpha/transparency. The optional material feature toggles are all off by default and can enable emission/glow, roughness/metallic/specular maps, toon/Fresnel, wet/rain, fire/glitter, matcap, or reactor graphs when needed.
 
 3. **Real-Time Normal & Transparency Tuning**:
-   - **Live Viewport Feedback**: Toggling DirectX green inversion, BC5 Z-reconstruction, or alpha blend mode immediately updates the 3D viewport without requiring an "Apply" click.
+   - **Live Viewport Feedback**: Toggling DirectX green inversion, BC5 Z-reconstruction, or alpha blend mode immediately updates the 3D viewport; optional feature checkboxes are applied by importing or clicking Apply to Selected/All.
    - **Dynamic Normal Map Rewiring**: Toggling DirectX green inversion or BC5 Z-reconstruction dynamically updates the shared `UEViewer_Normal_Converter` node group, recalculating tangent space normals across all materials in the entire scene at 60 FPS.
    - **Manual Fallback**: "Apply to Selected" and "Apply to All" buttons for fine-tuning specific meshes when live tuning is toggled off.
 
@@ -36,7 +36,7 @@ An advanced Blender extension / add-on that interfaces with Unreal Engine ActorX
 
 5. **Silver Palace Material Replication & Native `.uemodel` Auto-Import**:
    - **Resolved Game Specs**: Reads `.spmat.json` sidecars exported by UEViewer, with `.props.txt` parent-chain and `.mat` fallbacks. Uses BaseMap, NormalMap, opacity strength and blend-mode metadata to build the simple material graph.
-   - **Minimal Node Graph**: Builds only Base Color texture, Normal map (BC5 Z reconstruction and DirectX green inversion), and alpha/transparency from resolved roles. No emission/fire, toon/fresnel, wet/rain/drips, glitter, matcap, reactor, MRA, anisotropy, or other procedural nodes are created.
+   - **Minimal Node Graph by Default**: Builds only Base Color texture, Normal map (BC5 Z reconstruction and DirectX green inversion), and alpha/transparency from resolved roles. Optional feature toggles (Emission / Glow, Roughness / Metallic / Specular Maps, Toon / Fresnel, Wet / Rain, Fire / Glitter, Matcap, Reactor) can add those node groups when enabled; all remain off by default. Material options are stored per scene and applied on import or via Apply to Selected/All.
    - **Native UEFormat v10 Importer**: Imports `.uemodel` static/skeletal meshes, LOD0 geometry, skeleton/armature, vertex-group weights, multiple UV sets, vertex colors, morph targets (shape keys), materials, sibling parts, and `.psa` animations. No separate PSK add-on is required for `.uemodel`.
    - **Silver Palace Model Operator**: `Import Silver Palace Model (.uemodel / .psk / .pskx)` in File > Import and the UEViewer N-Panel; also available through `Import Entire Folder` for mixed `.uemodel/.psk/.pskx/.psa` folders.
    - **Known Limits**: World/foliage/effects/post-processing/outline passes are out of scope. Cooked game assets do not expose readable UE5 material graphs/HLSL, so shader behavior is reconstructed from real game parameters, texture roles and mask channels; UEViewer/Blender output is not claimed to be pixel-identical to the game's post-processed renderer. `.uemodel` uses UE-to-Blender axis rotation and UV V flip by default.

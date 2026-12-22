@@ -183,6 +183,41 @@ class UEViewerSceneProperties(bpy.types.PropertyGroup):
         subtype="FACTOR",
         update=update_shader_live,
     )
+    enable_emission: BoolProperty(
+        name="Emission / Glow",
+        description="Include emissive/glow maps and emission output (off by default)",
+        default=False,
+    )
+    enable_pbr_maps: BoolProperty(
+        name="Roughness / Metallic / Specular Maps",
+        description="Include roughness, metallic, specular, ORM/MRA and AO maps (off by default)",
+        default=False,
+    )
+    enable_toon_fresnel: BoolProperty(
+        name="Toon / Fresnel",
+        description="Include toon/Fresnel shading plus hair/face/anisotropy helpers (off by default)",
+        default=False,
+    )
+    enable_wet_rain: BoolProperty(
+        name="Wet / Rain",
+        description="Include wet mask, rain drop and drips modifiers (off by default)",
+        default=False,
+    )
+    enable_fire_glitter: BoolProperty(
+        name="Fire / Glitter",
+        description="Include animated fire and glitter sparkle emissive graphs (off by default)",
+        default=False,
+    )
+    enable_matcap: BoolProperty(
+        name="Matcap",
+        description="Include matcap texture shading (off by default)",
+        default=False,
+    )
+    enable_reactor: BoolProperty(
+        name="Reactor",
+        description="Include Reactor/FlowLight emissive energy graph (off by default)",
+        default=False,
+    )
 
 def menu_func_import(self, context):
     self.layout.operator(operators.UEVIEWER_OT_import_silverpalace.bl_idname, text="Silver Palace Model (UEViewer with Materials) (.uemodel, .psk, .pskx)")

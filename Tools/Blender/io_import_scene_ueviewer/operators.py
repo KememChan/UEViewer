@@ -6,6 +6,7 @@ to import geometry and skeletons, then automatically sets up UEViewer model view
 textures, .mat metadata, BC5 normal Z-reconstruction, and DirectX normal flip.
 """
 
+import json
 import os
 import math
 import bpy
@@ -1042,15 +1043,10 @@ class UEVIEWER_OT_import_psk(bpy.types.Operator, ImportHelper):
             return {"CANCELLED"}
 
         props = getattr(context.scene, "ueviewer_props", None)
-        opts = material_builder.MaterialOptions()
+        opts = material_builder.options_from_props(props)
         opts.invert_normal_y = self.invert_normal_y
         opts.reconstruct_normal_z = self.reconstruct_normal_z
         opts.workflow = self.workflow
-        if props:
-            opts.blend_method = props.blend_method
-            opts.emissive_multiplier = props.emissive_mult
-            opts.specular_scale = props.specular_scale
-            opts.roughness_offset = props.roughness_offset
 
         custom_dir = props.texture_dir if (props and props.texture_dir) else None
 
@@ -1250,15 +1246,10 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
             return {"CANCELLED"}
 
         props = getattr(context.scene, "ueviewer_props", None)
-        opts = material_builder.MaterialOptions()
+        opts = material_builder.options_from_props(props)
         opts.invert_normal_y = self.invert_normal_y
         opts.reconstruct_normal_z = self.reconstruct_normal_z
         opts.workflow = getattr(props, "workflow", "AUTO") if props else "AUTO"
-        if props:
-            opts.blend_method = props.blend_method
-            opts.emissive_multiplier = props.emissive_mult
-            opts.specular_scale = props.specular_scale
-            opts.roughness_offset = props.roughness_offset
 
         custom_dir = props.texture_dir if (props and props.texture_dir) else None
         folder = os.path.dirname(filepath)
@@ -1710,15 +1701,7 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
             return (1 if is_skel else 0, size)
         psa_files.sort(key=psa_sort_key)
 
-        opts = material_builder.MaterialOptions()
-        if props:
-            opts.invert_normal_y = props.invert_normal_y
-            opts.reconstruct_normal_z = props.reconstruct_normal_z
-            opts.workflow = props.workflow
-            opts.blend_method = props.blend_method
-            opts.emissive_multiplier = props.emissive_mult
-            opts.specular_scale = props.specular_scale
-            opts.roughness_offset = props.roughness_offset
+        opts = material_builder.options_from_props(props)
 
         scale = self.mesh_scale
         auto_materials = self.auto_setup_materials
@@ -1833,14 +1816,7 @@ class UEVIEWER_OT_setup_materials(bpy.types.Operator):
 
     def execute(self, context):
         props = context.scene.ueviewer_props
-        opts = material_builder.MaterialOptions()
-        opts.invert_normal_y = props.invert_normal_y
-        opts.reconstruct_normal_z = getattr(props, "reconstruct_normal_z", True)
-        opts.workflow = props.workflow
-        opts.blend_method = props.blend_method
-        opts.emissive_multiplier = props.emissive_mult
-        opts.specular_scale = props.specular_scale
-        opts.roughness_offset = props.roughness_offset
+        opts = material_builder.options_from_props(props)
 
         targets = context.scene.objects if self.all_objects else context.selected_objects
         mesh_objs = [o for o in targets if o.type == "MESH"]
@@ -1886,19 +1862,20 @@ class UEVIEWER_OT_setup_materials_from_folder(bpy.types.Operator):
 
 
 class UEVIEWER_OT_update_shader_settings(bpy.types.Operator):
-    """Apply shader tuning (specular, roughness, emissive, normals, blend mode) to materials"""
+    """Apply shader tuning and rebuild enabled optional material features"""
     bl_idname = "ueviewer.update_shader_settings"
     bl_label = "Apply Shader Tuning"
     bl_options = {"REGISTER", "UNDO"}
 
     all_materials: BoolProperty(
         name="All Scene Materials",
-        description="Apply tuning to all materials in scene instead of only selected objects",
+        description="Apply tuning/features to all materials in scene instead of only selected objects",
         default=False,
     )
 
     def execute(self, context):
         props = context.scene.ueviewer_props
+        opts = material_builder.options_from_props(props)
 
         # 1. Update shared normal converter node group
         material_builder.get_or_create_normal_converter_group(
@@ -1923,7 +1900,23 @@ class UEVIEWER_OT_update_shader_settings(bpy.types.Operator):
 
         count = 0
         for mat in mats_to_update:
-            if material_builder.update_material_shader_params(mat, props):
+            search_dirs = None
+            raw_dirs = mat.get("ueviewer_search_dirs")
+            if raw_dirs:
+                try:
+                    search_dirs = json.loads(raw_dirs)
+                except Exception:
+                    search_dirs = None
+            rebuilt = False
+            if search_dirs is not None:
+                try:
+                    rebuilt = material_builder.setup_material(mat, search_dirs, opts)
+                except Exception as exc:
+                    print(f"[UEViewer] Material rebuild failed for {mat.name}: {exc}")
+                    rebuilt = False
+            if rebuilt:
+                count += 1
+            elif material_builder.update_material_shader_params(mat, opts):
                 count += 1
 
         self.report({"INFO"}, f"Updated shader tuning on {count} material(s).")
