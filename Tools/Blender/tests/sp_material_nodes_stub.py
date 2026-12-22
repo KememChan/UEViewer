@@ -821,6 +821,11 @@ with tempfile.TemporaryDirectory() as wd:
     assert "WUWA_WorldNormal" not in wuwa_nodes
     assert bsdf_wuwa.inputs["Base Color"].is_linked
     assert bsdf_wuwa.inputs["Base Color"].links[0].from_node.name == "WUWA_MatcapMix"
+    matcap_xform = wuwa_nodes["WUWA_MatcapViewNormal"]
+    assert matcap_xform.inputs[0].links[0].from_node is normal_map_node, \
+        "matcap normal must come from post-normal-map normal"
+    assert matcap_xform.inputs[0].links[0].from_socket is normal_map_node.outputs["Normal"]
+    assert "WUWA_MatcapNormalWorld" not in wuwa_nodes
     assert wuwa_nodes["WUWA_Output"].inputs["Surface"].is_linked
     assert bsdf_wuwa.inputs["Normal"].is_linked
     assert bsdf_wuwa.inputs["Alpha"].is_linked
@@ -973,10 +978,12 @@ with tempfile.TemporaryDirectory() as wd:
             "MaskTex": "T_Face_SDF",
             "TypeMask": "T_FTM",
             "Ramp": "T_Ramp",
+            "HairUVMap": "T_DefaultColorWhite_Linear_D",
         },
         "roles": {
             "base_map": "T_Body_D", "signal_mask": "T_Face_SDF",
             "type_mask": "T_FTM", "ramp": "T_Ramp",
+            "hair_uv": "T_DefaultColorWhite_Linear_D",
         },
         "scalars": {"SDFSmoothness": 0.05, "SDFStart": 0.0},
         "vectors": {"SDFColor": [0.1, 0.05, 0.02, 1.0]},
@@ -991,6 +998,23 @@ with tempfile.TemporaryDirectory() as wd:
     face_bsdf = face_nodes["WUWA_Principled"]
     assert face_bsdf.inputs["Base Color"].is_linked
     assert face_nodes["WUWA_Output"].inputs["Surface"].is_linked
+    assert not any(name.startswith("WUWA_Hair") for name in face_nodes), sorted(face_nodes)
+
+    # Face with a real HairUVMap texture + SDF SignalMask still gets no hair
+    # features (face family is always excluded from the hair role fallback).
+    face_hairstyle_json = dict(face_json)
+    face_hairstyle_json["name"] = "MI_WuWaFaceHairUv"
+    face_hairstyle_json["ancestors"] = ["M_CharV2_Com", "MI_WuWaFaceHairUv"]
+    face_hairstyle_json["textures"] = dict(face_json["textures"])
+    face_hairstyle_json["textures"]["HairUVMap"] = "T_Hair_HN"
+    face_hairstyle_json["roles"] = dict(face_json["roles"])
+    face_hairstyle_json["roles"]["hair_uv"] = "T_Hair_HN"
+    mat_face_hu, face_hu_nodes = build_json_material(
+        "MI_WuWaFaceHairUv.spmat.json", face_hairstyle_json
+    )
+    assert mat_face_hu["ueviewer_wuwa_family"] == "face"
+    assert "WUWA_FaceShadow" in face_hu_nodes
+    assert not any(name.startswith("WUWA_Hair") for name in face_hu_nodes), sorted(face_hu_nodes)
 
     eye_json = {
         "formatVersion": 2,
@@ -1244,6 +1268,96 @@ with tempfile.TemporaryDirectory() as wd:
     assert generic_emit_bsdf.inputs["Emission Color"].is_linked
     assert generic_emit_bsdf.inputs["Emission Strength"].is_linked
     assert abs(float(generic_emit_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
+
+    # Genuine body role-pair fallback: body family with a real HairUVMap +
+    # _HM hair mask still gets hair features (format v2 family stays body).
+    body_hair_roles_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaBodyFlowRoles",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "body",
+        "ancestors": ["M_CharV2_Com", "MI_CharV2_Body", "MI_WuWaBodyFlowRoles"],
+        "textures": {
+            "MainTex": "T_Body_D",
+            "MaskTex": "T_Hair_HM",
+            "HairUVMap": "T_Hair_HN",
+        },
+        "roles": {
+            "base_map": "T_Body_D", "signal_mask": "T_Hair_HM",
+            "hair_uv": "T_Hair_HN",
+        },
+        "scalars": {"UseHairColorGradient": 0.5},
+        "vectors": {},
+        "switches": {},
+    }
+    mat_body_hr, body_hr_nodes = build_json_material(
+        "MI_WuWaBodyFlowRoles.spmat.json", body_hair_roles_json
+    )
+    assert mat_body_hr["ueviewer_wuwa_family"] == "body"
+    for expected in ("WUWA_HairHM", "WUWA_HairHN", "WUWA_HairHighlight",
+                     "WUWA_HairGradientMix"):
+        assert expected in body_hr_nodes, "missing WuWa hair fallback node " + expected
+
+    # Generic Emissive vector alias (EmissiveColor preferred, Emissive fallback).
+    generic_alias_json = dict(generic_default_json)
+    generic_alias_json["name"] = "MI_WuWaGenericEmissiveAlias"
+    generic_alias_json["ancestors"] = ["M_WuWaGeneric", "MI_WuWaGenericEmissiveAlias"]
+    generic_alias_json["vectors"] = {"Emissive": [0.2, 0.3, 0.4, 1.0]}
+    mat_generic_alias, generic_alias_nodes = build_json_material(
+        "MI_WuWaGenericEmissiveAlias.spmat.json", generic_alias_json
+    )
+    generic_alias_bsdf = generic_alias_nodes["WUWA_Principled"]
+    assert generic_alias_bsdf.inputs["Emission Color"].is_linked
+    assert generic_alias_bsdf.inputs["Emission Strength"].is_linked
+
+    # Effect Emissive alias: base fallback uses Emissive when EmissiveColor is
+    # absent (before BaseColor), and emission uses it too.
+    effect_alias_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaEffectEmissiveAlias",
+        "master": "wuwa",
+        "blendMode": "translucent",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "effect",
+        "ancestors": ["M_Effect_Fx", "MI_WuWaEffectEmissiveAlias"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {
+            "Emissive": [0.4, 0.5, 0.6, 1.0],
+            "BaseColor": [1.0, 0.0, 0.0, 1.0],
+        },
+        "switches": {},
+    }
+    mat_effect_alias, effect_alias_nodes = build_json_material(
+        "MI_WuWaEffectEmissiveAlias.spmat.json", effect_alias_json
+    )
+    effect_alias_bsdf = effect_alias_nodes["WUWA_Principled"]
+    assert not effect_alias_bsdf.inputs["Base Color"].is_linked
+    assert tuple(round(float(v), 4) for v in effect_alias_bsdf.inputs["Base Color"].default_value[:3]) == (0.4, 0.5, 0.6)
+    assert effect_alias_bsdf.inputs["Emission Color"].is_linked
+    assert effect_alias_bsdf.inputs["Emission Color"].links[0].from_node.name == "WUWA_EffectEmission"
+
+    # EmissiveColor takes precedence over the Emissive alias when both exist.
+    effect_pref_json = dict(effect_alias_json)
+    effect_pref_json["name"] = "MI_WuWaEffectEmissivePref"
+    effect_pref_json["ancestors"] = ["M_Effect_Fx", "MI_WuWaEffectEmissivePref"]
+    effect_pref_json["vectors"] = {
+        "EmissiveColor": [0.1, 0.2, 0.3, 1.0],
+        "Emissive": [0.9, 0.9, 0.9, 1.0],
+        "BaseColor": [1.0, 0.0, 0.0, 1.0],
+    }
+    mat_effect_pref, effect_pref_nodes = build_json_material(
+        "MI_WuWaEffectEmissivePref.spmat.json", effect_pref_json
+    )
+    effect_pref_bsdf = effect_pref_nodes["WUWA_Principled"]
+    assert tuple(round(float(v), 4) for v in effect_pref_bsdf.inputs["Base Color"].default_value[:3]) == (0.1, 0.2, 0.3)
 
 # ---------------------------------------------------------------------------
 # Task 7 outline shell tests (backfacing shader, safe reuse, modifier syncing)

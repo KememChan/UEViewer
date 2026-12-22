@@ -543,9 +543,10 @@ def _build_wuwa_matcap(nt, spec, base_socket, state):
     if matcap_tex is None:
         return base_socket
 
-    geo = spn._new_node(
-        nt, "ShaderNodeNewGeometry", name="WUWA_MatcapNormalWorld", loc=(-1800, -160),
-    )
+    # Matcap uses the post-normal-map world normal (matching the viewer's
+    # reconstructed normal), falling back to geometry normal only when no
+    # normal map is present.
+    world_normal = _ensure_wuwa_world_normal(nt, state)
     view_xform = spn._new_node(
         nt, "ShaderNodeVectorTransform", name="WUWA_MatcapViewNormal", loc=(-1600, -160),
     )
@@ -555,7 +556,7 @@ def _build_wuwa_matcap(nt, spec, base_socket, state):
         view_xform.convert_to = "CAMERA"
     except Exception:
         pass
-    spn._set_or_link(nt, view_xform.inputs[0], geo.outputs["Normal"])
+    spn._set_or_link(nt, view_xform.inputs[0], world_normal)
     normal_sep = spn._new_node(
         nt, "ShaderNodeSeparateXYZ", name="WUWA_MatcapNormalXYZ", loc=(-1400, -340),
     )
@@ -610,7 +611,7 @@ def _build_wuwa_matcap(nt, spec, base_socket, state):
 def _build_wuwa_hair(nt, spec, base_socket, state):
     """Apply hair flow-streak highlight and optional gradient tint."""
     recipe = sp.build_wuwa_feature_recipe(spec)
-    if not (recipe.get("hair") or (recipe.get("hair_uv") and recipe.get("signal_mask"))):
+    if not recipe.get("hair_features"):
         return base_socket
     _ensure_wuwa_lighting(nt, state)
 
@@ -953,13 +954,23 @@ def _ensure_wuwa_time(nt, state):
     return time_socket
 
 
+def _wuwa_emissive_vector(spec):
+    """Return EmissiveColor vector, falling back to the Emissive alias."""
+    value = spec.get_vector("EmissiveColor", None)
+    if value is None:
+        value = spec.get_vector("Emissive", None)
+    return value
+
+
 def _build_wuwa_effect(nt, spec, base_socket, state):
     """Build the WuWa effect base/emission graph with optional UV scrolling."""
     base_node = state.get("base_node")
     if base_node is not None:
         result_base = base_node.outputs["Color"]
     else:
-        base_color = spec.get_vector("EmissiveColor", None)
+        # Base fallback order matches the viewer: EmissiveColor -> Emissive
+        # alias -> BaseColor -> neutral 0.8.
+        base_color = _wuwa_emissive_vector(spec)
         if base_color is None:
             base_color = spec.get_vector("BaseColor", None)
         if base_color is not None:
@@ -1009,7 +1020,7 @@ def _build_wuwa_effect(nt, spec, base_socket, state):
     if fx_map is not None:
         emission_source = fx_map.outputs["Color"]
     else:
-        emissive_color = spec.get_vector("EmissiveColor", None)
+        emissive_color = _wuwa_emissive_vector(spec)
         if emissive_color is not None:
             emission_source = spn._rgba(emissive_color, (0.0, 0.0, 0.0, 1.0))
         else:
@@ -1141,7 +1152,7 @@ def _build_wuwa_generic_emission(nt, spec, base_socket, state):
         sp.WUWA_FAMILY_EFFECT, sp.WUWA_FAMILY_EYE,
     ):
         return base_socket
-    emissive = spec.get_vector("EmissiveColor", None)
+    emissive = _wuwa_emissive_vector(spec)
     if emissive is None:
         return base_socket
     emission = spn._mix_color(

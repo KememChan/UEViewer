@@ -1329,9 +1329,11 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	bool bMatcap = WuWaGetSwitch(Spec, "UseMatCap", true);
 	bool bTypeMask = WuWaGetSwitch(Spec, "UseTypeMask", false);
 	bool bUseSDFShadow = WuWaGetSwitch(Spec, "UseSDFShadow", false);
-	// Shared formula gating: hair features for hair family or HairUv + SignalMask;
-	// face features for face family or SignalMask + UseSDFShadow.
-	bool bHairFeatures = !bEffect && (Family == EWuWaFamily::Hair || (HasHairUv && HasSignal));
+	// Shared formula gating: hair features for hair family, or role fallback only
+	// for a genuine non-placeholder HairUv + _HM/HairMask (never Face/other
+	// non-hair families with inherited root defaults such as SDF SignalMask).
+	// Face features use face family or SignalMask + UseSDFShadow.
+	bool bHairFeatures = WuWaHairFeaturesEnabled(*Spec, Family, HasHairUv, HasSignal);
 	bool bFaceFeatures = !bEffect && (Family == EWuWaFamily::Face || (HasSignal && bUseSDFShadow));
 
 	FLinearColor Emissive;
@@ -1471,8 +1473,9 @@ static bool GL_WuWaShader(CShader& shader, CMaterialParams& Params)
 	FLinearColor BaseFallback;
 	if (bEffect)
 	{
-		// Effect base fallback order: EmissiveColor -> BaseColor -> neutral 0.8.
-		if (!Spec->GetVector("EmissiveColor", BaseFallback))
+		// Effect base fallback order: EmissiveColor -> Emissive alias -> BaseColor -> neutral 0.8.
+		if (!Spec->GetVector("EmissiveColor", BaseFallback) &&
+			!Spec->GetVector("Emissive", BaseFallback))
 		{
 			if (!Spec->GetVector("BaseColor", BaseFallback))
 				BaseFallback.Set(0.8f, 0.8f, 0.8f, 1.0f);

@@ -151,6 +151,7 @@ bool WuWaIsMaterialSignature(const TArray<FString>& AncestorNames, const TArray<
 ESPTextureRole WuWaClassifyTextureRole(const char* ParameterName, const char* TextureName);
 void WuWaAssignRoles(FSPMaterialSpec& Spec);
 EWuWaFamily WuWaClassifyFamily(const FSPMaterialSpec& Spec);
+bool WuWaHairFeaturesEnabled(const FSPMaterialSpec& Spec, EWuWaFamily Family, bool HasHairUv, bool HasSignal);
 const char* WuWaFamilyName(EWuWaFamily Family);
 
 #endif // __SILVER_PALACE_MATERIAL_SPEC_H__

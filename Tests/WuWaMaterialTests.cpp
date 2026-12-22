@@ -414,6 +414,88 @@ static void TestWuWaFamilyClassification()
     }
 }
 
+static void FillWuWaHairSpec(FSPMaterialSpec& S, const char* Name, const char* Ancestor,
+    const char* HairParam, const char* HairTex, const char* SignalParam, const char* SignalTex)
+{
+    S.MasterKind = ESPMasterKind::Wuwa;
+    S.Name = Name;
+    S.AncestorNames.Add(Ancestor);
+    if (HairParam && HairTex) AddWuWaTex(S, HairParam, HairTex);
+    if (SignalParam && SignalTex) AddWuWaTex(S, SignalParam, SignalTex);
+    WuWaAssignRoles(S);
+}
+
+static void TestWuWaHairFeatures()
+{
+    {
+        // Realistic-root Face material inheriting HairUVMap + face SDF mask must
+        // never run hair features (SignalMask is _SDF, not a hair _HM mask).
+        FSPMaterialSpec S;
+        FillWuWaHairSpec(S, "MI_CustomFace", "MI_CharV2_Face",
+            "HairUVMap", "T_Hair_HN", "MaskTex", "T_Face_SDF");
+        S.AncestorNames.Add("M_CharV2_Com");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Face);
+        CHECK(S.FindBinding(ESPTextureRole::HairUv) != NULL);
+        CHECK(S.FindBinding(ESPTextureRole::SignalMask) != NULL);
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Face, true, true));
+    }
+    {
+        // Face with root placeholder HairUVMap + SDF mask also excluded.
+        FSPMaterialSpec S;
+        FillWuWaHairSpec(S, "MI_CustomFace", "MI_CharV2_Face",
+            "HairUVMap", "T_DefaultColorWhite_Linear_D", "MaskTex", "T_Face_SDF");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Face);
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Face, true, true));
+    }
+    {
+        // Body with inherited placeholder HairUVMap + _HM mask has no hair.
+        FSPMaterialSpec S;
+        FillWuWaHairSpec(S, "MI_Cloth", "M_CharV2_Com",
+            "HairUVMap", "T_DefaultColorWhite_Linear_D", "MaskTex", "T_Hair_HM");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Body);
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Body, true, true));
+    }
+    {
+        // Body with genuine _HM hair mask + real HairUVMap uses role fallback.
+        FSPMaterialSpec S;
+        FillWuWaHairSpec(S, "MI_Cloth", "M_CharV2_Com",
+            "HairUVMap", "T_Hair_HN", "MaskTex", "T_Hair_HM");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Body);
+        CHECK(WuWaHairFeaturesEnabled(S, EWuWaFamily::Body, true, true));
+        // SDF signal blocks the hair fallback even with a real HairUVMap.
+        FSPMaterialSpec Sdf;
+        FillWuWaHairSpec(Sdf, "MI_ClothSdf", "M_CharV2_Com",
+            "HairUVMap", "T_Hair_HN", "MaskTex", "T_Face_SDF");
+        CHECK(!WuWaHairFeaturesEnabled(Sdf, EWuWaFamily::Body, true, true));
+        // HairMask parameter is a genuine hair mask even for custom texture names.
+        FSPMaterialSpec HairMask;
+        FillWuWaHairSpec(HairMask, "MI_ClothHairMask", "M_CharV2_Com",
+            "HairUVMap", "T_Hair_HN", "HairMask", "T_CustomMask");
+        CHECK(WuWaHairFeaturesEnabled(HairMask, EWuWaFamily::Body, true, true));
+        // Missing either role disables the fallback.
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Body, false, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Body, true, false));
+    }
+    {
+        // Hair family always enables hair features, with or without maps.
+        FSPMaterialSpec S;
+        FillWuWaHairSpec(S, "MI_Hair", "M_CharV2_Com",
+            "HairUVMap", "T_Hair_HN", "MaskTex", "T_Hair_HM");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Hair);
+        CHECK(WuWaHairFeaturesEnabled(S, EWuWaFamily::Hair, true, true));
+        CHECK(WuWaHairFeaturesEnabled(S, EWuWaFamily::Hair, false, false));
+        // Non-body/non-hair families never get hair features even with _HM+HN.
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Face, true, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Eye, true, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Outline, true, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Stencil, true, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Effect, true, true));
+        CHECK(!WuWaHairFeaturesEnabled(S, EWuWaFamily::Weapon, true, true));
+        CHECK(WuWaHairFeaturesEnabled(S, EWuWaFamily::Generic, true, true));
+        CHECK(WuWaHairFeaturesEnabled(S, EWuWaFamily::Unknown, true, true));
+    }
+}
+
 static void TestWuWaJsonVariants()
 {
     FSPMaterialSpec S;
@@ -758,6 +840,9 @@ static void TestWuWaResolverFamilies()
             CHECK(Spec->FindBinding(ESPTextureRole::SignalMask) != NULL);
             bool bSwitch = false;
             CHECK(Spec->GetSwitch("UseSDFShadow", bSwitch) && bSwitch);
+            bool bHasHairUv = Spec->FindBinding(ESPTextureRole::HairUv) != NULL;
+            bool bHasSignal = Spec->FindBinding(ESPTextureRole::SignalMask) != NULL;
+            CHECK(!WuWaHairFeaturesEnabled(*Spec, Spec->WuWaFamily, bHasHairUv, bHasSignal));
         }
         SPResetMaterialCache();
         delete Leaf;
@@ -1103,6 +1188,7 @@ void TestWuWaMaterial()
     TestWuWaSignature();
     TestWuWaRolesAndSwitches();
     TestWuWaFamilyClassification();
+    TestWuWaHairFeatures();
     TestWuWaJsonVariants();
 #if UNREAL4
     TestWuWaResolverChainDefaultsAndSwitches();

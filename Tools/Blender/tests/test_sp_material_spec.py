@@ -826,6 +826,9 @@ TextureParameterValues[8] =
         sp.finalize_wuwa_spec(hair)
         self.assertEqual(hair.wuwa_family, "hair")
         self.assertTrue(hair.has_role("hair_uv"))
+        hair_recipe = sp.build_wuwa_feature_recipe(hair)
+        self.assertTrue(hair_recipe["hair"])
+        self.assertTrue(hair_recipe["hair_features"])
         # Root-default hair params/roles alone must not classify body/face as hair.
         root_body = sp.SPMaterialSpec(
             name="MI_Cloth", master="wuwa",
@@ -841,6 +844,9 @@ TextureParameterValues[8] =
         sp.finalize_wuwa_spec(root_body)
         self.assertEqual(root_body.wuwa_family, "body")
         self.assertTrue(root_body.has_role("hair_uv"))
+        root_body_recipe = sp.build_wuwa_feature_recipe(root_body)
+        self.assertFalse(root_body_recipe["hair"])
+        self.assertFalse(root_body_recipe["hair_features"])
         root_face = sp.SPMaterialSpec(
             name="MI_CustomSkin", master="wuwa",
             ancestors=["M_CharV2_Com", "MI_CharV2_Face"],
@@ -854,9 +860,53 @@ TextureParameterValues[8] =
         )
         sp.finalize_wuwa_spec(root_face)
         self.assertEqual(root_face.wuwa_family, "face")
+        root_face_recipe = sp.build_wuwa_feature_recipe(root_face)
+        self.assertFalse(root_face_recipe["hair"])
+        self.assertFalse(root_face_recipe["hair_features"])
+        # Face with a real HairUVMap + face SDF still never gets hair features.
+        face_hair_uv = sp.SPMaterialSpec(
+            name="MI_CustomFaceAlt", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Face"],
+            textures={
+                "HairUVMap": "T_Hair_HN",
+                "MaskTex": "T_Face_SDF",
+            },
+            switches={"UseSDFShadow": True},
+        )
+        sp.finalize_wuwa_spec(face_hair_uv)
+        self.assertEqual(face_hair_uv.wuwa_family, "face")
+        self.assertFalse(sp.build_wuwa_feature_recipe(face_hair_uv)["hair_features"])
+        # Genuine body role-pair fallback (real HN + _HM) still enables hair.
+        body_hair_roles = sp.SPMaterialSpec(
+            name="MI_BodyFlow", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Body"],
+            textures={
+                "HairUVMap": "T_Hair_HN",
+                "MaskTex": "T_Hair_HM",
+            },
+        )
+        sp.finalize_wuwa_spec(body_hair_roles)
+        self.assertEqual(body_hair_roles.wuwa_family, "body")
+        body_hair_recipe = sp.build_wuwa_feature_recipe(body_hair_roles)
+        self.assertFalse(body_hair_recipe["hair"])
+        self.assertTrue(body_hair_recipe["hair_features"])
+        # Face SDF SignalMask never counts as a hair mask for a body fallback.
+        body_face_sdf = sp.SPMaterialSpec(
+            name="MI_BodySdf", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Body"],
+            textures={
+                "HairUVMap": "T_Hair_HN",
+                "MaskTex": "T_Face_SDF",
+            },
+        )
+        sp.finalize_wuwa_spec(body_face_sdf)
+        self.assertFalse(sp.build_wuwa_feature_recipe(body_face_sdf)["hair_features"])
         bangs = sp.SPMaterialSpec(name="MI_Bangs", master="wuwa", ancestors=["M_CharV2_Com"])
         sp.finalize_wuwa_spec(bangs)
         self.assertEqual(bangs.wuwa_family, "hair")
+        bangs_recipe = sp.build_wuwa_feature_recipe(bangs)
+        self.assertTrue(bangs_recipe["hair"])
+        self.assertTrue(bangs_recipe["hair_features"])
         for switch_name in ("UseHairHighlight", "UseHairVCGradient"):
             with self.subTest(switch=switch_name):
                 hair_switch = sp.SPMaterialSpec(
@@ -1134,12 +1184,18 @@ StaticSwitchParameters[0] =
             self.assertTrue(cloth.get_switch("UseHairHighlight"))
             self.assertEqual(cloth.get_scalar("UseHairColorGradient"), 0.5)
             self.assertEqual(cloth.get_scalar("0_HairMaskChannel"), 0.0)
+            cloth_recipe = sp.build_wuwa_feature_recipe(cloth)
+            self.assertFalse(cloth_recipe["hair"])
+            self.assertFalse(cloth_recipe["hair_features"])
 
             face = sp.load_sp_material_spec("MI_CustomFaceProps", [td])
             self.assertIsNotNone(face)
             self.assertEqual(face.master, "wuwa")
             self.assertEqual(face.wuwa_family, "face")
             self.assertEqual(face.find_texture("signal_mask"), "T_Face_SDF")
+            face_recipe = sp.build_wuwa_feature_recipe(face)
+            self.assertFalse(face_recipe["hair"])
+            self.assertFalse(face_recipe["hair_features"])
 
             bangs = sp.load_sp_material_spec("MI_BangsProps", [td])
             self.assertEqual(bangs.wuwa_family, "hair")
@@ -1366,7 +1422,7 @@ TextureParameterValues[1] =
                 "className": "MaterialInstanceConstant",
                 "parentPath": "/Game/M_Char_Eye",
                 "master": "wuwa",
-                "wuwaFamily": "generic",
+                "wuwaFamily": "eye",
                 "blendMode": "masked",
                 "twoSided": True,
                 "isMasked": True,
@@ -1604,6 +1660,62 @@ ScalarParameterValues[1] =
             ):
                 self.assertIs(recipe[key], False)
             self.assertTrue(recipe["pbr"])
+
+    def test_wuwa_json_v2_family_trust(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "MI_BodyFlowTextures.spmat.json"
+
+            def parse_payload(payload):
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                return sp.parse_spmat_json(str(path))
+
+            payload = {
+                "formatVersion": 2,
+                "name": "MI_BodyFlowTextures",
+                "master": "wuwa",
+                "wuwaFamily": "body",
+                "blendMode": "opaque",
+                "twoSided": False,
+                "isMasked": False,
+                "ancestors": ["M_CharV2_Com", "MI_BodyFlowTextures"],
+                "textures": {
+                    "MainTex": "T_Body_D",
+                    "MaskTex": "T_Hair_HM",
+                    "HairUVMap": "T_Hair_HN",
+                },
+                "roles": {"base_map": "T_Stale"},
+                "scalars": {},
+                "vectors": {},
+                "switches": {"UseHairHighlight": True},
+            }
+            spec = parse_payload(payload)
+            # Valid non-unknown v2 wuwaFamily is trusted even when hair-like
+            # textures/switches would locally reclassify it as hair; roles are
+            # still re-derived from current textures.
+            self.assertEqual(spec.master, "wuwa")
+            self.assertEqual(spec.wuwa_family, "body")
+            self.assertEqual(spec.find_texture("base_map"), "T_Body_D")
+            self.assertEqual(spec.find_texture("signal_mask"), "T_Hair_HM")
+            self.assertEqual(spec.find_texture("hair_uv"), "T_Hair_HN")
+            recipe = sp.build_wuwa_feature_recipe(spec)
+            self.assertFalse(recipe["hair"])
+            self.assertTrue(recipe["hair_features"])
+
+            # Format-1 sidecars are reclassified from textures/switches.
+            old = dict(payload)
+            old["formatVersion"] = 1
+            stale = parse_payload(old)
+            self.assertEqual(stale.wuwa_family, "hair")
+            self.assertTrue(sp.build_wuwa_feature_recipe(stale)["hair"])
+
+            # Unknown/invalid v2 family values also fall back to reclassification.
+            for bad_family in ("unknown", "bogus", ""):
+                with self.subTest(bad_family=bad_family):
+                    bad = dict(payload)
+                    bad["wuwaFamily"] = bad_family
+                    rederived = parse_payload(bad)
+                    self.assertEqual(rederived.wuwa_family, "hair")
+                    self.assertTrue(rederived.has_role("hair_uv"))
 
     def test_wuwa_sp_and_legacy_non_regression(self):
         with tempfile.TemporaryDirectory() as td:

@@ -751,6 +751,65 @@ EWuWaFamily WuWaClassifyFamily(const FSPMaterialSpec& Spec)
 	return EWuWaFamily::Body;
 }
 
+static bool WuWaNormEndsWith(const FString& Value, const char* Suffix)
+{
+	const char* s = *Value;
+	size_t len = strlen(s);
+	size_t suffixLen = strlen(Suffix);
+	return len >= suffixLen && strcmp(s + len - suffixLen, Suffix) == 0;
+}
+
+// A genuine hair mask is an _HM texture (or a HairMask parameter), never a
+// face/eye _SDF atlas and never a shared default/placeholder texture.
+static bool WuWaIsGenuineHairMaskBinding(const FSPTextureBinding* Binding)
+{
+	if (!Binding) return false;
+	FString P = SPNormalizeParameterName(*Binding->ParameterName);
+	FString T = SPNormalizeParameterName(*Binding->TextureName);
+	const char* p = *P;
+	const char* t = *T;
+	if (!t[0] || strcmp(t, "none") == 0) return false;
+	if (strstr(t, "default") != NULL || strstr(t, "placeholder") != NULL) return false;
+	if (strstr(t, "sdf") != NULL || strstr(p, "sdf") != NULL) return false;
+	bool bTextureHM = WuWaNormEndsWith(T, "_hm");
+	bool bHairParam = strstr(p, "hairmask") != NULL ||
+		(strstr(p, "hair") != NULL && strstr(p, "mask") != NULL);
+	bool bHairTexture = strstr(t, "hair") != NULL &&
+		(bTextureHM || strstr(t, "mask") != NULL);
+	return bTextureHM || bHairParam || bHairTexture;
+}
+
+// Root M_CharV2_Com defaults bind HairUVMap to a shared placeholder texture for
+// every character part; only a real non-placeholder binding counts as hair UV.
+static bool WuWaIsGenuineHairUvBinding(const FSPTextureBinding* Binding)
+{
+	if (!Binding) return false;
+	FString P = SPNormalizeParameterName(*Binding->ParameterName);
+	FString T = SPNormalizeParameterName(*Binding->TextureName);
+	const char* p = *P;
+	const char* t = *T;
+	if (!t[0] || strcmp(t, "none") == 0) return false;
+	if (strstr(t, "default") != NULL || strstr(t, "placeholder") != NULL) return false;
+	return WuWaNormEndsWith(T, "_hn") || strstr(t, "hair") != NULL ||
+		strstr(p, "hairuv") != NULL;
+}
+
+bool WuWaHairFeaturesEnabled(const FSPMaterialSpec& Spec, EWuWaFamily Family, bool HasHairUv, bool HasSignal)
+{
+	if (Family == EWuWaFamily::Hair) return true;
+	// Never apply hair shading to face/eye/outline/stencil/effect/weapon
+	// families, even when inherited root defaults provide HairUv + SignalMask.
+	if (Family != EWuWaFamily::Body && Family != EWuWaFamily::Generic &&
+		Family != EWuWaFamily::Unknown)
+		return false;
+	if (!HasHairUv || !HasSignal) return false;
+	const FSPTextureBinding* Signal = Spec.FindBinding(ESPTextureRole::SignalMask);
+	const FSPTextureBinding* HairUv = Spec.FindBinding(ESPTextureRole::HairUv);
+	if (!WuWaIsGenuineHairMaskBinding(Signal)) return false;
+	if (!WuWaIsGenuineHairUvBinding(HairUv)) return false;
+	return true;
+}
+
 const char* WuWaFamilyName(EWuWaFamily Family)
 {
 	switch (Family)

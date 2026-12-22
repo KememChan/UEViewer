@@ -882,8 +882,8 @@ def classify_wuwa_texture_role(param_name, texture_name=None):
     return ROLE_NONE
 
 
-def derive_wuwa_roles(textures):
-    """Resolve all mapped Wuthering Waves texture roles, preferring desktop/later slots."""
+def derive_wuwa_role_bindings(textures):
+    """Resolve WuWa role -> (parameter name, texture name) bindings."""
     normalized = OrderedDict()
     for key, value in (textures or {}).items():
         nk = normalize_param_name(key)
@@ -901,7 +901,15 @@ def derive_wuwa_roles(textures):
         if previous is None or not mobile or previous[2]:
             best[role] = (param, texture, mobile, index)
     return OrderedDict(
-        (role, info[1]) for role, info in best.items() if info[1]
+        (role, (info[0], info[1])) for role, info in best.items() if info[1]
+    )
+
+
+def derive_wuwa_roles(textures):
+    """Resolve all mapped Wuthering Waves texture roles, preferring desktop/later slots."""
+    bindings = derive_wuwa_role_bindings(textures)
+    return OrderedDict(
+        (role, binding[1]) for role, binding in bindings.items()
     )
 
 
@@ -1038,15 +1046,82 @@ def classify_wuwa_family(spec):
     return WUWA_FAMILY_BODY
 
 
-def finalize_wuwa_spec(spec):
+def finalize_wuwa_spec(spec, keep_family=False):
     if spec is None:
         return None
     spec.master = MASTER_WUWA
     spec.roles = derive_wuwa_roles(spec.textures)
-    spec.wuwa_family = classify_wuwa_family(spec)
+    existing_family = getattr(spec, "wuwa_family", WUWA_FAMILY_UNKNOWN)
+    if (
+        keep_family
+        and existing_family in WUWA_FAMILY_NAMES
+        and existing_family != WUWA_FAMILY_UNKNOWN
+    ):
+        # Trust a valid non-unknown wuwaFamily from a formatVersion >= 2
+        # sidecar; roles are still re-derived from the current textures.
+        spec.wuwa_family = existing_family
+    else:
+        spec.wuwa_family = classify_wuwa_family(spec)
     if spec.blend_mode == "masked":
         spec.is_masked = True
     return spec
+
+
+def _wuwa_is_placeholder_texture_name(name):
+    norm = normalize_param_name(_texture_name_from_value(name) or "")
+    if not norm or norm == "none":
+        return True
+    return "default" in norm or "placeholder" in norm
+
+
+def _wuwa_is_genuine_hair_mask_binding(param_name, texture_name):
+    p = normalize_param_name(param_name)
+    t = normalize_param_name(_texture_name_from_value(texture_name) or "")
+    if _wuwa_is_placeholder_texture_name(t):
+        return False
+    if "sdf" in t or "sdf" in p:
+        return False
+    pc = _wuwa_compact_name(p)
+    ends_hm = t.endswith("_hm")
+    hair_param = "hairmask" in pc or ("hair" in p and "mask" in p)
+    hair_texture = "hair" in t and (ends_hm or "mask" in t)
+    return ends_hm or hair_param or hair_texture
+
+
+def _wuwa_is_genuine_hair_uv_binding(param_name, texture_name):
+    t = normalize_param_name(_texture_name_from_value(texture_name) or "")
+    if _wuwa_is_placeholder_texture_name(t):
+        return False
+    p = normalize_param_name(param_name)
+    return t.endswith("_hn") or "hair" in t or "hairuv" in p
+
+
+def wuwa_hair_features_enabled(spec):
+    """Return True when the WuWa hair feature branch should run.
+
+    Hair family always enables hair features. Other families only use the
+    role-pair fallback (HairUv + SignalMask) for body/generic/unknown when the
+    SignalMask is a genuine _HM/HairMask and HairUv is not an inherited root
+    placeholder; face/eye/outline/stencil/effect/weapon are always excluded.
+    """
+    if spec is None:
+        return False
+    family = getattr(spec, "wuwa_family", WUWA_FAMILY_UNKNOWN)
+    if family == WUWA_FAMILY_HAIR:
+        return True
+    if family not in (
+        WUWA_FAMILY_BODY, WUWA_FAMILY_GENERIC, WUWA_FAMILY_UNKNOWN,
+    ):
+        return False
+    bindings = derive_wuwa_role_bindings(getattr(spec, "textures", None) or {})
+    signal = bindings.get(ROLE_SIGNAL_MASK)
+    hair_uv = bindings.get(ROLE_HAIR_UV)
+    if not signal or not hair_uv:
+        return False
+    return (
+        _wuwa_is_genuine_hair_mask_binding(*signal)
+        and _wuwa_is_genuine_hair_uv_binding(*hair_uv)
+    )
 
 
 def build_wuwa_feature_recipe(spec):
@@ -1089,6 +1164,7 @@ def build_wuwa_feature_recipe(spec):
         "translucent": translucent,
         "two_sided": bool(spec is not None and spec.two_sided),
         "hair": family == WUWA_FAMILY_HAIR,
+        "hair_features": wuwa_hair_features_enabled(spec),
         "face": family == WUWA_FAMILY_FACE,
         "eye": family == WUWA_FAMILY_EYE,
         "effect": family == WUWA_FAMILY_EFFECT,
@@ -1183,7 +1259,15 @@ def parse_spmat_json(path):
         or "wuwaFamily" in data
         or is_wuwa_material_spec(spec)
     ):
-        finalize_wuwa_spec(spec)
+        # Sidecar format v2 records the resolved family; trust a valid
+        # non-unknown value instead of overwriting it with local reclassification
+        # (roles are still re-derived). Older/invalid/missing values fall back.
+        trust_family = (
+            format_version >= 2
+            and spec.wuwa_family in WUWA_FAMILY_NAMES
+            and spec.wuwa_family != WUWA_FAMILY_UNKNOWN
+        )
+        finalize_wuwa_spec(spec, keep_family=trust_family)
     return spec
 
 
