@@ -782,10 +782,10 @@ with tempfile.TemporaryDirectory() as wd:
     assert count_wuwa == 1, count_wuwa
     assert mat_wuwa["ueviewer_wuwa_material"] == 1
     assert mat_wuwa["ueviewer_wuwa_family"] == "body"
-    assert mat_wuwa["ueviewer_wuwa_has_alpha"] is True
+    assert mat_wuwa["ueviewer_wuwa_has_alpha"] is False
     wuwa_nodes = {n.name: n for n in mat_wuwa.node_tree.nodes}
     for expected in ("WUWA_Output", "WUWA_Principled", "WUWA_Tex_base", "WUWA_Tex_normal",
-                     "WUWA_NormalReconstruct", "WUWA_PbrSeparate", "WUWA_AlphaClip"):
+                     "WUWA_NormalReconstruct", "WUWA_PbrSeparate"):
         assert expected in wuwa_nodes, "missing WuWa node " + expected
     bsdf_wuwa = wuwa_nodes["WUWA_Principled"]
     assert bsdf_wuwa.inputs["Metallic"].is_linked
@@ -828,17 +828,12 @@ with tempfile.TemporaryDirectory() as wd:
     assert "WUWA_MatcapNormalWorld" not in wuwa_nodes
     assert wuwa_nodes["WUWA_Output"].inputs["Surface"].is_linked
     assert bsdf_wuwa.inputs["Normal"].is_linked
-    assert bsdf_wuwa.inputs["Alpha"].is_linked
+    assert not bsdf_wuwa.inputs["Alpha"].is_linked
     assert not bsdf_wuwa.inputs["Emission Color"].is_linked
-    alpha_link = bsdf_wuwa.inputs["Alpha"].links[0]
-    clip_node = alpha_link.from_node
-    assert clip_node.name == "WUWA_AlphaClip"
-    assert clip_node.operation == "GREATER_THAN"
-    assert abs(float(clip_node.inputs[1].default_value) - 0.02) < 1e-6
-    assert mat_wuwa.blend_method == "CLIP", mat_wuwa.blend_method
+    assert not wuwa_nodes.get("WUWA_AlphaClip")
+    assert mat_wuwa.blend_method == "OPAQUE", mat_wuwa.blend_method
     assert mat_wuwa.surface_render_method == "DITHERED"
     assert mat_wuwa.use_backface_culling is False
-    assert abs(float(mat_wuwa.alpha_threshold) - 0.02) < 1e-6
     base_image = wuwa_nodes["WUWA_Tex_base"].image
     normal_image = wuwa_nodes["WUWA_Tex_normal"].image
     assert base_image.colorspace_settings.name == "sRGB"
@@ -873,9 +868,9 @@ with tempfile.TemporaryDirectory() as wd:
     assert len(mat_wuwa.node_tree.nodes) == count_before_tuning
     assert all(name in {n.name for n in mat_wuwa.node_tree.nodes} for name in
                ("WUWA_Output", "WUWA_Principled", "WUWA_Tex_base", "WUWA_Tex_normal",
-                "WUWA_NormalReconstruct", "WUWA_PbrSeparate", "WUWA_AlphaClip"))
+                "WUWA_NormalReconstruct", "WUWA_PbrSeparate"))
     assert bsdf_wuwa.inputs["Base Color"].is_linked
-    assert bsdf_wuwa.inputs["Alpha"].is_linked
+    assert not bsdf_wuwa.inputs["Alpha"].is_linked
 
     param_json = {
         "formatVersion": 2,

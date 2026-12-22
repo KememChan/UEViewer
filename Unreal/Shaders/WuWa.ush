@@ -216,7 +216,9 @@ void PixelShaderMain()
 #endif
 	float alpha = clamp(baseAlpha * wuwaOpacity, 0.0, 1.0);
 #if WUWA_MASKED
-	if (alpha < wuwaClip) discard;
+	// WuWa _D alpha carries shading/mask data (often ~0.4 with 0 in UV padding);
+	// it is not a per-texel cutout mask for main garment pieces. Keep masked
+	// materials opaque instead of clipping filtered edges into transparent gaps.
 	alpha = 1.0;
 #endif
 #if WUWA_TRANSLUCENT

@@ -128,7 +128,10 @@ def _apply_wuwa_material_state(material, spec, options, has_alpha):
         masked = False
         translucent = True
     clip = _wuwa_effective_mask_clip(spec)
-    if masked:
+    if not has_alpha:
+        blend = "OPAQUE"
+        render_method = "DITHERED"
+    elif masked:
         blend = getattr(options, "blend_method", "CLIP") or "CLIP"
         render_method = "DITHERED"
     elif translucent:
@@ -259,7 +262,10 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
 
 def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):
     masked, translucent, _blend_mode = _resolve_wuwa_blend(spec, options)
-    has_alpha = bool(masked or translucent)
+    # WuWa _D alpha is shading/mask data, not a usable per-texel cutout mask
+    # for garment surfaces; keep masked pieces opaque and only blend genuinely
+    # translucent materials.
+    has_alpha = bool(translucent)
     alpha_sock = material_builder.get_principled_socket(bsdf, ["Alpha"])
     if alpha_sock is None:
         return has_alpha
@@ -279,14 +285,6 @@ def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):
         alpha_source = spn._math(
             nt, "MULTIPLY", alpha_source, float(opacity), clamp=True,
             name="WUWA_OpacityStrength", loc=(-40, 540),
-        )
-    if masked:
-        threshold = _wuwa_effective_mask_clip(spec)
-        # Explicit greater-than clip keeps masked cloth crisp under Blender 4.2's
-        # DITHERED render method instead of letting fractional alpha ghost through.
-        alpha_source = spn._math(
-            nt, "GREATER_THAN", alpha_source, threshold,
-            name="WUWA_AlphaClip", loc=(150, 540),
         )
     spn._set_or_link(nt, alpha_sock, alpha_source)
     return True
@@ -1280,6 +1278,7 @@ def update_wuwa_material_tuning(material, options):
     if material is None or not getattr(material, "use_nodes", False) or not material.node_tree:
         return False
     nt = material.node_tree
+    has_alpha = bool(material.get("ueviewer_wuwa_has_alpha", False))
     masked = bool(material.get("ueviewer_wuwa_is_masked", False))
     translucent = bool(material.get("ueviewer_wuwa_is_translucent", False))
     if "ueviewer_wuwa_two_sided" in material:
@@ -1287,7 +1286,10 @@ def update_wuwa_material_tuning(material, options):
             material.use_backface_culling = not bool(material.get("ueviewer_wuwa_two_sided", False))
         except Exception:
             pass
-    if masked:
+    if not has_alpha:
+        blend = "OPAQUE"
+        render_method = "DITHERED"
+    elif masked:
         blend = getattr(options, "blend_method", "CLIP") or "CLIP"
         render_method = "DITHERED"
     elif translucent:
@@ -1306,7 +1308,7 @@ def update_wuwa_material_tuning(material, options):
                 setattr(material, attr, value)
             except Exception:
                 pass
-    if masked and hasattr(material, "alpha_threshold"):
+    if has_alpha and masked and hasattr(material, "alpha_threshold"):
         clip = material.get("ueviewer_wuwa_opacity_clip", None)
         if clip is not None:
             try:
