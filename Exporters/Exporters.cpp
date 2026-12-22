@@ -504,6 +504,11 @@ void appSetBaseExportDirectory(const char* Dir)
 	appStrncpyz(BaseExportDir, Dir, ARRAY_COUNT(BaseExportDir));
 }
 
+const char* appGetBaseExportDirectory()
+{
+	return BaseExportDir;
+}
+
 
 const char* GetExportPath(const UObject* Obj)
 {

@@ -274,7 +274,7 @@ void UISettingsDialog::DrawExportTab()
 	ImGui::Checkbox("Export textures in DDS format when possible", &Opt.Export.ExportDdsTexture);
 
 	UITheme::DrawSectionHeader("File Layout & Overwrite Rules");
-	ImGui::Checkbox("Put all assets in one folder (model, materials, textures)", &Opt.Export.FlatExport);
+	ImGui::Checkbox("Put all assets in one folder named after the model", &Opt.Export.FlatExport);
 	ImGui::Checkbox("Export material definitions (.mat) for Blender / DCC", &Opt.Export.ExportMaterials);
 	ImGui::Checkbox("Mesh only (skip materials and textures)", &Opt.Export.ExportMeshOnly);
 	ImGui::Checkbox("Compress UEFormat (.uemodel) with GZIP", &Opt.Export.CompressUEModel);

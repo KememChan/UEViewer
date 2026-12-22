@@ -155,8 +155,9 @@ Actions and fields:
   skeletal/static mesh format settings (visible in Options), not just this one export. For `psk`
   and `uemodel`, if models are appended in the viewer, the export combines the base and appended
   scene models into one base-named model file (shared-skeleton parts keep their rig, attached
-  props are rigid-bound, materials/textures are written beside it in one flat folder by default);
-  with no appended models the single-model behavior is unchanged, and `md5`/`gltf` remain base-only.
+  props are rigid-bound, materials/textures are written beside it in one flat folder named after
+  the viewed model by default); with no appended models the single-model behavior is unchanged, and
+  `md5`/`gltf` remain base-only.
 
 State `viewer` includes object name/class, viewer kind, loaded packages, LOD/UV counts/indices,
 display flags, layout, `skeleton`, `animation` (set name, names, selected index/name, frame,
@@ -169,8 +170,9 @@ num_frames, rate, playing, loop, speed), `camera` (yaw/pitch/roll/distance/fov/m
 `skel_format` / `static_format` (`psk|md5|gltf|uemodel` or int), `texture_format`
 (`tga|tga_uncomp|png` or int), `mesh_lods`, `uncooked`, `groups`, `no_overwrite`, `materials`,
 `mesh_only`, `flat_export`, `compress_uemodel`, `save_path`, `keep_structure`. `flat_export`
-defaults to true and writes the model, materials, metadata and textures directly into the selected
-export folder instead of package-relative subfolders. `confirm` persists to `umodel.cfg`
+defaults to true and writes the model, materials, metadata and textures directly into a folder named
+after the viewed model inside the selected export folder instead of package-relative subfolders.
+`confirm` persists to `umodel.cfg`
 (like pressing OK); `cancel` discards changes.
 
 ## Tests

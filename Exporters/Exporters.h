@@ -26,6 +26,7 @@ bool ExportObject(const UObject* Obj);
 
 // path
 void appSetBaseExportDirectory(const char* Dir);
+const char* appGetBaseExportDirectory();
 const char* GetExportPath(const UObject* Obj);
 
 const char* GetExportFileName(const UObject* Obj, const char* fmt, ...);

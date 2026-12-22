@@ -278,10 +278,11 @@ For a skeletal base, inspect each part's `FMeshAttachment*` from
   which recursively writes `.mat`, `.props.txt` and textures through
   `ExportMaterial`. Because the combined mesh's sections reference the original
   material pointers, all appended models' materials/textures are included. By
-  default (`FlatExport` enabled) the model, materials, metadata and textures are
-  written directly into the selected export folder so the Blender addon can
-  discover them immediately; disabling `FlatExport` restores the legacy
-  package-relative directory tree. Duplicate flat file names keep the first
+  default (`FlatExport` enabled) viewer exports create a folder named after the
+  viewed model inside the selected export folder and write the model, materials,
+  metadata and textures directly into it so the Blender addon can discover them
+  immediately; disabling `FlatExport` restores the legacy package-relative
+  directory tree. Duplicate flat file names keep the first
   exported object deterministically. `GExportMeshOnly` continues to
   suppress material/texture files. `GCompressUEModel` / `GExportLods` keep their
   current meaning.

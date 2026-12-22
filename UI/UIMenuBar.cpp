@@ -31,6 +31,38 @@ enum ECombinedExportResult
 	CER_Error,
 };
 
+// Viewed-model exports go into a fresh folder named after the viewed model
+// inside the configured export directory. All loose assets (model, materials,
+// textures) stay directly inside that folder for the Blender add-on.
+struct FScopedViewedExportFolder
+{
+	FString SavedBaseDir;
+	bool bChanged;
+
+	FScopedViewedExportFolder(const char* ModelName)
+	{
+		bChanged = false;
+		SavedBaseDir = appGetBaseExportDirectory();
+		if (SavedBaseDir.IsEmpty()) SavedBaseDir = ".";
+		if (!ModelName || !ModelName[0]) return;
+		char SafeName[256];
+		appSanitizeFileName(ModelName, SafeName, ARRAY_COUNT(SafeName));
+		if (!SafeName[0] || !strcmp(SafeName, ".") || !strcmp(SafeName, "..")) return;
+		FString Folder = SavedBaseDir;
+		if (Folder.Len() && Folder[Folder.Len() - 1] != '/' && Folder[Folder.Len() - 1] != '\\')
+			Folder += "/";
+		Folder += SafeName;
+		if (!appPathIsContained(*SavedBaseDir, *Folder)) return;
+		appSetBaseExportDirectory(*Folder);
+		bChanged = true;
+	}
+
+	~FScopedViewedExportFolder()
+	{
+		if (bChanged) appSetBaseExportDirectory(*SavedBaseDir);
+	}
+};
+
 static ECombinedExportResult TryExportCombinedModel(CObjectViewer* viewer, EViewedExportFormat Format, FString& errorOut)
 {
 	if (Format != VEF_PSK && Format != VEF_UEMODEL)
@@ -91,6 +123,7 @@ static void ExportViewedModel(CObjectViewer* viewer, EViewedExportFormat Format)
 		return;
 	}
 
+	FScopedViewedExportFolder ExportFolder(Obj->Name);
 	FString CombinedErr;
 	ECombinedExportResult CombinedResult = TryExportCombinedModel(viewer, Format, CombinedErr);
 	if (CombinedResult == CER_Ok)
@@ -180,6 +213,7 @@ bool ExportViewedModelAuto(CObjectViewer* viewer, const char* format, const char
 	GSettings.Export.StaticMeshFormat = MeshFmt;
 	GSettings.Export.Apply();
 
+	FScopedViewedExportFolder ExportFolder(Obj->Name);
 	FString CombinedErr;
 	ECombinedExportResult CombinedResult = TryExportCombinedModel(viewer, Fmt, CombinedErr);
 	if (CombinedResult == CER_Ok)
