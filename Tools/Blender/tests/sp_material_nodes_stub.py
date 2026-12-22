@@ -264,6 +264,7 @@ import sp_material_spec as sp
 import sp_material_nodes as spn
 import material_builder as mb
 
+
 class FakeMaterial(dict):
     def __init__(self, name):
         super().__init__()
@@ -274,8 +275,10 @@ class FakeMaterial(dict):
         self.shadow_method = "OPAQUE"
         self.surface_render_method = "DITHERED"
         self.use_backface_culling = False
+
     def __bool__(self):
         return True
+
 
 class Options:
     invert_normal_y = True
@@ -286,10 +289,45 @@ class Options:
     blend_method = "CLIP"
     workflow = "AUTO"
 
+
+def _allowed_simple_types():
+    return {"OUTPUTMATERIAL", "BSDFPRINCIPLED", "TEXIMAGE", "NORMALMAP", "GROUP", "MATH"}
+
+
+def _assert_simple_material(mat, label):
+    nodes = list(mat.node_tree.nodes)
+    types = {n.type for n in nodes}
+    disallowed = types - _allowed_simple_types()
+    assert not disallowed, f"{label}: unexpected node types {disallowed}"
+    bsdf = next(n for n in nodes if n.type == "BSDFPRINCIPLED")
+    for sock_name in ("Roughness", "Metallic", "Specular IOR Level", "Specular",
+                      "Anisotropic IOR Level", "Anisotropic", "Anisotropic Rotation"):
+        sock = bsdf.inputs.get(sock_name)
+        if sock is not None:
+            assert not sock.is_linked, f"{label}: {sock_name} must not be linked"
+    emis_sock = bsdf.inputs.get("Emission Color")
+    if emis_sock is not None:
+        assert not emis_sock.is_linked, f"{label}: emission color must not be linked"
+        assert tuple(emis_sock.default_value[:3]) == (0.0, 0.0, 0.0), f"{label}: emission color not black"
+    emis_strength = bsdf.inputs.get("Emission Strength")
+    if emis_strength is not None:
+        assert not emis_strength.is_linked, f"{label}: emission strength must not be linked"
+        assert float(emis_strength.default_value) == 0.0, f"{label}: emission strength must be 0"
+    for node in nodes:
+        lname = node.name.lower()
+        for forbidden in ("fire", "glitter", "reactor", "fresnel", "wet", "rain", "drip",
+                          "matcap", "face", "hair", "crown", "tuning", "time", "mra",
+                          "jitter", "toon", "aniso", "eye"):
+            assert forbidden not in lname, f"{label}: forbidden node {node.name}"
+        if node.type == "TEXIMAGE":
+            assert node.name in ("SP_Tex_base_map", "SP_Tex_normal_map") or len(nodes) <= 10
+    return bsdf
+
+
 with tempfile.TemporaryDirectory() as td:
     names = ["T_Base_D", "T_Normal_N", "T_MRA", "T_LB", "T_Aniso", "T_Wet", "T_Drips", "T_Rain",
              "T_Fire", "T_Distort", "T_GlitterMask", "T_Glitter", "T_Grad", "T_HairMask",
-             "T_Crown", "T_Jitter", "T_HairShadow", "T_FaceLine", "T_Matcap"]
+             "T_Crown", "T_Jitter", "T_HairShadow", "T_FaceLine", "T_Matcap", "T_Opacity_O"]
     for n in names:
         Path(td, n + ".png").write_bytes(b"png")
     spec = sp.SPMaterialSpec(
@@ -332,35 +370,32 @@ with tempfile.TemporaryDirectory() as td:
     ok = spn.build_silverpalace_material(mat, spec, [td], options)
     assert ok, "build failed"
     node_names = {n.name for n in mat.node_tree.nodes}
-    assert "SP_FresnelRim" not in node_names, "missing Fresnel vectors must not add rim emission"
-    for expected in ["SP_Output", "SP_Principled", "SP_Tuning", "SP_Time", "SP_Tex_base_map",
-                     "SP_Tex_mra_map", "SP_NormalConverter", "SP_NormalMap", "SP_LBO", "SP_MRASeparate",
-                     "SP_WetMaskBW", "SP_FireMapping", "SP_GlitterMaskBW", "SP_MatcapMix", "SP_FaceLineBW"]:
-        if expected in ("SP_LBO",):
-            continue
+    assert "SP_FresnelRim" not in node_names
+    for expected in ("SP_Output", "SP_Principled", "SP_Tex_base_map", "SP_Tex_normal_map",
+                     "SP_NormalConverter", "SP_NormalMap", "SP_OpacityStrength"):
         assert expected in node_names, "missing node " + expected
-    # Nonzero Tilling&Offset ZW offsets must be passed into Mapping offsets.
-    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_GlitterMapping_OffX").inputs[1].default_value - 0.4) < 1e-6
-    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_DripsMapping_OffX").inputs[1].default_value - 0.25) < 1e-6
-    assert abs(next(n for n in mat.node_tree.nodes if n.name == "SP_RainMapping_OffX").inputs[1].default_value - 0.3) < 1e-6
     assert mat["ueviewer_sp_material"] == 1
     assert mat["ueviewer_sp_master"] == "character_pbr"
     assert mat.use_backface_culling is False
     assert mat.blend_method == "CLIP"
-    # update live tuning
-    options.specular_scale = 0.75
-    options.roughness_offset = 0.2
-    options.emissive_multiplier = 2.0
+    assert mat["ueviewer_sp_has_alpha"] is True
+    bsdf = _assert_simple_material(mat, "MI_All")
+    assert bsdf.inputs["Base Color"].is_linked
+    assert bsdf.inputs["Normal"].is_linked
+    assert bsdf.inputs["Alpha"].is_linked
+    image_nodes = [n for n in mat.node_tree.nodes if n.type == "TEXIMAGE"]
+    assert {n.name for n in image_nodes} == {"SP_Tex_base_map", "SP_Tex_normal_map"}
+    # Live tuning must only update normal converter and blend mode; no emission.
+    node_count_before = len(mat.node_tree.nodes)
     options.invert_normal_y = False
     options.reconstruct_normal_z = False
     options.blend_method = "HASHED"
     assert spn.update_sp_material_tuning(mat, options)
-    tuning = next(n for n in mat.node_tree.nodes if n.name == "SP_Tuning")
-    assert abs(tuning.inputs["Specular Scale"].default_value - 0.75) < 1e-6
-    assert abs(tuning.inputs["Roughness Offset"].default_value - 0.2) < 1e-6
-    assert abs(tuning.inputs["Emissive Multiplier"].default_value - 2.0) < 1e-6
+    assert len(mat.node_tree.nodes) == node_count_before
     assert mat.blend_method == "HASHED"
-    # material_builder dispatch through JSON sidecar
+    _assert_simple_material(mat, "MI_All updated")
+
+    # Material_builder dispatch through JSON sidecar also creates simple graph.
     with open(Path(td) / "MI_Dispatch.spmat.json", "w", encoding="utf-8") as f:
         json.dump({
             "formatVersion": 1, "name": "MI_Dispatch", "master": "skin",
@@ -376,11 +411,13 @@ with tempfile.TemporaryDirectory() as td:
     assert count == 1
     assert mat2["ueviewer_sp_material"] == 1
     assert mat2["ueviewer_sp_master"] == "skin"
-    options.specular_scale = 0.5
+    bsdf2 = _assert_simple_material(mat2, "MI_Dispatch")
+    assert bsdf2.inputs["Base Color"].is_linked
+    assert bsdf2.inputs["Alpha"].is_linked
     assert mb.update_material_shader_params(mat2, options)
-    tuning2 = next(n for n in mat2.node_tree.nodes if n.name == "SP_Tuning")
-    assert abs(tuning2.inputs["Specular Scale"].default_value - 0.5) < 1e-6
-    # HairFire fallback + translucent
+    _assert_simple_material(mat2, "MI_Dispatch updated")
+
+    # HairFire fallback + translucent: no fire/emission graph.
     options.blend_method = "CLIP"
     mat3 = FakeMaterial("MI_Fire")
     spec_fire = sp.SPMaterialSpec(name="MI_Fire", master="hair_fire", blend_mode="translucent", two_sided=True, textures={}, roles={},
@@ -389,25 +426,27 @@ with tempfile.TemporaryDirectory() as td:
     assert spn.build_silverpalace_material(mat3, spec_fire, [td], options)
     assert mat3["ueviewer_sp_master"] == "hair_fire"
     assert mat3.blend_method == "BLEND"
-    # Opaque Eye material must not be forced into an alpha/CLIP path.
+    _assert_simple_material(mat3, "MI_Fire")
+    assert not any(n.type == "TEXIMAGE" for n in mat3.node_tree.nodes)
+
+    # Opaque Eye material must not be forced into an alpha path.
     mat_eye = FakeMaterial("MI_EyeOpaque")
     spec_eye = sp.SPMaterialSpec(name="MI_EyeOpaque", master="eye", blend_mode="opaque", is_masked=False,
                                  textures={}, roles={}, scalars={}, vectors={}, ancestors=["M_Eye"])
     assert spn.build_silverpalace_material(mat_eye, spec_eye, [td], options)
     assert mat_eye.blend_method == "OPAQUE", mat_eye.blend_method
     assert not mat_eye.get("ueviewer_sp_has_alpha", False)
-    bsdf_eye = next(n for n in mat_eye.node_tree.nodes if n.name == "SP_Principled")
+    bsdf_eye = _assert_simple_material(mat_eye, "MI_EyeOpaque")
     assert not bsdf_eye.inputs.get("Alpha").is_linked
-    # GeneralReactor / FlowLight builds emissive graph instead of legacy material.
-    for n in ("T_Gravity", "T_Noise", "T_FlowNoise", "T_FlowMask"):
-        Path(td, n + ".png").write_bytes(b"png")
+
+    # GeneralReactor / FlowLight must not add emissive reactor nodes.
     mat_reactor = FakeMaterial("MI_Reactor")
     spec_reactor = sp.SPMaterialSpec(
         name="MI_Reactor", master="reactor", blend_mode="masked", is_masked=True,
-        textures={"Central Tex": "T_Gravity", "Refraction Map": "T_Noise",
-                  "FlowLight_ColorTex": "T_FlowNoise", "FlowLight_Mask": "T_FlowMask"},
-        roles={"reactor_central_tex": "T_Gravity", "reactor_refraction_map": "T_Noise",
-               "reactor_flow_color": "T_FlowNoise", "reactor_flow_mask": "T_FlowMask"},
+        textures={"Central Tex": "T_Grad", "Refraction Map": "T_Normal_N",
+                  "FlowLight_ColorTex": "T_Fire", "FlowLight_Mask": "T_LB"},
+        roles={"reactor_central_tex": "T_Grad", "reactor_refraction_map": "T_Normal_N",
+               "reactor_flow_color": "T_Fire", "reactor_flow_mask": "T_LB"},
         scalars={"Central Tex Total Intensity": 3.0, "Refraction Strength": 1.0},
         vectors={"Center Color Tint": (0.37, 0.33, 1.0, 1.0),
                  "Edge Color Tint": (0.0, 0.0, 0.0, 1.0),
@@ -416,9 +455,30 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert spn.build_silverpalace_material(mat_reactor, spec_reactor, [td], options)
     reactor_nodes = {n.name for n in mat_reactor.node_tree.nodes}
-    for expected in ("SP_ReactorCentralLum", "SP_ReactorTint", "SP_ReactorCentralGlow",
-                     "SP_ReactorFlowTint", "SP_ReactorFlowMaskBW", "SP_ReactorGlow"):
-        assert expected in reactor_nodes, "missing reactor node " + expected
-    assert "SP_FresnelRim" not in reactor_nodes
+    assert "SP_ReactorGlow" not in reactor_nodes
+    assert not any("reactor" in n.lower() for n in reactor_nodes)
+    assert not any("fire" in n.lower() for n in reactor_nodes)
     assert mat_reactor["ueviewer_sp_master"] == "reactor"
+    _assert_simple_material(mat_reactor, "MI_Reactor")
+
+    # Legacy/generic path: base texture, normal map, opacity only; no emission/roughness graph.
+    mat_generic = FakeMaterial("MI_Generic")
+    info = mb.MaterialInfo("MI_Generic")
+    info.diffuse = "T_Base_D"
+    info.normal = "T_Normal_N"
+    info.opacity = "T_Opacity_O"
+    info.emissive = "T_Fire"
+    info.emissive_color = (1.0, 0.2, 0.1, 1.0)
+    info.specular = "T_GlitterMask"
+    info.spec_power = "T_MRA"
+    info.mask = "T_LB"
+    info.pbr_material = True
+    mb.build_shader_tree(mat_generic, info, [td], options)
+    bsdf_gen = _assert_simple_material(mat_generic, "MI_Generic")
+    assert bsdf_gen.inputs["Base Color"].is_linked
+    assert bsdf_gen.inputs["Normal"].is_linked
+    assert bsdf_gen.inputs["Alpha"].is_linked
+    gen_nodes = {n.name for n in mat_generic.node_tree.nodes}
+    assert not any("emission" in n.lower() or "fire" in n.lower() for n in gen_nodes)
+    assert mat_generic.blend_method == "CLIP"
     print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))
