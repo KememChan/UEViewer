@@ -688,6 +688,780 @@ TextureParameterValues[8] =
             self.assertEqual(stale.find_texture("base_map"), "T_Cloth01_D")
             self.assertEqual(stale.find_texture("normal_map"), "T_Cloth01_N")
 
+    def test_wuwa_roles_and_family(self):
+        self.assertEqual(sp.WUWA_FAMILY_UNKNOWN, "unknown")
+        self.assertEqual(sp.WUWA_FAMILY_GENERIC, "generic")
+        self.assertEqual(sp.WUWA_FAMILY_BODY, "body")
+        self.assertEqual(sp.WUWA_FAMILY_HAIR, "hair")
+        self.assertEqual(sp.WUWA_FAMILY_FACE, "face")
+        self.assertEqual(sp.WUWA_FAMILY_EYE, "eye")
+        self.assertEqual(sp.WUWA_FAMILY_OUTLINE, "outline")
+        self.assertEqual(sp.WUWA_FAMILY_STENCIL, "stencil")
+        self.assertEqual(sp.WUWA_FAMILY_WEAPON, "weapon")
+        self.assertEqual(sp.WUWA_FAMILY_EFFECT, "effect")
+        self.assertEqual(sp.ROLE_TYPE_MASK, "type_mask")
+        self.assertEqual(sp.ROLE_REGION_ID, "region_id")
+        self.assertEqual(sp.ROLE_RAMP, "ramp")
+        self.assertEqual(sp.ROLE_SIGNAL_MASK, "signal_mask")
+        self.assertEqual(sp.ROLE_HAIR_UV, "hair_uv")
+        self.assertEqual(sp.ROLE_EYE_EM, "eye_em")
+        self.assertEqual(sp.ROLE_EYE_HIGHLIGHT, "eye_highlight")
+        self.assertEqual(sp.ROLE_SECOND_MAP, "second_map")
+        self.assertEqual(sp.ROLE_NOISE_MASK, "noise_mask")
+        self.assertEqual(sp.ROLE_FX_MAP, "fx_map")
+        self.assertEqual(sp.ROLE_DETAIL_MAP, "detail_map")
+        self.assertEqual(sp.ROLE_DISSOLVE_MAP, "dissolve_map")
+
+        cases = [
+            ("MainTex", "T_X_D", "base_map"),
+            ("Normal_Roughness_Metallic", "T_X_N", "normal_map"),
+            ("TypeMask", "T_X_FTM", "type_mask"),
+            ("RegionIDTex", "T_X_RGID", "region_id"),
+            ("Ramp", "T_Skin", "ramp"),
+            ("MatCapTex", "T_MC", "matcap"),
+            ("MaskTex", "T_Face_SDF", "signal_mask"),
+            ("HairUVMap", "T_Hair_HN", "hair_uv"),
+            ("EM", "T_Eye_EM", "eye_em"),
+            ("HeightLightMap", "T_Eye_EG", "eye_highlight"),
+            ("Second_RGB", "T_Second_D", "second_map"),
+            ("R_Noise_A_Mask", "T_Mask", "noise_mask"),
+            ("Down01_FX", "T_Down01_FX", "fx_map"),
+            ("DetailTex", "T_Detail", "detail_map"),
+            ("DissolveTex", "T_Dissolve", "dissolve_map"),
+            ("?Mobile?TypeMask", "T_X_FTM", "type_mask"),
+            ("?Mobile?EM", "T_Eye", "eye_em"),
+            ("Mask Tex", "T_Face", "signal_mask"),
+            ("Height Light Map", "T_Eye", "eye_highlight"),
+            ("Hair UV Map", "T_Hair", "hair_uv"),
+            ("R Noise A Mask", "T_Mask", "noise_mask"),
+            ("Aux", "T_X_D", "base_map"),
+            ("Aux", "T_X_N", "normal_map"),
+            ("Aux", "T_X_RGID", "region_id"),
+            ("Aux", "T_X_FTM", "type_mask"),
+            ("Aux", "T_X_SDF", "signal_mask"),
+            ("Aux", "T_X_HM", "signal_mask"),
+            ("Aux", "T_X_HN", "hair_uv"),
+            ("Aux", "T_X_EM", "eye_em"),
+            ("Aux", "T_X_EG", "eye_highlight"),
+            ("UnknownAux", "T_X", "none"),
+        ]
+        for param, tex, expected in cases:
+            with self.subTest(param=param, tex=tex):
+                self.assertEqual(sp.classify_wuwa_texture_role(param, tex), expected)
+
+        textures = {
+            "MainTex": "T_Body_D",
+            "Normal_Roughness_Metallic": "T_Body_N",
+            "TypeMask": "T_Body_FTM",
+            "RegionIDTex": "T_Body_RGID",
+            "Ramp": "T_Ramp",
+            "MatCapTex": "T_MC",
+            "MaskTex": "T_Face_SDF",
+            "HairUVMap": "T_Hair_HN",
+            "EM": "T_Eye_EM",
+            "HeightLightMap": "T_Eye_EG",
+            "Second_RGB": "T_Second_D",
+            "R_Noise_A_Mask": "T_Mask",
+            "Down01_FX": "T_Down01_FX",
+            "DetailTex": "T_Detail",
+            "DissolveTex": "T_Dissolve",
+        }
+        roles = sp.derive_wuwa_roles(textures)
+        expected = {
+            "base_map": "T_Body_D",
+            "normal_map": "T_Body_N",
+            "type_mask": "T_Body_FTM",
+            "region_id": "T_Body_RGID",
+            "ramp": "T_Ramp",
+            "matcap": "T_MC",
+            "signal_mask": "T_Face_SDF",
+            "hair_uv": "T_Hair_HN",
+            "eye_em": "T_Eye_EM",
+            "eye_highlight": "T_Eye_EG",
+            "second_map": "T_Second_D",
+            "noise_mask": "T_Mask",
+            "fx_map": "T_Down01_FX",
+            "detail_map": "T_Detail",
+            "dissolve_map": "T_Dissolve",
+        }
+        self.assertEqual(set(roles.keys()), set(expected.keys()))
+        for role, name in expected.items():
+            self.assertEqual(roles[role], name)
+
+        # Mobile entries do not override desktop entries; later equal entries win.
+        preferred = sp.derive_wuwa_roles({
+            "MainTex": "T_Desktop_D",
+            "?Mobile?MainTex": "T_Mobile_D",
+            "TypeMask": "T_First_FTM",
+            "FTM": "T_Leaf_FTM",
+        })
+        self.assertEqual(preferred["base_map"], "T_Desktop_D")
+        self.assertEqual(preferred["type_mask"], "T_Leaf_FTM")
+
+        # Default spec constructor stays compatible with existing callers.
+        plain = sp.SPMaterialSpec()
+        self.assertFalse(plain.is_wuwa)
+        self.assertEqual(plain.wuwa_family, "unknown")
+        self.assertFalse(plain.get_switch("UsePBR"))
+        self.assertTrue(plain.get_switch("UsePBR", True))
+
+        generic = sp.SPMaterialSpec(name="MI_Generic", master="wuwa", ancestors=["M_Generic_Test"])
+        sp.finalize_wuwa_spec(generic)
+        self.assertEqual(generic.master, "wuwa")
+        self.assertTrue(generic.is_wuwa)
+        self.assertEqual(generic.wuwa_family, "generic")
+        body = sp.SPMaterialSpec(name="MI_Body", master="wuwa", ancestors=["M_CharV2_Com"])
+        sp.finalize_wuwa_spec(body)
+        self.assertEqual(body.wuwa_family, "body")
+        hair = sp.SPMaterialSpec(
+            name="MI_Hair", master="wuwa", ancestors=["M_CharV2_Com"],
+            textures={"HairUVMap": "T_Hair_HN"},
+        )
+        sp.finalize_wuwa_spec(hair)
+        self.assertEqual(hair.wuwa_family, "hair")
+        self.assertTrue(hair.has_role("hair_uv"))
+
+    def test_wuwa_root_defaults_switches_and_props_chain(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharV2_Com.props.txt").write_text("""CollectedScalarParameters[0] =
+{
+    Value=0.3 Name=RampInt
+}
+CollectedVectorParameters[0] =
+{
+    {R=1,G=1,B=1,A=1} Name=BaseColorTint
+}
+CollectedTextureParameters[0] =
+{
+    Texture=Texture2D'/Game/T/T_Root_D.T_Root_D' Name=MainTex
+}
+StaticSwitchParameters[0] =
+{
+    Value=true ParameterInfo={Name=UseRampColor} bOverride=true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_CharV2_Body.props.txt").write_text("""Parent = Material3'/Game/M_CharV2_Com.M_CharV2_Com'
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UsePBR }
+    Value = true
+    bOverride = true
+}
+StaticSwitchParameters[1] =
+{
+    ParameterInfo = { Name=UseDefaultOverride }
+    Value = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_TestCloth.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'
+BlendMode = BLEND_Masked (1)
+TwoSided = true
+OpacityMaskClipValue = 0.3
+ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=RampInt }
+        ParameterValue = 0.7
+        ParameterName = None
+    }
+}
+TextureParameterValues[8] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_TestCloth_D.T_TestCloth_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=TypeMask }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_TestCloth_FTM.T_TestCloth_FTM'
+        ParameterName = None
+    }
+    TextureParameterValues[2] =
+    {
+        ParameterInfo = { Name=RegionIDTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_TestCloth_RGID.T_TestCloth_RGID'
+        ParameterName = None
+    }
+    TextureParameterValues[3] =
+    {
+        ParameterInfo = { Name=Normal_Roughness_Metallic }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_TestCloth_N.T_TestCloth_N'
+        ParameterName = None
+    }
+    TextureParameterValues[4] =
+    {
+        ParameterInfo = { Name=Ramp }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_Skin.T_Skin'
+        ParameterName = None
+    }
+    TextureParameterValues[5] =
+    {
+        ParameterInfo = { Name=MatCapTex }
+        ParameterValue = Texture2D'/Game/Aki/Cloth/T_MC.T_MC'
+        ParameterName = None
+    }
+    TextureParameterValues[6] =
+    {
+        ParameterInfo = { Name=R_Noise_A_Mask }
+        ParameterValue = Texture2D'/Game/Aki/T_DefaultMaskGreen_M.T_DefaultMaskGreen_M'
+        ParameterName = None
+    }
+    TextureParameterValues[7] =
+    {
+        ParameterInfo = { Name=Second_RGB }
+        ParameterValue = Texture2D'/Game/Aki/T_DefaultColorWhite_D.T_DefaultColorWhite_D'
+        ParameterName = None
+    }
+}
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseHairHighlight }
+    Value = true
+    bOverride = false
+}
+""", encoding="utf-8")
+
+            parent = sp.load_sp_material_spec("MI_CharV2_Body", [td])
+            self.assertIsNotNone(parent)
+            self.assertEqual(parent.master, "wuwa")
+            self.assertTrue(parent.is_wuwa)
+            self.assertEqual(parent.wuwa_family, "body")
+            self.assertAlmostEqual(parent.get_scalar("RampInt"), 0.3)
+            self.assertEqual(parent.get_vector("BaseColorTint"), (1.0, 1.0, 1.0, 1.0))
+            self.assertEqual(parent.find_texture("base_map"), "T_Root_D")
+            self.assertTrue(parent.get_switch("UseRampColor"))
+            self.assertTrue(parent.get_switch("UsePBR"))
+            self.assertTrue(parent.get_switch("UseDefaultOverride"))
+
+            spec = sp.load_sp_material_spec("MI_TestCloth", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "wuwa")
+            self.assertTrue(spec.is_wuwa)
+            self.assertEqual(spec.wuwa_family, "body")
+            self.assertTrue(spec.get_switch("UseRampColor"))
+            self.assertTrue(spec.get_switch("UsePBR"))
+            self.assertTrue(spec.get_switch("usedefaultoverride"))
+            self.assertFalse(spec.get_switch("UseHairHighlight"))
+            self.assertFalse(spec.get_switch("MissingSwitch"))
+            self.assertTrue(spec.get_switch("MissingSwitch", True))
+            self.assertAlmostEqual(spec.get_scalar("RampInt"), 0.7)
+            self.assertEqual(spec.get_vector("BaseColorTint"), (1.0, 1.0, 1.0, 1.0))
+            self.assertEqual(spec.blend_mode, "masked")
+            self.assertTrue(spec.is_masked)
+            self.assertTrue(spec.two_sided)
+            self.assertAlmostEqual(spec.opacity_mask_clip, 0.3)
+            expected_roles = {
+                "base_map": "T_TestCloth_D",
+                "normal_map": "T_TestCloth_N",
+                "type_mask": "T_TestCloth_FTM",
+                "region_id": "T_TestCloth_RGID",
+                "ramp": "T_Skin",
+                "matcap": "T_MC",
+                "noise_mask": "T_DefaultMaskGreen_M",
+                "second_map": "T_DefaultColorWhite_D",
+            }
+            for role, name in expected_roles.items():
+                with self.subTest(role=role):
+                    self.assertEqual(spec.find_texture(role), name)
+            self.assertEqual(set(spec.roles.keys()), set(expected_roles.keys()))
+
+    def test_wuwa_families_and_parameter_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            def write_root(name):
+                (Path(td) / (name + ".props.txt")).write_text(
+                    "BlendMode = BLEND_Opaque (0)\n", encoding="utf-8"
+                )
+
+            def write_leaf(name, parent, body=""):
+                text = "Parent = Material3'/Game/%s.%s'\n%s" % (parent, parent, body)
+                (Path(td) / (name + ".props.txt")).write_text(text, encoding="utf-8")
+
+            write_root("M_CharV2_Com")
+            write_leaf("MI_HairProps", "M_CharV2_Com", """TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=HairUVMap }
+        ParameterValue = Texture2D'/Game/T/T_Hair_HN.T_Hair_HN'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=MaskTex }
+        ParameterValue = Texture2D'/Game/T/T_Hair_HM.T_Hair_HM'
+        ParameterName = None
+    }
+}
+""")
+            hair = sp.load_sp_material_spec("MI_HairProps", [td])
+            self.assertIsNotNone(hair)
+            self.assertEqual(hair.master, "wuwa")
+            self.assertEqual(hair.wuwa_family, "hair")
+            self.assertEqual(hair.find_texture("hair_uv"), "T_Hair_HN")
+            self.assertEqual(hair.find_texture("signal_mask"), "T_Hair_HM")
+
+            write_leaf("MI_FaceSwitch", "M_CharV2_Com", """StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseFaceRamp }
+    Value = true
+    bOverride = true
+}
+""")
+            face = sp.load_sp_material_spec("MI_FaceSwitch", [td])
+            self.assertIsNotNone(face)
+            self.assertEqual(face.master, "wuwa")
+            self.assertEqual(face.wuwa_family, "face")
+            self.assertTrue(face.get_switch("UseFaceRamp"))
+
+            write_leaf("MI_FaceSdf", "M_CharV2_Com", """TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MaskTex }
+        ParameterValue = Texture2D'/Game/T/T_Face_SDF.T_Face_SDF'
+        ParameterName = None
+    }
+}
+""")
+            face_sdf = sp.load_sp_material_spec("MI_FaceSdf", [td])
+            self.assertIsNotNone(face_sdf)
+            self.assertEqual(face_sdf.master, "wuwa")
+            self.assertEqual(face_sdf.wuwa_family, "face")
+            self.assertEqual(face_sdf.find_texture("signal_mask"), "T_Face_SDF")
+
+            write_root("M_Char_Eye")
+            write_leaf("MI_EyeProps", "M_Char_Eye", """TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=EM }
+        ParameterValue = Texture2D'/Game/T/T_Eye_EM.T_Eye_EM'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=HeightLightMap }
+        ParameterValue = Texture2D'/Game/T/T_Eye_EG.T_Eye_EG'
+        ParameterName = None
+    }
+}
+""")
+            eye = sp.load_sp_material_spec("MI_EyeProps", [td])
+            self.assertIsNotNone(eye)
+            self.assertEqual(eye.master, "wuwa")
+            self.assertEqual(eye.wuwa_family, "eye")
+            self.assertEqual(eye.find_texture("eye_em"), "T_Eye_EM")
+            self.assertEqual(eye.find_texture("eye_highlight"), "T_Eye_EG")
+
+            write_root("M_CharacterOutline")
+            write_leaf("MI_OutlineProps", "M_CharacterOutline")
+            outline = sp.load_sp_material_spec("MI_OutlineProps", [td])
+            self.assertIsNotNone(outline)
+            self.assertEqual(outline.master, "wuwa")
+            self.assertEqual(outline.wuwa_family, "outline")
+
+            write_root("M_WriteStencil")
+            write_leaf("MI_StencilProps", "M_WriteStencil")
+            stencil = sp.load_sp_material_spec("MI_StencilProps", [td])
+            self.assertIsNotNone(stencil)
+            self.assertEqual(stencil.master, "wuwa")
+            self.assertEqual(stencil.wuwa_family, "stencil")
+
+            write_root("M_Weapon_Test")
+            write_leaf("MI_WeaponProps", "M_Weapon_Test", """TextureParameterValues[3] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_Weapon_D.T_Weapon_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=Normal_Roughness_Metallic }
+        ParameterValue = Texture2D'/Game/T/T_Weapon_N.T_Weapon_N'
+        ParameterName = None
+    }
+    TextureParameterValues[2] =
+    {
+        ParameterInfo = { Name=MatCapTex }
+        ParameterValue = Texture2D'/Game/T/T_Weapon_MC.T_Weapon_MC'
+        ParameterName = None
+    }
+}
+""")
+            weapon = sp.load_sp_material_spec("MI_WeaponProps", [td])
+            self.assertIsNotNone(weapon)
+            self.assertEqual(weapon.master, "wuwa")
+            self.assertEqual(weapon.wuwa_family, "weapon")
+            self.assertEqual(weapon.find_texture("matcap"), "T_Weapon_MC")
+
+            write_root("M_Effect_Test")
+            write_leaf("MI_EffectFxProps", "M_Effect_Test", """TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_Effect_D.T_Effect_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=FxMap }
+        ParameterValue = Texture2D'/Game/T/T_Effect_FX.T_Effect_FX'
+        ParameterName = None
+    }
+}
+""")
+            effect = sp.load_sp_material_spec("MI_EffectFxProps", [td])
+            self.assertIsNotNone(effect)
+            self.assertEqual(effect.master, "wuwa")
+            self.assertEqual(effect.wuwa_family, "effect")
+            self.assertEqual(effect.find_texture("fx_map"), "T_Effect_FX")
+            recipe = sp.build_wuwa_feature_recipe(effect)
+            self.assertTrue(recipe["effect"])
+            self.assertTrue(recipe["fx_map"])
+
+            write_root("M_Effect_Translucent")
+            write_leaf("MI_EffectBlendProps", "M_Effect_Translucent", """BlendMode = BLEND_Translucent (2)
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_Effect_D.T_Effect_D'
+        ParameterName = None
+    }
+}
+""")
+            effect_blend = sp.load_sp_material_spec("MI_EffectBlendProps", [td])
+            self.assertIsNotNone(effect_blend)
+            self.assertEqual(effect_blend.master, "wuwa")
+            self.assertEqual(effect_blend.wuwa_family, "effect")
+            self.assertTrue(sp.build_wuwa_feature_recipe(effect_blend)["translucent"])
+
+            write_leaf("MI_ParameterOnlyProps", "M_CharV2_Com", """ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=RampInt }
+        ParameterValue = 0.5
+        ParameterName = None
+    }
+}
+""")
+            param_only = sp.load_sp_material_spec("MI_ParameterOnlyProps", [td])
+            self.assertIsNotNone(param_only)
+            self.assertEqual(param_only.master, "wuwa")
+            self.assertTrue(param_only.is_wuwa)
+            self.assertEqual(param_only.wuwa_family, "body")
+            self.assertEqual(dict(param_only.roles), {})
+            recipe = sp.build_wuwa_feature_recipe(param_only)
+            for key in (
+                "base_map", "normal_map", "ramp", "region_id", "type_mask",
+                "signal_mask", "hair_uv", "eye_em", "eye_highlight", "matcap",
+                "second_map", "noise_mask", "fx_map", "detail_map", "dissolve_map",
+                "masked", "translucent", "two_sided", "hair", "face", "eye",
+                "effect", "outline", "stencil",
+            ):
+                self.assertIs(recipe[key], False)
+            self.assertTrue(recipe["pbr"])
+
+    def test_wuwa_json_v2_stale_and_recipe(self):
+        with tempfile.TemporaryDirectory() as td:
+            v2_path = Path(td) / "MI_WuWaJsonEye.spmat.json"
+            v2_path.write_text(json.dumps({
+                "formatVersion": 2,
+                "name": "MI_WuWaJsonEye",
+                "className": "MaterialInstanceConstant",
+                "parentPath": "/Game/M_Char_Eye",
+                "master": "wuwa",
+                "wuwaFamily": "generic",
+                "blendMode": "masked",
+                "twoSided": True,
+                "isMasked": True,
+                "opacityMaskClipValue": 0.33,
+                "ancestors": ["M_Char_Eye", "MI_WuWaJsonEye"],
+                "textures": {
+                    "MainTex": "T_Eye_D",
+                    "Normal_Roughness_Metallic": "T_Eye_N",
+                    "TypeMask": "T_Eye_FTM",
+                    "Ramp": "T_Eye_Ramp",
+                    "EM": "T_Eye_EM",
+                    "HeightLightMap": "T_Eye_EG",
+                    "MatCapTex": "T_Eye_MC",
+                },
+                "roles": {"base_map": "T_Wrong"},
+                "scalars": {"LightEmissiveInt": 1.5},
+                "vectors": {"BaseColorTint": [1.0, 1.0, 1.0, 1.0]},
+                "switches": {"UseRampColor": False, "UsePBR": True},
+            }), encoding="utf-8")
+            spec = sp.parse_spmat_json(str(v2_path))
+            self.assertEqual(spec.master, "wuwa")
+            self.assertTrue(spec.is_wuwa)
+            self.assertEqual(spec.format_version, 2)
+            self.assertEqual(spec.wuwa_family, "eye")
+            self.assertEqual(spec.find_texture("base_map"), "T_Eye_D")
+            self.assertEqual(spec.find_texture("normal_map"), "T_Eye_N")
+            self.assertEqual(spec.find_texture("type_mask"), "T_Eye_FTM")
+            self.assertEqual(spec.find_texture("ramp"), "T_Eye_Ramp")
+            self.assertEqual(spec.find_texture("eye_em"), "T_Eye_EM")
+            self.assertEqual(spec.find_texture("eye_highlight"), "T_Eye_EG")
+            self.assertEqual(spec.find_texture("matcap"), "T_Eye_MC")
+            self.assertFalse(spec.get_switch("UseRampColor"))
+            self.assertTrue(spec.get_switch("UsePBR"))
+            self.assertFalse(spec.get_switch("Missing"))
+            self.assertTrue(spec.get_switch("Missing", True))
+            self.assertAlmostEqual(spec.get_scalar("LightEmissiveInt"), 1.5)
+            recipe = sp.build_wuwa_feature_recipe(spec)
+            for key in (
+                "base_map", "normal_map", "ramp", "region_id", "type_mask",
+                "signal_mask", "hair_uv", "eye_em", "eye_highlight", "matcap",
+                "second_map", "noise_mask", "fx_map", "detail_map", "dissolve_map",
+                "pbr", "masked", "translucent", "two_sided", "hair", "face", "eye",
+                "effect", "outline", "stencil",
+            ):
+                self.assertIn(key, recipe)
+                self.assertIsInstance(recipe[key], bool)
+            self.assertTrue(recipe["base_map"])
+            self.assertTrue(recipe["normal_map"])
+            self.assertTrue(recipe["ramp"])
+            self.assertTrue(recipe["type_mask"])
+            self.assertTrue(recipe["eye_em"])
+            self.assertTrue(recipe["eye_highlight"])
+            self.assertTrue(recipe["matcap"])
+            self.assertTrue(recipe["pbr"])
+            self.assertTrue(recipe["masked"])
+            self.assertTrue(recipe["two_sided"])
+            self.assertTrue(recipe["eye"])
+            self.assertFalse(recipe["translucent"])
+            self.assertFalse(recipe["hair"])
+            self.assertFalse(recipe["face"])
+            self.assertFalse(recipe["effect"])
+            self.assertFalse(recipe["outline"])
+            self.assertFalse(recipe["stencil"])
+            self.assertFalse(recipe["signal_mask"])
+            self.assertFalse(recipe["fx_map"])
+
+            # Stale format-1 sidecar must be ignored when a .props.txt exists.
+            (Path(td) / "M_CharV2_Com.props.txt").write_text("""CollectedScalarParameters[0] =
+{
+    Value=0.3 Name=RampInt
+}
+CollectedTextureParameters[0] =
+{
+    Texture=Texture2D'/Game/T/T_Root_D.T_T_Root_D' Name=MainTex
+}
+StaticSwitchParameters[0] =
+{
+    Value=true ParameterInfo={Name=UseRampColor} bOverride=true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_StaleWuWa.props.txt").write_text("""Parent = Material3'/Game/M_CharV2_Com.M_CharV2_Com'
+ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=RampInt }
+        ParameterValue = 0.8
+        ParameterName = None
+    }
+}
+TextureParameterValues[3] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_Props_D.T_Props_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=TypeMask }
+        ParameterValue = Texture2D'/Game/T/T_Props_FTM.T_Props_FTM'
+        ParameterName = None
+    }
+    TextureParameterValues[2] =
+    {
+        ParameterInfo = { Name=Ramp }
+        ParameterValue = Texture2D'/Game/T/T_Props_Ramp.T_Props_Ramp'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_StaleWuWa.spmat.json").write_text(json.dumps({
+                "formatVersion": 1,
+                "name": "MI_StaleWuWa",
+                "master": "wuwa",
+                "wuwaFamily": "body",
+                "blendMode": "translucent",
+                "twoSided": True,
+                "isMasked": False,
+                "ancestors": ["M_CharV2_Com", "MI_StaleWuWa"],
+                "textures": {"MainTex": "T_Old_D"},
+                "roles": {"base_map": "T_Old_D"},
+                "scalars": {"RampInt": 0.1},
+                "vectors": {},
+                "switches": {"UseOldSwitch": True},
+            }), encoding="utf-8")
+            stale = sp.load_sp_material_spec("MI_StaleWuWa", [td])
+            self.assertIsNotNone(stale)
+            self.assertEqual(stale.master, "wuwa")
+            self.assertEqual(stale.wuwa_family, "body")
+            self.assertEqual(stale.find_texture("base_map"), "T_Props_D")
+            self.assertEqual(stale.find_texture("type_mask"), "T_Props_FTM")
+            self.assertEqual(stale.find_texture("ramp"), "T_Props_Ramp")
+            self.assertAlmostEqual(stale.get_scalar("RampInt"), 0.8)
+            self.assertTrue(stale.get_switch("UseRampColor"))
+            self.assertFalse(stale.get_switch("UseOldSwitch"))
+            self.assertEqual(stale.blend_mode, "opaque")
+            self.assertFalse(stale.two_sided)
+
+            # Without props, stale JSON still loads and re-derives WuWa roles/family.
+            (Path(td) / "MI_StaleJsonOnly.spmat.json").write_text(json.dumps({
+                "formatVersion": 1,
+                "name": "MI_StaleJsonOnly",
+                "master": "wuwa",
+                "wuwaFamily": "generic",
+                "ancestors": ["M_CharV2_Com", "MI_StaleJsonOnly"],
+                "textures": {
+                    "MainTex": "T_Only_D",
+                    "TypeMask": "T_Only_FTM",
+                },
+                "roles": {"base_map": "T_Old_D"},
+                "scalars": {},
+                "vectors": {},
+                "switches": {"UsePBR": True},
+            }), encoding="utf-8")
+            stale_json = sp.load_sp_material_spec("MI_StaleJsonOnly", [td])
+            self.assertIsNotNone(stale_json)
+            self.assertEqual(stale_json.master, "wuwa")
+            self.assertEqual(stale_json.wuwa_family, "body")
+            self.assertEqual(stale_json.find_texture("base_map"), "T_Only_D")
+            self.assertEqual(stale_json.find_texture("type_mask"), "T_Only_FTM")
+            self.assertTrue(stale_json.get_switch("UsePBR"))
+
+            # Parameter-only JSON with no textures is still recognized.
+            (Path(td) / "MI_WuWaParamOnly.spmat.json").write_text(json.dumps({
+                "formatVersion": 2,
+                "name": "MI_WuWaParamOnly",
+                "master": "wuwa",
+                "wuwaFamily": "body",
+                "blendMode": "opaque",
+                "twoSided": False,
+                "isMasked": False,
+                "ancestors": ["M_CharV2_Com", "MI_WuWaParamOnly"],
+                "textures": {},
+                "roles": {},
+                "scalars": {"RampInt": 0.5},
+                "vectors": {"BaseColorTint": [1.0, 1.0, 1.0, 1.0]},
+                "switches": {"UsePBR": True},
+            }), encoding="utf-8")
+            param_only = sp.load_sp_material_spec("MI_WuWaParamOnly", [td])
+            self.assertIsNotNone(param_only)
+            self.assertTrue(param_only.is_wuwa)
+            self.assertEqual(param_only.master, "wuwa")
+            self.assertEqual(param_only.wuwa_family, "body")
+            self.assertEqual(dict(param_only.roles), {})
+            self.assertTrue(param_only.get_switch("UsePBR"))
+            self.assertAlmostEqual(param_only.get_scalar("RampInt"), 0.5)
+            recipe = sp.build_wuwa_feature_recipe(param_only)
+            for key in (
+                "base_map", "normal_map", "ramp", "region_id", "type_mask",
+                "signal_mask", "hair_uv", "eye_em", "eye_highlight", "matcap",
+                "second_map", "noise_mask", "fx_map", "detail_map", "dissolve_map",
+                "masked", "translucent", "two_sided", "hair", "face", "eye",
+                "effect", "outline", "stencil",
+            ):
+                self.assertIs(recipe[key], False)
+            self.assertTrue(recipe["pbr"])
+
+    def test_wuwa_sp_and_legacy_non_regression(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharacterPBR.props.txt").write_text(
+                "BlendMode = BLEND_Masked (1)\n", encoding="utf-8"
+            )
+            (Path(td) / "MI_SP_GenericTextureNames.props.txt").write_text("""Parent = Material3'/Game/M_CharacterPBR.M_CharacterPBR'
+TextureParameterValues[4] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_SP_Base_D.T_SP_Base_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=MaskTex }
+        ParameterValue = Texture2D'/Game/T/T_SP_Mask.T_SP_Mask'
+        ParameterName = None
+    }
+    TextureParameterValues[2] =
+    {
+        ParameterInfo = { Name=Ramp }
+        ParameterValue = Texture2D'/Game/T/T_SP_Ramp.T_SP_Ramp'
+        ParameterName = None
+    }
+    TextureParameterValues[3] =
+    {
+        ParameterInfo = { Name=DetailNormal }
+        ParameterValue = Texture2D'/Game/T/T_SP_Detail_N.T_SP_Detail_N'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            sp_spec = sp.load_sp_material_spec("MI_SP_GenericTextureNames", [td])
+            self.assertIsNotNone(sp_spec)
+            self.assertEqual(sp_spec.master, "character_pbr")
+            self.assertNotEqual(sp_spec.master, "wuwa")
+            self.assertFalse(sp_spec.is_wuwa)
+            self.assertEqual(sp_spec.wuwa_family, "unknown")
+            self.assertEqual(dict(sp_spec.switches), {})
+            self.assertEqual(sp_spec.find_texture("base_map"), "T_SP_Base_D")
+            self.assertEqual(sp_spec.find_texture("normal_map"), "T_SP_Detail_N")
+            self.assertFalse(set(sp_spec.roles.keys()) & {
+                "type_mask", "region_id", "ramp", "signal_mask", "hair_uv",
+                "eye_em", "eye_highlight", "second_map", "noise_mask",
+                "fx_map", "detail_map", "dissolve_map",
+            })
+
+            (Path(td) / "M_Effect_Legacy.props.txt").write_text(
+                "BlendMode = BLEND_Opaque (0)\n", encoding="utf-8"
+            )
+            (Path(td) / "MI_Effect_Legacy.props.txt").write_text("""Parent = Material3'/Game/M_Effect_Legacy.M_Effect_Legacy'
+ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=CustomScalar }
+        ParameterValue = 1.0
+        ParameterName = None
+    }
+}
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=CustomTex }
+        ParameterValue = Texture2D'/Game/T/T_Noise.T_Noise'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            self.assertIsNone(sp.load_sp_material_spec("MI_Effect_Legacy", [td]))
+            self.assertFalse(sp.is_wuwa_material_textures({
+                "MainTex": "T_Legacy_D",
+                "MaskTex": "T_Legacy_Mask",
+                "Ramp": "T_Legacy_Ramp",
+                "DetailNormal": "T_Legacy_Detail_N",
+                "DissolveTex": "T_Legacy_Dissolve",
+            }))
+            self.assertTrue(sp.is_wuwa_material_textures({"TypeMask": "T_Generic_FTM"}))
+
     def test_pure_module_does_not_import_bpy(self):
         self.assertNotIn("bpy", sys.modules)
 

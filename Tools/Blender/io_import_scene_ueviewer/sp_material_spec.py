@@ -28,6 +28,30 @@ MASTER_IRIS_RING = "iris_ring"
 MASTER_CRYSTAL_SHOES = "crystal_shoes"
 MASTER_HAIR_FIRE = "hair_fire"
 
+# Wuthering Waves family kinds (mirror EWuWaFamily).
+WUWA_FAMILY_UNKNOWN = "unknown"
+WUWA_FAMILY_GENERIC = "generic"
+WUWA_FAMILY_BODY = "body"
+WUWA_FAMILY_HAIR = "hair"
+WUWA_FAMILY_FACE = "face"
+WUWA_FAMILY_EYE = "eye"
+WUWA_FAMILY_OUTLINE = "outline"
+WUWA_FAMILY_STENCIL = "stencil"
+WUWA_FAMILY_WEAPON = "weapon"
+WUWA_FAMILY_EFFECT = "effect"
+WUWA_FAMILY_NAMES = (
+    WUWA_FAMILY_UNKNOWN,
+    WUWA_FAMILY_GENERIC,
+    WUWA_FAMILY_BODY,
+    WUWA_FAMILY_HAIR,
+    WUWA_FAMILY_FACE,
+    WUWA_FAMILY_EYE,
+    WUWA_FAMILY_OUTLINE,
+    WUWA_FAMILY_STENCIL,
+    WUWA_FAMILY_WEAPON,
+    WUWA_FAMILY_EFFECT,
+)
+
 MASTER_NAMES = (
     MASTER_GENERIC,
     MASTER_WUWA,
@@ -75,6 +99,18 @@ ROLE_REACTOR_CENTRAL_TEX = "reactor_central_tex"
 ROLE_REACTOR_REFRACTION_MAP = "reactor_refraction_map"
 ROLE_REACTOR_FLOW_COLOR = "reactor_flow_color"
 ROLE_REACTOR_FLOW_MASK = "reactor_flow_mask"
+ROLE_TYPE_MASK = "type_mask"
+ROLE_REGION_ID = "region_id"
+ROLE_RAMP = "ramp"
+ROLE_SIGNAL_MASK = "signal_mask"
+ROLE_HAIR_UV = "hair_uv"
+ROLE_EYE_EM = "eye_em"
+ROLE_EYE_HIGHLIGHT = "eye_highlight"
+ROLE_SECOND_MAP = "second_map"
+ROLE_NOISE_MASK = "noise_mask"
+ROLE_FX_MAP = "fx_map"
+ROLE_DETAIL_MAP = "detail_map"
+ROLE_DISSOLVE_MAP = "dissolve_map"
 
 TEXTURE_ROLES = (
     ROLE_NONE,
@@ -104,6 +140,18 @@ TEXTURE_ROLES = (
     ROLE_REACTOR_REFRACTION_MAP,
     ROLE_REACTOR_FLOW_COLOR,
     ROLE_REACTOR_FLOW_MASK,
+    ROLE_TYPE_MASK,
+    ROLE_REGION_ID,
+    ROLE_RAMP,
+    ROLE_SIGNAL_MASK,
+    ROLE_HAIR_UV,
+    ROLE_EYE_EM,
+    ROLE_EYE_HIGHLIGHT,
+    ROLE_SECOND_MAP,
+    ROLE_NOISE_MASK,
+    ROLE_FX_MAP,
+    ROLE_DETAIL_MAP,
+    ROLE_DISSOLVE_MAP,
 )
 ROLE_NAMES = tuple(r for r in TEXTURE_ROLES if r != ROLE_NONE)
 ROLES = TEXTURE_ROLES
@@ -155,6 +203,21 @@ _BLEND_INDEX = {
     8: "soft_masked",
 }
 _FLOAT_PATTERN = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+
+def _as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return bool(default)
 
 # Master classification rules ordered so compound names win over prefixes.
 _MASTER_RULES = (
@@ -529,6 +592,8 @@ class SPMaterialSpec:
         scalars=None,
         vectors=None,
         ancestors=None,
+        wuwa_family=WUWA_FAMILY_UNKNOWN,
+        switches=None,
     ):
         self.name = str(name or "")
         master_value = normalize_param_name(master) or MASTER_UNKNOWN
@@ -561,6 +626,18 @@ class SPMaterialSpec:
             if len(values) == 4:
                 self.vectors[normalize_param_name(key)] = values
         self.ancestors = [str(a) for a in (ancestors or []) if a]
+        family_value = normalize_param_name(wuwa_family) or WUWA_FAMILY_UNKNOWN
+        self.wuwa_family = (
+            family_value if family_value in WUWA_FAMILY_NAMES else WUWA_FAMILY_UNKNOWN
+        )
+        self.switches = OrderedDict()
+        if switches:
+            items = switches.items() if hasattr(switches, "items") else switches
+            for key, value in items:
+                switch_name = normalize_param_name(key)
+                if not switch_name:
+                    continue
+                self.switches[switch_name] = _as_bool(value)
         # Internal bookkeeping used when merging .props.txt parent chains.
         self.referenced_textures = []
         self.root_referenced_textures = []
@@ -571,8 +648,24 @@ class SPMaterialSpec:
         self.parent_path = ""
         self.format_version = 1
 
+    @property
+    def is_wuwa(self):
+        return self.master == MASTER_WUWA
+
     def is_recognized(self):
         return self.master in _RECOGNIZED_MASTERS
+
+    def get_switch(self, name, default=False):
+        key = normalize_param_name(name)
+        if not key:
+            return bool(default)
+        for candidate in (key, "?mobile?" + key, "mobile " + key):
+            if candidate in self.switches:
+                return bool(self.switches[candidate])
+            for stored_key, value in self.switches.items():
+                if normalize_param_name(stored_key) == candidate:
+                    return bool(value)
+        return bool(default)
 
     def has_role(self, role):
         return bool(self.find_texture(role))
@@ -622,37 +715,175 @@ class SPMaterialSpec:
         )
 
 
-def is_wuwa_material_textures(textures):
-    """Return True when texture parameter names match Wuthering Waves materials."""
-    if not isinstance(textures, dict) or not textures:
-        return False
-    keys = {normalize_param_name(key) for key in textures.keys()}
-    markers = {
-        "maintex", "typemask", "regionidtex",
-        "normal_roughness_metallic", "second_rgb", "r_noise_a_mask",
-    }
-    if len(keys & markers) >= 2:
-        return True
-    return "maintex" in keys and bool(keys & {
-        "typemask", "normal_roughness_metallic", "second_rgb",
-        "regionidtex", "r_noise_a_mask", "ramp", "em",
-        "heightlightmap", "masktex",
-    })
+def _wuwa_compact_name(name):
+    text = normalize_param_name(name)
+    while True:
+        if text.startswith("?mobile?"):
+            text = text[8:]
+        elif text.startswith("mobile "):
+            text = text[7:]
+        else:
+            break
+    return "".join(ch for ch in text if ch.isalnum())
 
 
-def is_wuwa_material_spec(spec):
-    if spec is None:
+def _wuwa_has_fx_token(norm):
+    if not norm:
         return False
-    if is_wuwa_material_textures(getattr(spec, "textures", None)):
+    if "_fx" in norm or " fx" in norm:
         return True
-    for ancestor in getattr(spec, "ancestors", None) or []:
-        if "charv2" in normalize_param_name(ancestor):
+    for token in re.findall(r"[a-z0-9]+", norm):
+        if len(token) >= 2 and token.startswith("fx"):
             return True
     return False
 
 
+def _wuwa_has_effect_token(norm):
+    return (
+        "effect" in norm
+        or "m_fx" in norm
+        or "_fx" in norm
+        or "distort" in norm
+        or "dissolve" in norm
+    )
+
+
+_WUWA_STRONG_PARAM_MARKERS = {
+    "typemask",
+    "regionidtex",
+    "normalroughnessmetallic",
+    "secondrgb",
+    "rnoiseamask",
+    "hairuvmap",
+}
+
+
+def _wuwa_is_strong_texture_param(param_name):
+    return _wuwa_compact_name(param_name) in _WUWA_STRONG_PARAM_MARKERS
+
+
+def _wuwa_is_known_ancestor(name):
+    norm = normalize_param_name(name)
+    return (
+        "charv2" in norm
+        or "m_char_eye" in norm
+        or "m_characteroutline" in norm
+        or "m_writestencil" in norm
+    )
+
+
+def _wuwa_token_match(name, token):
+    norm = normalize_param_name(name)
+    token = normalize_param_name(token)
+    if not norm or not token:
+        return False
+    start = 0
+    while True:
+        index = norm.find(token, start)
+        if index < 0:
+            return False
+        before_ok = index == 0 or not norm[index - 1].isalnum()
+        after_index = index + len(token)
+        if after_index >= len(norm):
+            after_ok = True
+        else:
+            ch = norm[after_index]
+            after_ok = (not ch.isalnum()) or ch.isdigit()
+        if before_ok and after_ok:
+            return True
+        start = index + 1
+
+
+def _wuwa_is_effect_ancestor(name):
+    return _wuwa_token_match(name, "effect") or _wuwa_token_match(name, "fx")
+
+
+def classify_wuwa_texture_role(param_name, texture_name=None):
+    raw_param = param_name
+    raw_texture = _texture_name_from_value(texture_name) if texture_name else ""
+    p = normalize_param_name(raw_param)
+    t = normalize_param_name(raw_texture)
+    pc = _wuwa_compact_name(raw_param)
+    tc = _wuwa_compact_name(raw_texture)
+
+    if "typemask" in pc or pc == "ftm" or "ftmtex" in pc:
+        return ROLE_TYPE_MASK
+    if "regionid" in pc or "rgid" in pc:
+        return ROLE_REGION_ID
+    if "rnoise" in pc or "noisemask" in pc:
+        return ROLE_NOISE_MASK
+    if "hairuv" in pc:
+        return ROLE_HAIR_UV
+    if "heightlight" in pc:
+        return ROLE_EYE_HIGHLIGHT
+    if "second" in pc:
+        return ROLE_SECOND_MAP
+    if pc in ("em", "eyeem", "emtex"):
+        return ROLE_EYE_EM
+    if "matcap" in pc:
+        return ROLE_MATCAP
+    if "ramp" in pc:
+        return ROLE_RAMP
+    if (
+        "masktex" in pc
+        or pc == "mask"
+        or "sdf" in pc
+        or pc == "hairmask"
+    ):
+        return ROLE_SIGNAL_MASK
+    if _wuwa_has_fx_token(p) or _wuwa_has_fx_token(t):
+        return ROLE_FX_MAP
+    if (
+        "dissolve" in p
+        or "dissolve" in pc
+        or "dissolve" in t
+        or "dissolve" in tc
+    ):
+        return ROLE_DISSOLVE_MAP
+    if (
+        "detail" in p
+        or "detail" in pc
+        or "detail" in t
+        or "detail" in tc
+    ):
+        return ROLE_DETAIL_MAP
+    if "normal" in pc:
+        return ROLE_NORMAL_MAP
+    if (
+        "maintex" in pc
+        or "basemap" in pc
+        or "basecolor" in pc
+        or "diffuse" in pc
+        or "albedo" in pc
+        or pc == "diff"
+    ):
+        return ROLE_BASE_MAP
+
+    if t.endswith("_rgid"):
+        return ROLE_REGION_ID
+    if t.endswith("_ftm"):
+        return ROLE_TYPE_MASK
+    if t.endswith("_sdf"):
+        return ROLE_SIGNAL_MASK
+    if t.endswith("_hm"):
+        return ROLE_SIGNAL_MASK
+    if t.endswith("_hn"):
+        return ROLE_HAIR_UV
+    if t.endswith("_em"):
+        return ROLE_EYE_EM
+    if t.endswith("_eg"):
+        return ROLE_EYE_HIGHLIGHT
+    if t.endswith("_dif"):
+        return ROLE_BASE_MAP
+    if t.endswith("_d"):
+        return ROLE_BASE_MAP
+    if t.endswith("_n"):
+        return ROLE_NORMAL_MAP
+    return ROLE_NONE
+
+
 def derive_wuwa_roles(textures):
-    """Resolve only Wuthering Waves' primary base/normal/matcap texture slots."""
+    """Resolve all mapped Wuthering Waves texture roles, preferring desktop/later slots."""
     normalized = OrderedDict()
     for key, value in (textures or {}).items():
         nk = normalize_param_name(key)
@@ -660,24 +891,162 @@ def derive_wuwa_roles(textures):
         if nk and tv:
             normalized[nk] = tv
 
-    def pick(keys):
-        for key in keys:
-            value = normalized.get(key)
-            if value:
-                return value
-        return None
+    best = {}
+    for index, (param, texture) in enumerate(normalized.items()):
+        role = classify_wuwa_texture_role(param, texture)
+        if role == ROLE_NONE:
+            continue
+        mobile = is_mobile_param_name(param)
+        # Roles confirmed by the parameter name outrank texture-suffix guesses.
+        explicit = classify_wuwa_texture_role(param, None) == role
+        previous = best.get(role)
+        if previous is None:
+            best[role] = (param, texture, mobile, explicit, index)
+            continue
+        if explicit != previous[3]:
+            if explicit:
+                best[role] = (param, texture, mobile, explicit, index)
+            continue
+        if not mobile or previous[2]:
+            best[role] = (param, texture, mobile, explicit, index)
+    return OrderedDict(
+        (role, info[1]) for role, info in best.items() if info[1]
+    )
 
-    roles = OrderedDict()
-    base = pick(("maintex", "main tex", "diffuse", "basemap", "base_map", "basecolor", "base color"))
-    normal = pick(("normal_roughness_metallic", "normalmap", "normal map", "normal_map", "normal", "normaltex"))
-    matcap = pick(("matcaptex", "matcap", "matcap map"))
-    if base:
-        roles[ROLE_BASE_MAP] = base
-    if normal:
-        roles[ROLE_NORMAL_MAP] = normal
-    if matcap:
-        roles[ROLE_MATCAP] = matcap
-    return roles
+
+def _wuwa_is_effect_texture(param_name, texture_name):
+    role = classify_wuwa_texture_role(param_name, texture_name)
+    return role in (ROLE_FX_MAP, ROLE_DISSOLVE_MAP)
+
+
+def is_wuwa_material_textures(textures):
+    """Return True when texture parameter names carry strong WuWa markers."""
+    if not isinstance(textures, dict) or not textures:
+        return False
+    return any(_wuwa_is_strong_texture_param(key) for key in textures.keys())
+
+
+def is_wuwa_material_spec(spec):
+    if spec is None:
+        return False
+    if getattr(spec, "master", None) == MASTER_WUWA:
+        return True
+    ancestors = getattr(spec, "ancestors", None) or []
+    for ancestor in ancestors:
+        if _wuwa_is_known_ancestor(ancestor):
+            return True
+    textures = getattr(spec, "textures", None) or {}
+    for key in textures.keys():
+        if _wuwa_is_strong_texture_param(key):
+            return True
+    if any(_wuwa_is_effect_ancestor(ancestor) for ancestor in ancestors):
+        if any(
+            _wuwa_is_effect_texture(param, texture)
+            for param, texture in textures.items()
+        ):
+            return True
+        if normalize_blend_mode(getattr(spec, "blend_mode", "opaque")) != "opaque":
+            return True
+    return False
+
+
+def classify_wuwa_family(spec):
+    if spec is None:
+        return WUWA_FAMILY_UNKNOWN
+    labels = [getattr(spec, "name", "")] + list(getattr(spec, "ancestors", None) or [])
+    norms = [normalize_param_name(label) for label in labels if label]
+
+    for s in norms:
+        if "writestencil" in s:
+            return WUWA_FAMILY_STENCIL
+        if "characteroutline" in s or "hairol_default" in s:
+            return WUWA_FAMILY_OUTLINE
+        if "char_eye" in s:
+            return WUWA_FAMILY_EYE
+
+    if any("weapon" in s for s in norms):
+        return WUWA_FAMILY_WEAPON
+
+    roles = getattr(spec, "roles", None) or {}
+    textures = getattr(spec, "textures", None) or {}
+    scalars = getattr(spec, "scalars", None) or {}
+    vectors = getattr(spec, "vectors", None) or {}
+    switches = getattr(spec, "switches", None) or {}
+
+    b_hair = bool(roles.get(ROLE_HAIR_UV))
+    if not b_hair and any("hair" in s or "bangs" in s for s in norms):
+        b_hair = True
+    if not b_hair:
+        for param, texture in textures.items():
+            pn = normalize_param_name(param)
+            tn = normalize_param_name(texture)
+            if "hair" in pn or "bangs" in pn or "hair" in tn or "bangs" in tn:
+                b_hair = True
+                break
+            if "_hm" in tn or "_hn" in tn:
+                b_hair = True
+                break
+    if not b_hair:
+        for container in (scalars, vectors, switches):
+            for key in container.keys():
+                nk = normalize_param_name(key)
+                if "hair" in nk or "bangs" in nk:
+                    b_hair = True
+                    break
+            if b_hair:
+                break
+
+    b_face = False
+    for switch_name in ("UseSDFShadow", "UseFaceRamp", "UseOnlySkinRampColor"):
+        if spec.get_switch(switch_name, False):
+            b_face = True
+            break
+    if not b_face and any("face" in s for s in norms):
+        b_face = True
+    b_has_eye = any("eye" in s for s in norms)
+    if not b_has_eye:
+        for param, texture in textures.items():
+            if "eye" in normalize_param_name(param) or "eye" in normalize_param_name(texture):
+                b_has_eye = True
+                break
+    if not b_face and not b_has_eye:
+        signal = roles.get(ROLE_SIGNAL_MASK)
+        if signal and "_sdf" in normalize_param_name(signal):
+            b_face = True
+
+    b_effect_token = any(_wuwa_has_effect_token(s) for s in norms)
+    if not b_effect_token:
+        for param, texture in textures.items():
+            if (
+                _wuwa_has_effect_token(normalize_param_name(param))
+                or _wuwa_has_effect_token(normalize_param_name(texture))
+            ):
+                b_effect_token = True
+                break
+    b_effect_role = bool(roles.get(ROLE_FX_MAP) or roles.get(ROLE_DISSOLVE_MAP))
+    b_character = any(
+        "charv2" in s or "m_char_" in s or "character" in s or "wuwa_char" in s
+        for s in norms
+    )
+
+    if not b_character:
+        if (
+            b_effect_token
+            or b_effect_role
+            or normalize_blend_mode(getattr(spec, "blend_mode", "opaque")) != "opaque"
+        ):
+            return WUWA_FAMILY_EFFECT
+        if b_hair:
+            return WUWA_FAMILY_HAIR
+        if b_face:
+            return WUWA_FAMILY_FACE
+        return WUWA_FAMILY_GENERIC
+
+    if b_hair:
+        return WUWA_FAMILY_HAIR
+    if b_face:
+        return WUWA_FAMILY_FACE
+    return WUWA_FAMILY_BODY
 
 
 def finalize_wuwa_spec(spec):
@@ -685,7 +1054,58 @@ def finalize_wuwa_spec(spec):
         return None
     spec.master = MASTER_WUWA
     spec.roles = derive_wuwa_roles(spec.textures)
+    spec.wuwa_family = classify_wuwa_family(spec)
+    if spec.blend_mode == "masked":
+        spec.is_masked = True
     return spec
+
+
+def build_wuwa_feature_recipe(spec):
+    def has_role(role):
+        return bool(spec is not None and spec.find_texture(role) is not None)
+
+    family = (
+        getattr(spec, "wuwa_family", WUWA_FAMILY_UNKNOWN)
+        if spec is not None else WUWA_FAMILY_UNKNOWN
+    )
+    blend_mode = normalize_blend_mode(getattr(spec, "blend_mode", "opaque"))
+    masked = bool(spec is not None and (spec.is_masked or blend_mode == "masked"))
+    translucent = bool(
+        spec is not None
+        and not masked
+        and blend_mode in (
+            "translucent", "additive", "alpha_composite",
+            "dithered_translucent", "modulate", "modulate_and_add",
+            "soft_masked",
+        )
+    )
+    return {
+        "base_map": has_role(ROLE_BASE_MAP),
+        "normal_map": has_role(ROLE_NORMAL_MAP),
+        "ramp": has_role(ROLE_RAMP),
+        "region_id": has_role(ROLE_REGION_ID),
+        "type_mask": has_role(ROLE_TYPE_MASK),
+        "signal_mask": has_role(ROLE_SIGNAL_MASK),
+        "hair_uv": has_role(ROLE_HAIR_UV),
+        "eye_em": has_role(ROLE_EYE_EM),
+        "eye_highlight": has_role(ROLE_EYE_HIGHLIGHT),
+        "matcap": has_role(ROLE_MATCAP),
+        "second_map": has_role(ROLE_SECOND_MAP),
+        "noise_mask": has_role(ROLE_NOISE_MASK),
+        "fx_map": has_role(ROLE_FX_MAP),
+        "detail_map": has_role(ROLE_DETAIL_MAP),
+        "dissolve_map": has_role(ROLE_DISSOLVE_MAP),
+        "pbr": bool(spec is not None and spec.is_wuwa),
+        "masked": masked,
+        "translucent": translucent,
+        "two_sided": bool(spec is not None and spec.two_sided),
+        "hair": family == WUWA_FAMILY_HAIR,
+        "face": family == WUWA_FAMILY_FACE,
+        "eye": family == WUWA_FAMILY_EYE,
+        "effect": family == WUWA_FAMILY_EFFECT,
+        "outline": family == WUWA_FAMILY_OUTLINE,
+        "stencil": family == WUWA_FAMILY_STENCIL,
+    }
 
 
 def parse_spmat_json(path):
@@ -722,6 +1142,19 @@ def parse_spmat_json(path):
         vectors = {}
     if not isinstance(scalars, dict) or not isinstance(vectors, dict):
         raise ValueError("Silver Palace material scalars/vectors must be objects")
+    raw_switches = data.get("switches")
+    if raw_switches is None:
+        raw_switches = {}
+    if not isinstance(raw_switches, dict):
+        raise ValueError("Silver Palace material switches must be an object")
+    raw_family = normalize_param_name(data.get("wuwaFamily") or "")
+    wuwa_family = (
+        raw_family if raw_family in WUWA_FAMILY_NAMES else WUWA_FAMILY_UNKNOWN
+    )
+    try:
+        format_version = int(data.get("formatVersion", 1))
+    except (TypeError, ValueError):
+        format_version = 1
     ancestors = data.get("ancestors") or []
     if not isinstance(ancestors, (list, tuple)):
         raise ValueError("Silver Palace material ancestors must be a list")
@@ -749,15 +1182,18 @@ def parse_spmat_json(path):
         scalars=scalars,
         vectors=vectors,
         ancestors=ancestors,
+        wuwa_family=wuwa_family,
+        switches=raw_switches,
     )
     spec.raw_is_masked = bool(data.get("isMasked", False))
     spec.class_name = str(data.get("className") or "")
     spec.parent_path = str(data.get("parentPath") or "")
-    try:
-        spec.format_version = int(data.get("formatVersion", 1))
-    except (TypeError, ValueError):
-        spec.format_version = 1
-    if is_wuwa_material_spec(spec):
+    spec.format_version = format_version
+    if (
+        spec.master == MASTER_WUWA
+        or "wuwaFamily" in data
+        or is_wuwa_material_spec(spec)
+    ):
         finalize_wuwa_spec(spec)
     return spec
 
@@ -776,12 +1212,67 @@ def _parse_prop_value(key, raw_value):
     return value
 
 
+def _iter_props_array_blocks(text, array_name):
+    """Yield each non-container { ... } block assigned to array_name[index]."""
+    pattern = re.compile(
+        r"\b" + re.escape(array_name) + r"\s*\[\s*\d+\s*\]\s*=\s*\{"
+    )
+    nested_marker = re.compile(r"\b" + re.escape(array_name) + r"\s*\[")
+    for match in pattern.finditer(text):
+        start = match.end() - 1
+        depth = 0
+        index = start
+        quote_char = ""
+        while index < len(text):
+            ch = text[index]
+            if quote_char:
+                if ch == "\\":
+                    index += 2
+                    continue
+                if ch == quote_char:
+                    quote_char = ""
+            elif ch in ("'", '"'):
+                quote_char = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    block = text[start + 1:index]
+                    if not nested_marker.search(block):
+                        yield block
+                    break
+            index += 1
+
+
+def _props_block_name(block):
+    match = re.search(
+        r"ParameterInfo\s*=\s*\{[^{}]*?\bName\s*=\s*([^}\r\n]+?)\s*\}",
+        block,
+        re.S,
+    )
+    if not match:
+        match = re.search(
+            r"(?<![A-Za-z0-9_])Name\s*=\s*([^\r\n},]+?)\s*"
+            r"(?=\s+(?:Texture|Value|bOverride)\s*=|\s*[,}]|$)",
+            block,
+        )
+    if not match:
+        return ""
+    return match.group(1).strip().strip("'\"")
+
+
+def _parse_props_bool(text):
+    return text.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _parse_props_own(text):
     own = {
         "parent_name": None,
         "textures": OrderedDict(),
         "scalars": OrderedDict(),
         "vectors": OrderedDict(),
+        "switches": OrderedDict(),
         "top": {},
         "overrides": None,
         "referenced_textures": [],
@@ -817,6 +1308,77 @@ def _parse_props_own(text):
                 overrides[field] = _parse_prop_value(field, field_match.group(1))
         if overrides:
             own["overrides"] = overrides
+
+    # Root material defaults serialized as Collected* parameter arrays.
+    for block in _iter_props_array_blocks(text, "CollectedScalarParameters"):
+        content = block.strip()
+        name = _props_block_name(content)
+        value_match = re.search(
+            r"(?<![A-Za-z0-9_])Value\s*=\s*(%s)" % _FLOAT_PATTERN, content
+        )
+        if not name or not value_match:
+            continue
+        try:
+            own["scalars"][normalize_param_name(name)] = float(value_match.group(1))
+        except ValueError:
+            continue
+
+    for block in _iter_props_array_blocks(text, "CollectedVectorParameters"):
+        content = block.strip()
+        name = _props_block_name(content)
+        if not name:
+            continue
+        components = []
+        for channel in ("R", "G", "B", "A"):
+            component_match = re.search(
+                r"(?<![A-Za-z0-9_])%s\s*=\s*(%s)" % (channel, _FLOAT_PATTERN),
+                content,
+            )
+            if component_match:
+                components.append(float(component_match.group(1)))
+            elif channel == "A":
+                components.append(1.0)
+            else:
+                components = []
+                break
+        if len(components) == 4:
+            own["vectors"][normalize_param_name(name)] = tuple(components)
+
+    for block in _iter_props_array_blocks(text, "CollectedTextureParameters"):
+        content = block.strip()
+        name = _props_block_name(content)
+        if not name:
+            continue
+        texture_match = re.search(
+            r"Texture\s*=\s*(?:Texture[A-Za-z0-9_]*\s*)?'([^']*)'", content
+        )
+        if not texture_match:
+            texture_match = re.search(r"'([^']*)'", content)
+        if not texture_match:
+            continue
+        texture = _texture_name_from_value(texture_match.group(1))
+        if texture:
+            own["textures"][normalize_param_name(name)] = texture
+
+    # Static switch overrides (bOverride defaults to true when absent).
+    for block in _iter_props_array_blocks(text, "StaticSwitchParameters"):
+        content = block.strip()
+        name = _props_block_name(content)
+        value_match = re.search(
+            r"(?<![A-Za-z0-9_])Value\s*=\s*(true|false|1|0)\b",
+            content,
+            re.I,
+        )
+        override_match = re.search(
+            r"\bbOverride\s*=\s*(true|false|1|0)\b", content, re.I
+        )
+        if not name or not value_match:
+            continue
+        if override_match and not _parse_props_bool(override_match.group(1)):
+            continue
+        own["switches"][normalize_param_name(name)] = _parse_props_bool(
+            value_match.group(1)
+        )
 
     # Texture parameter values.
     texture_pattern = re.compile(
@@ -913,11 +1475,14 @@ def _build_props_spec(material_name, own, parent_spec=None):
 
     merged_scalars = OrderedDict()
     merged_vectors = OrderedDict()
+    merged_switches = OrderedDict()
     if parent_spec is not None:
         merged_scalars.update(parent_spec.scalars)
         merged_vectors.update(parent_spec.vectors)
+        merged_switches.update(getattr(parent_spec, "switches", None) or {})
     merged_scalars.update(own["scalars"])
     merged_vectors.update(own["vectors"])
+    merged_switches.update(own.get("switches") or {})
 
     blend_mode = parent_spec.blend_mode if parent_spec is not None else "opaque"
     two_sided = parent_spec.two_sided if parent_spec is not None else False
@@ -987,12 +1552,15 @@ def _build_props_spec(material_name, own, parent_spec=None):
         scalars=merged_scalars,
         vectors=merged_vectors,
         ancestors=ancestors,
+        switches=merged_switches,
     )
     spec.raw_is_masked = bool(raw_masked)
     spec.referenced_textures = list(own.get("referenced_textures") or [])
     spec.root_referenced_textures = root_refs
     spec.overrides = overrides or None
     spec.top_properties = dict(top)
+    if is_wuwa_material_spec(spec):
+        finalize_wuwa_spec(spec)
     return spec
 
 
@@ -1139,6 +1707,7 @@ def _load_material_spec(name, search_dirs, seen):
         return None
     seen.add(key)
 
+    props_path = _find_material_file(name + ".props.txt", search_dirs)
     json_path = _find_material_file(name + ".spmat.json", search_dirs)
     if json_path:
         try:
@@ -1152,10 +1721,16 @@ def _load_material_spec(name, search_dirs, seen):
                 spec.ancestors = [name]
             elif spec.ancestors[-1] != name:
                 spec.ancestors.append(name)
-            if spec.is_recognized():
+            # Stale pre-v2 WuWa sidecars lack root defaults/switches; prefer
+            # re-parsing the .props.txt chain whenever it exists.
+            stale_wuwa_sidecar = (
+                spec.master == MASTER_WUWA
+                and spec.format_version < 2
+                and props_path is not None
+            )
+            if spec.is_recognized() and not stale_wuwa_sidecar:
                 return spec
 
-    props_path = _find_material_file(name + ".props.txt", search_dirs)
     if props_path:
         try:
             with open(props_path, "r", encoding="utf-8", errors="replace") as handle:
