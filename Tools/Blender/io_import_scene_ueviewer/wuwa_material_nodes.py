@@ -8,7 +8,6 @@ fallback. Feature builders for ramp, matcap, hair, face, eye and effects
 extend this base graph.
 """
 
-import math
 import os
 import bpy
 
@@ -48,11 +47,8 @@ _WUWA_TEXTURE_NODE_SUFFIX = {
 }
 
 _WUWA_LIGHT_GROUP_NAME = "UEViewer_WuWa_LightDirection"
-_WUWA_RAW_LIGHT_DIRECTION = (0.35, 0.55, 0.75)
-_WUWA_LIGHT_LENGTH = math.sqrt(sum(v * v for v in _WUWA_RAW_LIGHT_DIRECTION))
-DEFAULT_LIGHT_DIRECTION = tuple(
-    round(v / _WUWA_LIGHT_LENGTH, 6) for v in _WUWA_RAW_LIGHT_DIRECTION
-)
+# Authoritative viewer default light direction (yaw 45 deg, pitch 35 deg).
+DEFAULT_LIGHT_DIRECTION = (0.57922797, 0.57922797, 0.57357644)
 
 
 def _wuwa_texture(nt, role, spec, search_dirs, is_color, loc=(0, 0)):
@@ -176,7 +172,7 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
         nt, sp.ROLE_NORMAL_MAP, spec, search_dirs, False, loc=(-1120, -320),
     )
     if normal_tex is None:
-        return
+        return None
     sep, r_sock, g_sock, b_sock = spn._separate_color(
         nt, normal_tex.outputs["Color"], name="WUWA_PbrSeparate", loc=(-820, -320),
     )
@@ -242,6 +238,9 @@ def _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options):
             name="WUWA_RoughnessClampMax", loc=(300, -500),
         )
         spn._set_or_link(nt, rough_sock, rough_sig)
+    # Normal Map output is the reconstructed world-space normal used by BSDF;
+    # toon/ramp/hair/face lighting must evaluate N from this same post-map normal.
+    return normal_map.outputs["Normal"]
 
 
 def _build_wuwa_alpha(nt, bsdf, spec, options, base_node):
@@ -317,11 +316,25 @@ def _get_wuwa_light_group():
             pass
     group_in = ng.nodes.new("NodeGroupInput")
     group_out = ng.nodes.new("NodeGroupOutput")
-    try:
-        ng.links.new(group_in.outputs["Direction"], group_out.inputs["Direction"])
-    except Exception:
-        pass
+    ng.links.new(group_in.outputs["Direction"], group_out.inputs["Direction"])
     return ng
+
+
+def _ensure_wuwa_world_normal(nt, state):
+    """Return the post-normal-map world normal, or geometry normal as fallback."""
+    world_normal = state.get("world_normal")
+    if world_normal is not None:
+        return world_normal
+    post_normal_map = state.get("normal_map_normal")
+    if post_normal_map is not None:
+        state["world_normal"] = post_normal_map
+        return post_normal_map
+    world_geo = spn._new_node(
+        nt, "ShaderNodeNewGeometry", name="WUWA_WorldNormal", loc=(-1800, -560),
+    )
+    world_normal = world_geo.outputs["Normal"]
+    state["world_normal"] = world_normal
+    return world_normal
 
 
 def _ensure_wuwa_lighting(nt, state):
@@ -337,10 +350,7 @@ def _ensure_wuwa_lighting(nt, state):
     except Exception:
         pass
     light_dir = group_node.outputs["Direction"]
-    world_geo = spn._new_node(
-        nt, "ShaderNodeNewGeometry", name="WUWA_WorldNormal", loc=(-1800, -560),
-    )
-    world_normal = world_geo.outputs["Normal"]
+    world_normal = _ensure_wuwa_world_normal(nt, state)
     dot_node = spn._new_node(
         nt, "ShaderNodeVectorMath", name="WUWA_LightDot", loc=(-1500, -760),
     )
@@ -926,7 +936,9 @@ def build_wuwa_material(material, spec, search_dirs, options):
     material_builder.disable_principled_emission(nt, bsdf)
 
     base_node, base_socket = _build_wuwa_base_color(nt, bsdf, spec, search_dirs)
-    _build_wuwa_normal_and_pbr(nt, bsdf, spec, search_dirs, options)
+    normal_map_normal = _build_wuwa_normal_and_pbr(
+        nt, bsdf, spec, search_dirs, options,
+    )
     state = {
         "textures": {},
         "base_node": base_node,
@@ -937,6 +949,7 @@ def build_wuwa_material(material, spec, search_dirs, options):
         "light_group": None,
         "light_dir": None,
         "world_normal": None,
+        "normal_map_normal": normal_map_normal,
         "ndotl": None,
         "ndotl01": None,
     }

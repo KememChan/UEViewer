@@ -270,6 +270,7 @@ repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo / "Tools" / "Blender" / "io_import_scene_ueviewer"))
 import sp_material_spec as sp
 import sp_material_nodes as spn
+import wuwa_material_nodes as wn
 import material_builder as mb
 
 
@@ -652,10 +653,21 @@ with tempfile.TemporaryDirectory() as wd:
     assert light_node.node_tree.name == "UEViewer_WuWa_LightDirection"
     assert "Direction" in light_node.inputs
     assert "Direction" in light_node.outputs
-    assert len(light_node.inputs["Direction"].default_value) == 3
+    expected_light = (0.57922797, 0.57922797, 0.57357644)
+    assert wn.DEFAULT_LIGHT_DIRECTION == expected_light, wn.DEFAULT_LIGHT_DIRECTION
+    assert tuple(round(float(v), 8) for v in light_node.inputs["Direction"].default_value) == expected_light
+    assert tuple(round(float(v), 8) for v in light_node.node_tree.interface._inputs[0].default_value) == expected_light
+    assert len(light_node.node_tree.links._links) == 1
+    assert light_node.node_tree.links._links[0].from_node.node_type == "NodeGroupInput"
+    assert light_node.node_tree.links._links[0].to_node.node_type == "NodeGroupOutput"
     dot_node = wuwa_nodes["WUWA_LightDot"]
     assert dot_node.operation == "DOT_PRODUCT"
     assert any(link.from_node is light_node for link in dot_node.inputs[1].links)
+    normal_map_node = wuwa_nodes["WUWA_NormalMap"]
+    assert dot_node.inputs[0].links[0].from_node is normal_map_node, \
+        "ndotl must use post-normal-map world normal"
+    assert dot_node.inputs[0].links[0].from_socket is normal_map_node.outputs["Normal"]
+    assert "WUWA_WorldNormal" not in wuwa_nodes
     assert bsdf_wuwa.inputs["Base Color"].is_linked
     assert bsdf_wuwa.inputs["Base Color"].links[0].from_node.name == "WUWA_MatcapMix"
     assert wuwa_nodes["WUWA_Output"].inputs["Surface"].is_linked
@@ -789,6 +801,11 @@ with tempfile.TemporaryDirectory() as wd:
     assert hair_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_HairGradientMix"
     assert len(hair_bsdf.outputs["BSDF"].links) > 0
     assert hair_nodes["WUWA_Output"].inputs["Surface"].is_linked
+    assert "WUWA_WorldNormal" in hair_nodes
+    assert hair_nodes["WUWA_WorldNormal"].node_type == "ShaderNodeNewGeometry"
+    assert hair_nodes["WUWA_LightDot"].inputs[0].links[0].from_node is hair_nodes["WUWA_WorldNormal"]
+    assert tuple(round(float(v), 8) for v in
+                 hair_nodes["WUWA_LightDirection"].inputs["Direction"].default_value) == expected_light
 
     face_json = {
         "formatVersion": 2,
