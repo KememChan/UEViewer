@@ -112,7 +112,12 @@ def _apply_wuwa_material_state(material, spec, options, has_alpha):
         material.use_backface_culling = not bool(getattr(spec, "two_sided", False))
     except Exception:
         pass
+    family = getattr(spec, "wuwa_family", sp.WUWA_FAMILY_UNKNOWN)
     masked, translucent, blend_mode = _resolve_wuwa_blend(spec, options)
+    if family == sp.WUWA_FAMILY_STENCIL:
+        # Stencil materials are always fully transparent and never occlude.
+        masked = False
+        translucent = True
     clip = max(0.0, min(1.0, float(getattr(spec, "opacity_mask_clip", 0.333))))
     if masked:
         blend = getattr(options, "blend_method", "CLIP") or "CLIP"
@@ -922,6 +927,251 @@ def _build_wuwa_eye(nt, spec, base_socket, state):
     return base_socket
 
 
+def _ensure_wuwa_uv(nt, state):
+    """Return the shared UV socket, creating a TexCoord node only when needed."""
+    uv_socket = state.get("uv_socket")
+    if uv_socket is not None:
+        return uv_socket
+    texcoord = spn._new_node(
+        nt, "ShaderNodeTexCoord", name="WUWA_TexCoord", loc=(-1800, 40),
+    )
+    uv_socket = texcoord.outputs["UV"]
+    state["uv_socket"] = uv_socket
+    return uv_socket
+
+
+def _ensure_wuwa_time(nt, state):
+    """Return the shared time value socket, adding its frame driver on demand."""
+    time_socket = state.get("time_socket")
+    if time_socket is not None:
+        return time_socket
+    time_socket = spn._value_node(
+        nt, "WUWA_Time", 0.0, loc=(-1800, -120),
+    )
+    spn._add_time_driver(time_socket)
+    state["time_socket"] = time_socket
+    return time_socket
+
+
+def _build_wuwa_effect(nt, spec, base_socket, state):
+    """Build the WuWa effect base/emission graph with optional UV scrolling."""
+    base_node = state.get("base_node")
+    if base_node is not None:
+        result_base = base_node.outputs["Color"]
+    else:
+        base_color = spec.get_vector("EmissiveColor", None)
+        if base_color is None:
+            base_color = spec.get_vector("BaseColor", None)
+        if base_color is not None:
+            result_base = spn._rgba(base_color, (0.8, 0.8, 0.8, 1.0))
+        else:
+            result_base = (0.8, 0.8, 0.8, 1.0)
+
+    fx_map = _wuwa_state_texture(
+        nt, sp.ROLE_FX_MAP, spec, state, True, loc=(-1120, 260),
+    )
+
+    time_scale_r = spec.get_scalar("timeScaleR", 0.0)
+    time_scale_g = spec.get_scalar("timeScaleG", 0.0)
+    try:
+        time_scale_r = float(time_scale_r)
+    except (TypeError, ValueError):
+        time_scale_r = 0.0
+    try:
+        time_scale_g = float(time_scale_g)
+    except (TypeError, ValueError):
+        time_scale_g = 0.0
+    if time_scale_r != 0.0 or time_scale_g != 0.0:
+        uv_socket = _ensure_wuwa_uv(nt, state)
+        time_socket = _ensure_wuwa_time(nt, state)
+        scroll_vector = spn._add_scroll_mapping(
+            nt, "WUWA_ScrollMapping", uv_socket,
+            (1.0, 1.0), (0.0, 0.0), (time_scale_r, time_scale_g),
+            time_socket, loc=(-1420, 120),
+        )
+        for role, is_color, loc in (
+            (sp.ROLE_FX_MAP, True, (-1120, 260)),
+            (sp.ROLE_DETAIL_MAP, True, (-1120, 100)),
+            (sp.ROLE_NOISE_MASK, False, (-1120, -60)),
+        ):
+            if role == sp.ROLE_FX_MAP:
+                tex_node = fx_map
+            else:
+                tex_node = _wuwa_state_texture(
+                    nt, role, spec, state, is_color, loc=loc,
+                )
+            if tex_node is not None:
+                try:
+                    nt.links.new(scroll_vector, tex_node.inputs["Vector"])
+                except Exception:
+                    pass
+
+    if fx_map is not None:
+        emission_source = fx_map.outputs["Color"]
+    else:
+        emissive_color = spec.get_vector("EmissiveColor", None)
+        if emissive_color is not None:
+            emission_source = spn._rgba(emissive_color, (0.0, 0.0, 0.0, 1.0))
+        else:
+            emission_source = (0.0, 0.0, 0.0, 1.0)
+    strength_value_raw = spec.get_scalar("EmissiveStrength", 1.0)
+    try:
+        strength_value_raw = float(strength_value_raw)
+    except (TypeError, ValueError):
+        strength_value_raw = 1.0
+    strength = spn._math(
+        nt, "MAXIMUM", strength_value_raw, 0.0,
+        name="WUWA_EffectEmissiveStrength", loc=(120, 160),
+    )
+    strength_vec = _wuwa_scalar_vec3(
+        nt, strength, name="WUWA_EffectEmissionScale", loc=(300, 160),
+    )
+    emission = spn._mix_color(
+        nt, 1.0, emission_source, strength_vec, blend_type="MULTIPLY",
+        name="WUWA_EffectEmission", loc=(480, 240),
+    )
+    bsdf = state.get("bsdf")
+    if bsdf is not None:
+        emission_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Color", "Emission"],
+        )
+        strength_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Strength"],
+        )
+        if emission_sock is not None:
+            spn._set_or_link(nt, emission_sock, emission)
+        if strength_sock is not None:
+            try:
+                strength_sock.default_value = 1.0
+            except Exception:
+                pass
+            strength_node = spn._value_node(
+                nt, "WUWA_EffectEmissionStrength", 1.0, loc=(480, 60),
+            )
+            spn._set_or_link(nt, strength_sock, strength_node)
+    state.setdefault("emission_sockets", []).append(emission)
+    return result_base
+
+
+def _build_wuwa_outline(nt, spec, base_socket, state):
+    """Build a flat outline color (BaseMap or near-black) ignoring PBR/ramp."""
+    if getattr(spec, "wuwa_family", None) == sp.WUWA_FAMILY_STENCIL:
+        return _build_wuwa_stencil(nt, spec, state)
+    base_node = state.get("base_node")
+    fallback = (0.02, 0.02, 0.02, 1.0)
+    marker = spn._new_node(
+        nt, "ShaderNodeRGB", name="WUWA_Outline", loc=(-260, 300),
+    )
+    try:
+        marker.outputs[0].default_value = fallback
+    except Exception:
+        pass
+    if base_node is not None:
+        outline_socket = base_node.outputs["Color"]
+    else:
+        outline_socket = marker.outputs[0]
+    bsdf = state.get("bsdf")
+    if bsdf is not None:
+        metal_sock = material_builder.get_principled_socket(bsdf, ["Metallic"])
+        if metal_sock is not None and not metal_sock.is_linked:
+            try:
+                metal_sock.default_value = 0.0
+            except Exception:
+                pass
+        rough_sock = material_builder.get_principled_socket(bsdf, ["Roughness"])
+        if rough_sock is not None and not rough_sock.is_linked:
+            try:
+                rough_sock.default_value = 1.0
+            except Exception:
+                pass
+        emission_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Color", "Emission"],
+        )
+        if emission_sock is not None:
+            try:
+                emission_sock.default_value = (0.0, 0.0, 0.0, 1.0)
+            except Exception:
+                pass
+        strength_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Strength"],
+        )
+        if strength_sock is not None:
+            try:
+                strength_sock.default_value = 0.0
+            except Exception:
+                pass
+    return outline_socket
+
+
+def _build_wuwa_stencil(nt, spec, state):
+    """Make a stencil material fully transparent so it never occludes."""
+    bsdf = state.get("bsdf")
+    if bsdf is None:
+        return None
+    alpha_sock = material_builder.get_principled_socket(bsdf, ["Alpha"])
+    if alpha_sock is not None:
+        zero = spn._value_node(nt, "WUWA_StencilAlpha", 0.0, loc=(260, 320))
+        spn._set_or_link(nt, alpha_sock, zero)
+    base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
+    if base_sock is not None:
+        try:
+            base_sock.default_value = (0.0, 0.0, 0.0, 1.0)
+        except Exception:
+            pass
+    metal_sock = material_builder.get_principled_socket(bsdf, ["Metallic"])
+    if metal_sock is not None and not metal_sock.is_linked:
+        try:
+            metal_sock.default_value = 0.0
+        except Exception:
+            pass
+    rough_sock = material_builder.get_principled_socket(bsdf, ["Roughness"])
+    if rough_sock is not None and not rough_sock.is_linked:
+        try:
+            rough_sock.default_value = 1.0
+        except Exception:
+            pass
+    return None
+
+
+def _build_wuwa_generic_emission(nt, spec, base_socket, state):
+    """Add generic EmissiveColor emission for non-specialized families."""
+    family = getattr(spec, "wuwa_family", sp.WUWA_FAMILY_UNKNOWN)
+    if family in (
+        sp.WUWA_FAMILY_OUTLINE, sp.WUWA_FAMILY_STENCIL,
+        sp.WUWA_FAMILY_EFFECT, sp.WUWA_FAMILY_EYE,
+    ):
+        return base_socket
+    emissive = spec.get_vector("EmissiveColor", None)
+    if emissive is None:
+        return base_socket
+    emission = spn._mix_color(
+        nt, 1.0, (0.0, 0.0, 0.0, 1.0),
+        spn._rgba(emissive, (0.0, 0.0, 0.0, 1.0)), blend_type="MIX",
+        name="WUWA_GenericEmission", loc=(1180, -520),
+    )
+    bsdf = state.get("bsdf")
+    if bsdf is not None:
+        emission_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Color", "Emission"],
+        )
+        strength_sock = material_builder.get_principled_socket(
+            bsdf, ["Emission Strength"],
+        )
+        if emission_sock is not None:
+            spn._set_or_link(nt, emission_sock, emission)
+        if strength_sock is not None:
+            try:
+                strength_sock.default_value = 1.0
+            except Exception:
+                pass
+            strength_node = spn._value_node(
+                nt, "WUWA_GenericEmissionStrength", 1.0, loc=(1180, -680),
+            )
+            spn._set_or_link(nt, strength_sock, strength_node)
+    state.setdefault("emission_sockets", []).append(emission)
+    return base_socket
+
+
 def build_wuwa_material(material, spec, search_dirs, options):
     """Build the base WuWa node graph for a resolved SPMaterialSpec."""
     if material is None or spec is None:
@@ -935,35 +1185,72 @@ def build_wuwa_material(material, spec, search_dirs, options):
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
     material_builder.disable_principled_emission(nt, bsdf)
 
-    base_node, base_socket = _build_wuwa_base_color(nt, bsdf, spec, search_dirs)
-    normal_map_normal = _build_wuwa_normal_and_pbr(
-        nt, bsdf, spec, search_dirs, options,
-    )
+    family = getattr(spec, "wuwa_family", sp.WUWA_FAMILY_UNKNOWN)
     state = {
         "textures": {},
-        "base_node": base_node,
-        "base_socket": base_socket,
+        "base_node": None,
+        "base_socket": None,
         "bsdf": bsdf,
         "search_dirs": search_dirs,
         "emission_sockets": [],
         "light_group": None,
         "light_dir": None,
         "world_normal": None,
-        "normal_map_normal": normal_map_normal,
+        "normal_map_normal": None,
         "ndotl": None,
         "ndotl01": None,
+        "uv_socket": None,
+        "time_socket": None,
     }
+
+    if family == sp.WUWA_FAMILY_STENCIL:
+        _build_wuwa_stencil(nt, spec, state)
+        _apply_wuwa_material_state(material, spec, options, True)
+        return True
+
+    base_node, base_socket = _build_wuwa_base_color(nt, bsdf, spec, search_dirs)
+    state["base_node"] = base_node
+    state["base_socket"] = base_socket
     if base_node is not None:
         state["textures"][sp.ROLE_BASE_MAP] = base_node
+
+    if family == sp.WUWA_FAMILY_OUTLINE:
+        base_socket = _build_wuwa_outline(nt, spec, base_socket, state)
+        base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
+        if base_sock is not None and base_socket is not None:
+            spn._set_or_link(nt, base_sock, base_socket)
+        has_alpha = _build_wuwa_alpha(nt, bsdf, spec, options, base_node)
+        material_builder.disable_principled_emission(nt, bsdf)
+        _apply_wuwa_material_state(material, spec, options, has_alpha)
+        return True
+
+    if family == sp.WUWA_FAMILY_EFFECT:
+        base_socket = _build_wuwa_effect(nt, spec, base_socket, state)
+        base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
+        if base_sock is not None and base_socket is not None:
+            spn._set_or_link(nt, base_sock, base_socket)
+        has_alpha = _build_wuwa_alpha(nt, bsdf, spec, options, base_node)
+        if not state.get("emission_sockets"):
+            material_builder.disable_principled_emission(nt, bsdf)
+        _apply_wuwa_material_state(material, spec, options, has_alpha)
+        return True
+
+    normal_map_normal = _build_wuwa_normal_and_pbr(
+        nt, bsdf, spec, search_dirs, options,
+    )
+    state["normal_map_normal"] = normal_map_normal
     base_socket = _build_wuwa_ramp(nt, spec, base_socket, state)
     base_socket = _build_wuwa_matcap(nt, spec, base_socket, state)
     base_socket = _build_wuwa_hair(nt, spec, base_socket, state)
     base_socket = _build_wuwa_face(nt, spec, base_socket, state)
     base_socket = _build_wuwa_eye(nt, spec, base_socket, state)
+    base_socket = _build_wuwa_generic_emission(nt, spec, base_socket, state)
     base_sock = material_builder.get_principled_socket(bsdf, ["Base Color", "BaseColor"])
     if base_sock is not None and base_socket is not None:
         spn._set_or_link(nt, base_sock, base_socket)
     has_alpha = _build_wuwa_alpha(nt, bsdf, spec, options, base_node)
+    if not state.get("emission_sockets"):
+        material_builder.disable_principled_emission(nt, bsdf)
     _apply_wuwa_material_state(material, spec, options, has_alpha)
     return True
 

@@ -14,10 +14,12 @@ class FakeSocket:
         self.default_value = 0.0
         self.links = []
         self.is_linked = False
+        self.drivers = {}
     def __repr__(self):
         return "FakeSocket(%s)" % self.name
     def driver_add(self, path):
         drv = types.SimpleNamespace(expression="", variables=FakeDriverVars())
+        self.drivers[path] = drv
         return types.SimpleNamespace(driver=drv)
     def _set_default(self, value):
         self._default = value
@@ -591,7 +593,8 @@ with tempfile.TemporaryDirectory() as td:
 
 with tempfile.TemporaryDirectory() as wd:
     for tex_name in ("T_Body_D", "T_Body_N", "T_Ramp", "T_RGID", "T_FTM", "T_MC",
-                     "T_Hair_HM", "T_Hair_HN", "T_Face_SDF", "T_Eye_EM", "T_Eye_EG"):
+                     "T_Hair_HM", "T_Hair_HN", "T_Face_SDF", "T_Eye_EM", "T_Eye_EG",
+                     "T_Effect_D", "T_Effect_FX", "T_Effect_Dissolve"):
         Path(wd, tex_name + ".png").write_bytes(b"png")
     body_json = {
         "formatVersion": 2,
@@ -878,5 +881,220 @@ with tempfile.TemporaryDirectory() as wd:
     assert eye_bsdf.inputs["Base Color"].is_linked
     assert eye_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_Tex_base"
     assert abs(float(eye_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
+
+    effect_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaEffect",
+        "master": "wuwa",
+        "blendMode": "translucent",
+        "twoSided": True,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "effect",
+        "ancestors": ["M_Effect_Fx", "MI_WuWaEffect"],
+        "textures": {
+            "MainTex": "T_Effect_D",
+            "FxMap": "T_Effect_FX",
+            "DissolveMap": "T_Effect_Dissolve",
+        },
+        "roles": {
+            "base_map": "T_Effect_D", "fx_map": "T_Effect_FX",
+            "dissolve_map": "T_Effect_Dissolve",
+        },
+        "scalars": {"timeScaleR": 0.25, "EmissiveStrength": 2.0},
+        "vectors": {"EmissiveColor": [0.2, 0.4, 0.8, 1.0]},
+        "switches": {},
+    }
+    mat_effect, effect_nodes = build_json_material("MI_WuWaEffect.spmat.json", effect_json)
+    assert mat_effect["ueviewer_wuwa_family"] == "effect"
+    for expected in ("WUWA_Tex_base", "WUWA_Tex_fx_map", "WUWA_EffectEmission",
+                     "WUWA_ScrollMapping", "WUWA_TexCoord", "WUWA_Time"):
+        assert expected in effect_nodes, "missing WuWa effect node " + expected
+    assert effect_nodes["WUWA_Tex_fx_map"].image.colorspace_settings.name == "sRGB"
+    assert effect_nodes["WUWA_Tex_base"].image.colorspace_settings.name == "sRGB"
+    assert mat_effect.surface_render_method == "BLENDED"
+    assert mat_effect.blend_method == "BLEND"
+    assert mat_effect["ueviewer_wuwa_is_translucent"] is True
+    effect_bsdf = effect_nodes["WUWA_Principled"]
+    assert effect_bsdf.inputs["Base Color"].is_linked
+    assert effect_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_Tex_base"
+    assert effect_bsdf.inputs["Emission Color"].is_linked
+    assert effect_bsdf.inputs["Emission Color"].links[0].from_node.name == "WUWA_EffectEmission"
+    assert effect_bsdf.inputs["Emission Strength"].is_linked
+    assert abs(float(effect_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
+    assert not effect_bsdf.inputs["Metallic"].is_linked
+    assert not effect_bsdf.inputs["Roughness"].is_linked
+    assert "WUWA_Tex_normal" not in effect_nodes
+    assert "WUWA_RampMix" not in effect_nodes
+    scroll_mapping = effect_nodes["WUWA_ScrollMapping"]
+    assert scroll_mapping.node_type == "ShaderNodeMapping"
+    assert scroll_mapping.inputs["Location"].is_linked
+    fx_vec_links = effect_nodes["WUWA_Tex_fx_map"].inputs["Vector"].links
+    assert fx_vec_links and fx_vec_links[0].from_node is scroll_mapping
+    time_socket = effect_nodes["WUWA_Time"].outputs[0]
+    assert "default_value" in time_socket.drivers, "WUWA_Time must have a frame driver"
+    time_expression = time_socket.drivers["default_value"].expression
+    assert "frame" in time_expression.lower(), time_expression
+
+    effect_fallback_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaEffectNoTex",
+        "master": "wuwa",
+        "blendMode": "translucent",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "effect",
+        "ancestors": ["M_Effect_Fx", "MI_WuWaEffectNoTex"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {
+            "EmissiveColor": [0.1, 0.2, 0.3, 1.0],
+            "BaseColorTint": [1.0, 0.0, 0.0, 1.0],
+        },
+        "switches": {},
+    }
+    mat_effect_fb, effect_fb_nodes = build_json_material(
+        "MI_WuWaEffectNoTex.spmat.json", effect_fallback_json
+    )
+    assert mat_effect_fb["ueviewer_wuwa_family"] == "effect"
+    assert not any(n.type == "TEXIMAGE" for n in mat_effect_fb.node_tree.nodes)
+    assert "WUWA_EffectEmission" in effect_fb_nodes
+    assert "WUWA_Time" not in effect_fb_nodes
+    assert "WUWA_ScrollMapping" not in effect_fb_nodes
+    effect_fb_bsdf = effect_fb_nodes["WUWA_Principled"]
+    assert not effect_fb_bsdf.inputs["Base Color"].is_linked
+    assert tuple(round(float(v), 4) for v in effect_fb_bsdf.inputs["Base Color"].default_value[:3]) == (0.1, 0.2, 0.3)
+    assert effect_fb_bsdf.inputs["Emission Color"].is_linked
+    assert effect_fb_bsdf.inputs["Emission Color"].links[0].from_node.name == "WUWA_EffectEmission"
+    assert mat_effect_fb.blend_method == "BLEND"
+    assert mat_effect_fb.surface_render_method == "BLENDED"
+
+    outline_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaOutline",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": True,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "outline",
+        "ancestors": ["M_CharacterOutline", "MI_WuWaOutline"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {"BaseColorTint": [1.0, 0.0, 0.0, 1.0]},
+        "switches": {"UsePBR": True},
+    }
+    mat_outline, outline_nodes = build_json_material("MI_WuWaOutline.spmat.json", outline_json)
+    assert mat_outline["ueviewer_wuwa_family"] == "outline"
+    assert "WUWA_Outline" in outline_nodes, "missing WUWA_Outline marker node"
+    outline_marker = outline_nodes["WUWA_Outline"]
+    assert outline_marker.node_type == "ShaderNodeRGB"
+    outline_bsdf = outline_nodes["WUWA_Principled"]
+    assert outline_bsdf.inputs["Base Color"].is_linked
+    assert outline_bsdf.inputs["Base Color"].links[0].from_node is outline_marker
+    outline_color = outline_marker.outputs[0].default_value
+    assert tuple(round(float(v), 4) for v in outline_color[:3]) == (0.02, 0.02, 0.02), outline_color
+    assert not outline_bsdf.inputs["Metallic"].is_linked
+    assert not outline_bsdf.inputs["Roughness"].is_linked
+    assert abs(float(outline_bsdf.inputs["Metallic"].default_value) - 0.0) < 1e-6
+    assert abs(float(outline_bsdf.inputs["Roughness"].default_value) - 1.0) < 1e-6
+    assert not outline_bsdf.inputs["Emission Color"].is_linked
+    assert abs(float(outline_bsdf.inputs["Emission Strength"].default_value) - 0.0) < 1e-6
+    assert "WUWA_Tex_normal" not in outline_nodes
+    assert "WUWA_RampMix" not in outline_nodes
+    assert "WUWA_PbrSeparate" not in outline_nodes
+
+    outline_tex_json = dict(outline_json)
+    outline_tex_json["name"] = "MI_WuWaOutlineTex"
+    outline_tex_json["ancestors"] = ["M_CharacterOutline", "MI_WuWaOutlineTex"]
+    outline_tex_json["textures"] = {"MainTex": "T_Body_D"}
+    outline_tex_json["roles"] = {"base_map": "T_Body_D"}
+    mat_outline_tex, outline_tex_nodes = build_json_material(
+        "MI_WuWaOutlineTex.spmat.json", outline_tex_json
+    )
+    assert "WUWA_Outline" in outline_tex_nodes
+    assert "WUWA_Tex_base" in outline_tex_nodes
+    outline_tex_bsdf = outline_tex_nodes["WUWA_Principled"]
+    assert outline_tex_bsdf.inputs["Base Color"].is_linked
+    assert outline_tex_bsdf.inputs["Base Color"].links[0].from_node.name == "WUWA_Tex_base"
+    assert not outline_tex_bsdf.inputs["Metallic"].is_linked
+    assert not outline_tex_bsdf.inputs["Roughness"].is_linked
+    assert "WUWA_Tex_normal" not in outline_tex_nodes
+
+    stencil_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaStencil",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "stencil",
+        "ancestors": ["M_WriteStencil", "MI_WuWaStencil"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {},
+        "switches": {},
+    }
+    mat_stencil, stencil_nodes = build_json_material("MI_WuWaStencil.spmat.json", stencil_json)
+    assert mat_stencil["ueviewer_wuwa_family"] == "stencil"
+    assert mat_stencil.blend_method == "BLEND"
+    assert mat_stencil.surface_render_method == "BLENDED"
+    assert mat_stencil["ueviewer_wuwa_is_translucent"] is True
+    assert mat_stencil["ueviewer_wuwa_has_alpha"] is True
+    assert not any(n.type == "TEXIMAGE" for n in mat_stencil.node_tree.nodes)
+    stencil_bsdf = stencil_nodes["WUWA_Principled"]
+    assert stencil_bsdf.inputs["Alpha"].is_linked
+    stencil_alpha_src = stencil_bsdf.inputs["Alpha"].links[0].from_node
+    assert stencil_alpha_src.type == "VALUE"
+    assert abs(float(stencil_alpha_src.outputs[0].default_value) - 0.0) < 1e-6
+    assert not stencil_bsdf.inputs["Metallic"].is_linked
+    assert not stencil_bsdf.inputs["Roughness"].is_linked
+
+    generic_default_json = {
+        "formatVersion": 2,
+        "name": "MI_WuWaGenericDefault",
+        "master": "wuwa",
+        "blendMode": "opaque",
+        "twoSided": False,
+        "isMasked": False,
+        "opacityMaskClipValue": 0.333,
+        "wuwaFamily": "generic",
+        "ancestors": ["M_WuWaGeneric", "MI_WuWaGenericDefault"],
+        "textures": {},
+        "roles": {},
+        "scalars": {},
+        "vectors": {},
+        "switches": {},
+    }
+    mat_generic_default, generic_default_nodes = build_json_material(
+        "MI_WuWaGenericDefault.spmat.json", generic_default_json
+    )
+    assert not any(n.type == "TEXIMAGE" for n in mat_generic_default.node_tree.nodes)
+    generic_default_bsdf = generic_default_nodes["WUWA_Principled"]
+    assert not generic_default_bsdf.inputs["Base Color"].is_linked
+    assert tuple(round(float(v), 4) for v in generic_default_bsdf.inputs["Base Color"].default_value[:3]) == (0.8, 0.8, 0.8)
+    assert not generic_default_bsdf.inputs["Emission Color"].is_linked
+    assert abs(float(generic_default_bsdf.inputs["Emission Strength"].default_value) - 0.0) < 1e-6
+    assert not generic_default_bsdf.inputs["Metallic"].is_linked
+    assert not generic_default_bsdf.inputs["Roughness"].is_linked
+
+    generic_emit_json = dict(generic_default_json)
+    generic_emit_json["name"] = "MI_WuWaGenericEmit"
+    generic_emit_json["ancestors"] = ["M_WuWaGeneric", "MI_WuWaGenericEmit"]
+    generic_emit_json["vectors"] = {"EmissiveColor": [0.3, 0.5, 0.7, 1.0]}
+    mat_generic_emit, generic_emit_nodes = build_json_material(
+        "MI_WuWaGenericEmit.spmat.json", generic_emit_json
+    )
+    generic_emit_bsdf = generic_emit_nodes["WUWA_Principled"]
+    assert not generic_emit_bsdf.inputs["Base Color"].is_linked
+    assert tuple(round(float(v), 4) for v in generic_emit_bsdf.inputs["Base Color"].default_value[:3]) == (0.8, 0.8, 0.8)
+    assert generic_emit_bsdf.inputs["Emission Color"].is_linked
+    assert generic_emit_bsdf.inputs["Emission Strength"].is_linked
+    assert abs(float(generic_emit_bsdf.inputs["Emission Strength"].default_value) - 1.0) < 1e-6
 
 print("STUB BPY SMOKE OK nodes=", len(mat.node_tree.nodes), "sp_nodes=", len(mat2.node_tree.nodes))
