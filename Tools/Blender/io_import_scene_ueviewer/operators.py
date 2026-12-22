@@ -422,6 +422,32 @@ def apply_shader_tuning_live(context):
 
 
 
+def apply_material_features_live(context=None, props=None):
+    """Rebuild addon materials immediately when optional feature checkboxes change."""
+    if props is None and context is not None:
+        if hasattr(context, "scene"):
+            props = getattr(context.scene, "ueviewer_props", None)
+        elif hasattr(context, "ueviewer_props"):
+            props = context.ueviewer_props
+    if not props:
+        return
+    opts = material_builder.options_from_props(props)
+    for mat in bpy.data.materials:
+        raw_dirs = mat.get("ueviewer_search_dirs")
+        if not raw_dirs:
+            continue
+        try:
+            search_dirs = json.loads(raw_dirs)
+        except Exception:
+            continue
+        if not isinstance(search_dirs, list) or not search_dirs:
+            continue
+        try:
+            material_builder.setup_material(mat, search_dirs, opts)
+        except Exception as exc:
+            print(f"[UEViewer] Material feature update failed for {mat.name}: {exc}")
+
+
 def frame_viewport_on_objects(context, objects):
     """Centers and frames the 3D viewport on the specified objects."""
     if not objects:

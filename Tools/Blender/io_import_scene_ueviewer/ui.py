@@ -262,7 +262,7 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
         col.prop(props, "roughness_offset", slider=True)
 
         col.separator()
-        col.label(text="Optional Material Features (Apply to rebuild):")
+        col.label(text="Optional Material Features (applied automatically):")
         col.prop(props, "enable_emission")
         col.prop(props, "enable_pbr_maps")
         col.prop(props, "enable_toon_fresnel")

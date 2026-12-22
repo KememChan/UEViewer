@@ -36,6 +36,11 @@ def update_shader_live(self, context):
     operators.apply_shader_tuning_live(context)
 
 
+def update_material_features_live(self, context):
+    """Callback to rebuild materials immediately when optional feature toggles change."""
+    operators.apply_material_features_live(context, props=self)
+
+
 
 class UEViewerSceneProperties(bpy.types.PropertyGroup):
     """Global addon settings stored per scene."""
@@ -187,36 +192,43 @@ class UEViewerSceneProperties(bpy.types.PropertyGroup):
         name="Emission / Glow",
         description="Include emissive/glow maps and emission output (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_pbr_maps: BoolProperty(
         name="Roughness / Metallic / Specular Maps",
         description="Include roughness, metallic, specular, ORM/MRA and AO maps (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_toon_fresnel: BoolProperty(
         name="Toon / Fresnel",
         description="Include toon/Fresnel shading plus hair/face/anisotropy helpers (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_wet_rain: BoolProperty(
         name="Wet / Rain",
         description="Include wet mask, rain drop and drips modifiers (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_fire_glitter: BoolProperty(
         name="Fire / Glitter",
         description="Include animated fire and glitter sparkle emissive graphs (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_matcap: BoolProperty(
         name="Matcap",
         description="Include matcap texture shading (off by default)",
         default=False,
+        update=update_material_features_live,
     )
     enable_reactor: BoolProperty(
         name="Reactor",
         description="Include Reactor/FlowLight emissive energy graph (off by default)",
         default=False,
+        update=update_material_features_live,
     )
 
 def menu_func_import(self, context):
