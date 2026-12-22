@@ -665,7 +665,7 @@ TextureParameterValues[8] =
             self.assertTrue(spec.is_masked)
             self.assertTrue(spec.two_sided)
             self.assertAlmostEqual(spec.opacity_mask_clip, 0.3)
-            self.assertEqual(spec.find_texture("base_map"), "T_Cloth01_D")
+            self.assertEqual(spec.find_texture("base_map"), "T_3XingStar_D")
             self.assertEqual(spec.find_texture("normal_map"), "T_Cloth01_N")
             self.assertEqual(spec.find_texture("matcap"), "T_MC_premake25_D")
 
@@ -685,7 +685,7 @@ TextureParameterValues[8] =
             stale = sp.load_sp_material_spec("MI_WuWaStale", [td])
             self.assertIsNotNone(stale)
             self.assertEqual(stale.master, "wuwa")
-            self.assertEqual(stale.find_texture("base_map"), "T_Cloth01_D")
+            self.assertEqual(stale.find_texture("base_map"), "T_3XingStar_D")
             self.assertEqual(stale.find_texture("normal_map"), "T_Cloth01_N")
 
     def test_wuwa_roles_and_family(self):
@@ -797,6 +797,12 @@ TextureParameterValues[8] =
         })
         self.assertEqual(preferred["base_map"], "T_Desktop_D")
         self.assertEqual(preferred["type_mask"], "T_Leaf_FTM")
+        # Later desktop entries win even when the role came from a suffix guess.
+        later_suffix = sp.derive_wuwa_roles({
+            "MainTex": "T_Body_D",
+            "d": "T_Last_D",
+        })
+        self.assertEqual(later_suffix["base_map"], "T_Last_D")
 
         # Default spec constructor stays compatible with existing callers.
         plain = sp.SPMaterialSpec()
@@ -935,7 +941,8 @@ StaticSwitchParameters[0] =
             self.assertEqual(parent.find_texture("base_map"), "T_Root_D")
             self.assertTrue(parent.get_switch("UseRampColor"))
             self.assertTrue(parent.get_switch("UsePBR"))
-            self.assertTrue(parent.get_switch("UseDefaultOverride"))
+            self.assertFalse(parent.get_switch("UseDefaultOverride"))
+            self.assertNotIn("usedefaultoverride", parent.switches)
 
             spec = sp.load_sp_material_spec("MI_TestCloth", [td])
             self.assertIsNotNone(spec)
@@ -944,7 +951,7 @@ StaticSwitchParameters[0] =
             self.assertEqual(spec.wuwa_family, "body")
             self.assertTrue(spec.get_switch("UseRampColor"))
             self.assertTrue(spec.get_switch("UsePBR"))
-            self.assertTrue(spec.get_switch("usedefaultoverride"))
+            self.assertFalse(spec.get_switch("usedefaultoverride"))
             self.assertFalse(spec.get_switch("UseHairHighlight"))
             self.assertFalse(spec.get_switch("MissingSwitch"))
             self.assertTrue(spec.get_switch("MissingSwitch", True))
@@ -1345,6 +1352,45 @@ TextureParameterValues[3] =
             self.assertEqual(stale_json.find_texture("type_mask"), "T_Only_FTM")
             self.assertTrue(stale_json.get_switch("UsePBR"))
 
+            # If stale sidecar is skipped for props but props chain is unrecognized,
+            # the parsed JSON sidecar is retained as fallback.
+            (Path(td) / "M_UnknownRoot.props.txt").write_text(
+                "BlendMode = BLEND_Opaque (0)\n", encoding="utf-8"
+            )
+            (Path(td) / "MI_StalePropsFail.props.txt").write_text("""Parent = Material3'/Game/M_UnknownRoot.M_UnknownRoot'
+ScalarParameterValues[1] =
+{
+    ScalarParameterValues[0] =
+    {
+        ParameterInfo = { Name=UnusedScalar }
+        ParameterValue = 1.0
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_StalePropsFail.spmat.json").write_text(json.dumps({
+                "formatVersion": 1,
+                "name": "MI_StalePropsFail",
+                "master": "wuwa",
+                "wuwaFamily": "body",
+                "ancestors": ["M_CharV2_Com", "MI_StalePropsFail"],
+                "textures": {
+                    "MainTex": "T_JsonFallback_D",
+                    "TypeMask": "T_JsonFallback_FTM",
+                },
+                "roles": {"base_map": "T_Old_D"},
+                "scalars": {},
+                "vectors": {},
+                "switches": {"UsePBR": True},
+            }), encoding="utf-8")
+            fallback = sp.load_sp_material_spec("MI_StalePropsFail", [td])
+            self.assertIsNotNone(fallback)
+            self.assertEqual(fallback.master, "wuwa")
+            self.assertEqual(fallback.wuwa_family, "body")
+            self.assertEqual(fallback.find_texture("base_map"), "T_JsonFallback_D")
+            self.assertEqual(fallback.find_texture("type_mask"), "T_JsonFallback_FTM")
+            self.assertTrue(fallback.get_switch("UsePBR"))
+
             # Parameter-only JSON with no textures is still recognized.
             (Path(td) / "MI_WuWaParamOnly.spmat.json").write_text(json.dumps({
                 "formatVersion": 2,
@@ -1461,6 +1507,71 @@ TextureParameterValues[1] =
                 "DissolveTex": "T_Legacy_Dissolve",
             }))
             self.assertTrue(sp.is_wuwa_material_textures({"TypeMask": "T_Generic_FTM"}))
+
+    def test_sp_root_collected_and_static_switches_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharacterPBR.props.txt").write_text("""BlendMode = BLEND_Opaque (0)
+CollectedScalarParameters[0] =
+{
+    Value=0.9 Name=RootCollectedScalar
+}
+CollectedVectorParameters[0] =
+{
+    {R=0.1,G=0.2,B=0.3,A=1} Name=RootCollectedVector
+}
+CollectedTextureParameters[0] =
+{
+    Texture=Texture2D'/Game/T/T_RootCollected_D.T_RootCollected_D' Name=RootCollectedTex
+}
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UsePBR }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_SP_Collected.props.txt").write_text("""Parent = Material3'/Game/M_CharacterPBR.M_CharacterPBR'
+TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=BaseMap }
+        ParameterValue = Texture2D'/Game/T/T_Child_D.T_Child_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=MRA Map }
+        ParameterValue = Texture2D'/Game/T/T_Child_MRA.T_Child_MRA'
+        ParameterName = None
+    }
+}
+""", encoding="utf-8")
+            root_spec = sp.load_sp_material_spec("M_CharacterPBR", [td])
+            self.assertIsNotNone(root_spec)
+            self.assertEqual(root_spec.master, "character_pbr")
+            self.assertFalse(root_spec.is_wuwa)
+            self.assertIsNone(root_spec.get_scalar("RootCollectedScalar"))
+            self.assertIsNone(root_spec.get_vector("RootCollectedVector"))
+            self.assertNotIn("rootcollectedtex", root_spec.textures)
+            self.assertEqual(dict(root_spec.switches), {})
+
+            spec = sp.load_sp_material_spec("MI_SP_Collected", [td])
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec.master, "character_pbr")
+            self.assertFalse(spec.is_wuwa)
+            self.assertEqual(spec.wuwa_family, "unknown")
+            self.assertIsNone(spec.get_scalar("RootCollectedScalar"))
+            self.assertIsNone(spec.get_vector("RootCollectedVector"))
+            self.assertNotIn("rootcollectedtex", spec.textures)
+            self.assertEqual(dict(spec.switches), {})
+            self.assertFalse(spec.get_switch("UsePBR"))
+            self.assertEqual(spec.find_texture("base_map"), "T_Child_D")
+            self.assertEqual(spec.find_texture("mra_map"), "T_Child_MRA")
+            self.assertEqual(dict(spec.roles), {
+                "base_map": "T_Child_D",
+                "mra_map": "T_Child_MRA",
+            })
 
     def test_pure_module_does_not_import_bpy(self):
         self.assertNotIn("bpy", sys.modules)

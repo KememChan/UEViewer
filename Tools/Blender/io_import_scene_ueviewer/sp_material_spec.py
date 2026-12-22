@@ -897,18 +897,9 @@ def derive_wuwa_roles(textures):
         if role == ROLE_NONE:
             continue
         mobile = is_mobile_param_name(param)
-        # Roles confirmed by the parameter name outrank texture-suffix guesses.
-        explicit = classify_wuwa_texture_role(param, None) == role
         previous = best.get(role)
-        if previous is None:
-            best[role] = (param, texture, mobile, explicit, index)
-            continue
-        if explicit != previous[3]:
-            if explicit:
-                best[role] = (param, texture, mobile, explicit, index)
-            continue
-        if not mobile or previous[2]:
-            best[role] = (param, texture, mobile, explicit, index)
+        if previous is None or not mobile or previous[2]:
+            best[role] = (param, texture, mobile, index)
     return OrderedDict(
         (role, info[1]) for role, info in best.items() if info[1]
     )
@@ -1272,7 +1263,10 @@ def _parse_props_own(text):
         "textures": OrderedDict(),
         "scalars": OrderedDict(),
         "vectors": OrderedDict(),
-        "switches": OrderedDict(),
+        "wuwa_textures": OrderedDict(),
+        "wuwa_scalars": OrderedDict(),
+        "wuwa_vectors": OrderedDict(),
+        "wuwa_switches": OrderedDict(),
         "top": {},
         "overrides": None,
         "referenced_textures": [],
@@ -1319,7 +1313,9 @@ def _parse_props_own(text):
         if not name or not value_match:
             continue
         try:
-            own["scalars"][normalize_param_name(name)] = float(value_match.group(1))
+            own["wuwa_scalars"][normalize_param_name(name)] = float(
+                value_match.group(1)
+            )
         except ValueError:
             continue
 
@@ -1342,7 +1338,7 @@ def _parse_props_own(text):
                 components = []
                 break
         if len(components) == 4:
-            own["vectors"][normalize_param_name(name)] = tuple(components)
+            own["wuwa_vectors"][normalize_param_name(name)] = tuple(components)
 
     for block in _iter_props_array_blocks(text, "CollectedTextureParameters"):
         content = block.strip()
@@ -1358,9 +1354,9 @@ def _parse_props_own(text):
             continue
         texture = _texture_name_from_value(texture_match.group(1))
         if texture:
-            own["textures"][normalize_param_name(name)] = texture
+            own["wuwa_textures"][normalize_param_name(name)] = texture
 
-    # Static switch overrides (bOverride defaults to true when absent).
+    # Static switch overrides: only entries explicitly flagged bOverride=true apply.
     for block in _iter_props_array_blocks(text, "StaticSwitchParameters"):
         content = block.strip()
         name = _props_block_name(content)
@@ -1372,11 +1368,11 @@ def _parse_props_own(text):
         override_match = re.search(
             r"\bbOverride\s*=\s*(true|false|1|0)\b", content, re.I
         )
-        if not name or not value_match:
+        if not name or not value_match or not override_match:
             continue
-        if override_match and not _parse_props_bool(override_match.group(1)):
+        if not _parse_props_bool(override_match.group(1)):
             continue
-        own["switches"][normalize_param_name(name)] = _parse_props_bool(
+        own["wuwa_switches"][normalize_param_name(name)] = _parse_props_bool(
             value_match.group(1)
         )
 
@@ -1475,14 +1471,11 @@ def _build_props_spec(material_name, own, parent_spec=None):
 
     merged_scalars = OrderedDict()
     merged_vectors = OrderedDict()
-    merged_switches = OrderedDict()
     if parent_spec is not None:
         merged_scalars.update(parent_spec.scalars)
         merged_vectors.update(parent_spec.vectors)
-        merged_switches.update(getattr(parent_spec, "switches", None) or {})
     merged_scalars.update(own["scalars"])
     merged_vectors.update(own["vectors"])
-    merged_switches.update(own.get("switches") or {})
 
     blend_mode = parent_spec.blend_mode if parent_spec is not None else "opaque"
     two_sided = parent_spec.two_sided if parent_spec is not None else False
@@ -1521,6 +1514,38 @@ def _build_props_spec(material_name, own, parent_spec=None):
             clip = overrides["OpacityMaskClipValue"]
 
     is_masked = bool(raw_masked) or blend_mode == "masked"
+
+    detection_textures = OrderedDict(merged_textures)
+    for key, value in (own.get("wuwa_textures") or {}).items():
+        if value and key not in detection_textures:
+            detection_textures[key] = value
+    detection_proxy = SPMaterialSpec(
+        name=material_name or "",
+        master=MASTER_UNKNOWN,
+        blend_mode=blend_mode,
+        textures=detection_textures,
+        ancestors=ancestors,
+    )
+    is_wuwa_chain = bool(
+        (parent_spec is not None and getattr(parent_spec, "is_wuwa", False))
+        or is_wuwa_material_spec(detection_proxy)
+    )
+    merged_switches = OrderedDict()
+    if is_wuwa_chain:
+        # Root Collected* defaults and static switches are WuWa-only. Explicit
+        # parent/leaf parameter values always win over root defaults.
+        for key, value in (own.get("wuwa_scalars") or {}).items():
+            if key not in merged_scalars:
+                merged_scalars[key] = value
+        for key, value in (own.get("wuwa_vectors") or {}).items():
+            if key not in merged_vectors:
+                merged_vectors[key] = value
+        for key, value in (own.get("wuwa_textures") or {}).items():
+            if value and key not in merged_textures:
+                merged_textures[key] = value
+        if parent_spec is not None:
+            merged_switches.update(getattr(parent_spec, "switches", None) or {})
+        merged_switches.update(own.get("wuwa_switches") or {})
 
     master = None
     has_parent = (parent_spec is not None) or bool(own.get("parent_name"))
@@ -1709,6 +1734,7 @@ def _load_material_spec(name, search_dirs, seen):
 
     props_path = _find_material_file(name + ".props.txt", search_dirs)
     json_path = _find_material_file(name + ".spmat.json", search_dirs)
+    stale_fallback = None
     if json_path:
         try:
             spec = parse_spmat_json(json_path)
@@ -1728,8 +1754,10 @@ def _load_material_spec(name, search_dirs, seen):
                 and spec.format_version < 2
                 and props_path is not None
             )
-            if spec.is_recognized() and not stale_wuwa_sidecar:
-                return spec
+            if spec.is_recognized():
+                if not stale_wuwa_sidecar:
+                    return spec
+                stale_fallback = spec
 
     if props_path:
         try:
@@ -1747,6 +1775,9 @@ def _load_material_spec(name, search_dirs, seen):
                 finalize_wuwa_spec(spec)
             if spec.is_recognized():
                 return spec
+
+    if stale_fallback is not None:
+        return stale_fallback
 
     mat_path = _find_material_file(name + ".mat", search_dirs)
     if mat_path:
