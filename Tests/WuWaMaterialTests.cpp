@@ -232,6 +232,66 @@ static void TestWuWaFamilyClassification()
         CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Hair);
     }
     {
+        // Root M_CharV2_Com defaults include HairUVMap/HairRamp/HairMaskChannel/
+        // UseHairColorGradient for all character parts; those alone must not
+        // classify cloth/body as hair.
+        FSPMaterialSpec S;
+        S.MasterKind = ESPMasterKind::Wuwa;
+        S.Name = "MI_Cloth";
+        S.AncestorNames.Add("M_CharV2_Com");
+        S.AncestorNames.Add("MI_CharV2_Body");
+        AddWuWaTex(S, "MainTex", "T_Cloth_D");
+        AddWuWaTex(S, "HairUVMap", "T_DefaultColorWhite_Linear_D");
+        AddWuWaTex(S, "HairRamp", "T_RemapColor_V01");
+        int ScalarIdx = S.Scalars.AddDefaulted();
+        S.Scalars[ScalarIdx].Name = "UseHairColorGradient";
+        S.Scalars[ScalarIdx].Value = 0.5f;
+        ScalarIdx = S.Scalars.AddDefaulted();
+        S.Scalars[ScalarIdx].Name = "0_HairMaskChannel";
+        S.Scalars[ScalarIdx].Value = 0.0f;
+        WuWaAssignRoles(S);
+        CHECK(S.FindBinding(ESPTextureRole::HairUv) != NULL);
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Body);
+        int SwitchIdx = S.Switches.AddDefaulted();
+        S.Switches[SwitchIdx].Name = "UseUVGradient";
+        S.Switches[SwitchIdx].Value = true;
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Body);
+    }
+    {
+        FSPMaterialSpec S;
+        S.MasterKind = ESPMasterKind::Wuwa;
+        S.Name = "MI_Bangs";
+        S.AncestorNames.Add("M_CharV2_Com");
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Hair);
+    }
+    {
+        const char* HairSwitches[2] = { "UseHairHighlight", "UseHairVCGradient" };
+        for (int i = 0; i < 2; i++)
+        {
+            FSPMaterialSpec S;
+            S.MasterKind = ESPMasterKind::Wuwa;
+            S.Name = "MI_CustomPart";
+            S.AncestorNames.Add("M_CharV2_Com");
+            S.AncestorNames.Add("MI_CharV2_Body");
+            AddWuWaTex(S, "HairUVMap", "T_Hair_HN");
+            int SwitchIdx = S.Switches.AddDefaulted();
+            S.Switches[SwitchIdx].Name = HairSwitches[i];
+            S.Switches[SwitchIdx].Value = true;
+            CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Hair);
+        }
+    }
+    {
+        FSPMaterialSpec S;
+        S.MasterKind = ESPMasterKind::Wuwa;
+        S.Name = "MI_DownWithSkinRamp";
+        S.AncestorNames.Add("M_CharV2_Com");
+        S.AncestorNames.Add("MI_CharV2_Body");
+        int SwitchIdx = S.Switches.AddDefaulted();
+        S.Switches[SwitchIdx].Name = "UseOnlySkinRampColor";
+        S.Switches[SwitchIdx].Value = true;
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Body);
+    }
+    {
         FSPMaterialSpec S;
         S.MasterKind = ESPMasterKind::Wuwa;
         S.Name = "MI_FaceTest";
@@ -240,6 +300,26 @@ static void TestWuWaFamilyClassification()
         WuWaAssignRoles(S);
         CHECK(S.FindBinding(ESPTextureRole::SignalMask) != NULL);
         CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Face);
+    }
+    {
+        // Face stays face with root-style hair defaults and face switch.
+        FSPMaterialSpec S;
+        S.MasterKind = ESPMasterKind::Wuwa;
+        S.Name = "MI_CustomSkin";
+        S.AncestorNames.Add("M_CharV2_Com");
+        S.AncestorNames.Add("MI_CharV2_Face");
+        AddWuWaTex(S, "HairUVMap", "T_DefaultColorWhite_Linear_D");
+        AddWuWaTex(S, "HairRamp", "T_RemapColor_V01");
+        AddWuWaTex(S, "MaskTex", "T_Face_SDF");
+        int ScalarIdx = S.Scalars.AddDefaulted();
+        S.Scalars[ScalarIdx].Name = "UseHairColorGradient";
+        S.Scalars[ScalarIdx].Value = 0.5f;
+        int SwitchIdx = S.Switches.AddDefaulted();
+        S.Switches[SwitchIdx].Name = "UseSDFShadow";
+        S.Switches[SwitchIdx].Value = true;
+        WuWaAssignRoles(S);
+        CHECK(WuWaClassifyFamily(S) == EWuWaFamily::Face);
+        CHECK(WuWaClassifyFamily(S) != EWuWaFamily::Hair);
     }
     {
         const char* FaceSwitches[3] = { "UseSDFShadow", "UseFaceRamp", "UseOnlySkinRampColor" };
@@ -491,7 +571,12 @@ static void TestWuWaResolverChainDefaultsAndSwitches()
 
     UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
     WuWaAddRootCachedScalar(Root, "RampInt", 0.3f);
+    WuWaAddRootCachedScalar(Root, "UseHairColorGradient", 0.5f);
+    WuWaAddRootCachedScalar(Root, "0_HairMaskChannel", 0.0f);
     WuWaAddRootCachedVector(Root, "BaseColorTint", 1.0f, 1.0f, 1.0f, 1.0f);
+    WuWaAddRootCachedTexture(Root, "MainTex", "T_Root_Main_D");
+    WuWaAddRootCachedTexture(Root, "HairUVMap", "T_DefaultColorWhite_Linear_D");
+    WuWaAddRootCachedTexture(Root, "HairRamp", "T_RemapColor_V01");
     UMaterialInstanceConstant* Mid = WuWaTestMI("MI_CharV2_Body", Root);
     WuWaAddSwitch(Mid, "UsePBR", true);
     WuWaAddSwitch(Mid, "UseRampColor", true);
@@ -504,6 +589,7 @@ static void TestWuWaResolverChainDefaultsAndSwitches()
     WuWaAddTexture(Leaf, "MatCapTex", "T_TestCloth_MC");
     WuWaAddScalar(Leaf, "RampInt", 0.7f);
     WuWaAddSwitch(Leaf, "UseRampColor", false);
+    WuWaAddSwitch(Leaf, "UseUVGradient", true);
     WuWaAddSwitch(Leaf, "UseHairHighlight", false, false);
     Leaf->BasePropertyOverrides.bOverride_BlendMode = true;
     Leaf->BasePropertyOverrides.BlendMode = BLEND_Masked;
@@ -533,6 +619,7 @@ static void TestWuWaResolverChainDefaultsAndSwitches()
         CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
         CHECK(Spec->WuWaFamily == EWuWaFamily::Body);
         CHECK(Spec->FindBinding(ESPTextureRole::BaseMap) != NULL);
+        CHECK(Spec->FindBinding(ESPTextureRole::HairUv) != NULL);
         CHECK(Spec->FindBinding(ESPTextureRole::NormalMap) != NULL);
         CHECK(Spec->FindBinding(ESPTextureRole::TypeMask) != NULL);
         CHECK(Spec->FindBinding(ESPTextureRole::RegionId) != NULL);
@@ -629,6 +716,52 @@ static void TestWuWaResolverFamilies()
         }
         SPResetMaterialCache();
         delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        // Hair switch alone classifies hair even without hair/bangs in the name.
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_CustomPart", Root);
+        WuWaAddTexture(Leaf, "HairUVMap", "T_Hair_HN");
+        WuWaAddSwitch(Leaf, "UseHairVCGradient", true);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Hair);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Root;
+        WuWaFreeTestTextures();
+    }
+    {
+        SPResetMaterialCache();
+        UMaterial3* Root = WuWaTestRoot("M_CharV2_Com");
+        WuWaAddRootCachedScalar(Root, "UseHairColorGradient", 0.5f);
+        WuWaAddRootCachedScalar(Root, "0_HairMaskChannel", 0.0f);
+        WuWaAddRootCachedTexture(Root, "HairUVMap", "T_DefaultColorWhite_Linear_D");
+        WuWaAddRootCachedTexture(Root, "HairRamp", "T_RemapColor_V01");
+        UMaterialInstanceConstant* Mid = WuWaTestMI("MI_CharV2_Face", Root);
+        UMaterialInstanceConstant* Leaf = WuWaTestMI("MI_CustomFace", Mid);
+        WuWaAddTexture(Leaf, "MaskTex", "T_Face_SDF");
+        WuWaAddSwitch(Leaf, "UseSDFShadow", true);
+        const FSPMaterialSpec* Spec = SPResolveMaterial(Leaf);
+        CHECK(Spec != NULL);
+        if (Spec)
+        {
+            CHECK(Spec->MasterKind == ESPMasterKind::Wuwa);
+            CHECK(Spec->WuWaFamily == EWuWaFamily::Face);
+            CHECK(Spec->FindBinding(ESPTextureRole::SignalMask) != NULL);
+            bool bSwitch = false;
+            CHECK(Spec->GetSwitch("UseSDFShadow", bSwitch) && bSwitch);
+        }
+        SPResetMaterialCache();
+        delete Leaf;
+        delete Mid;
         delete Root;
         WuWaFreeTestTextures();
     }

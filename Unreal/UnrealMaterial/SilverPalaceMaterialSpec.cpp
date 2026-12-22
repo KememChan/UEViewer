@@ -660,44 +660,35 @@ EWuWaFamily WuWaClassifyFamily(const FSPMaterialSpec& Spec)
 
 	if (WuWaAnyLabelContains(Labels, "weapon")) return EWuWaFamily::Weapon;
 
-	bool bHair = (Spec.FindBinding(ESPTextureRole::HairUv) != NULL);
-	if (!bHair && WuWaAnyLabelContains(Labels, "hair")) bHair = true;
-	if (!bHair && WuWaAnyLabelContains(Labels, "bangs")) bHair = true;
+	// Hair evidence must be explicit on the material/chain, not inherited from
+	// shared root defaults (M_CharV2_Com carries default HairUVMap/HairRamp/
+	// UseHairColorGradient/HairMaskChannel parameters for every character part).
+	// Use labels/ancestors plus active hair-specific switches such as
+	// UseHairHighlight / UseHairVCGradient; ignore generic switches like
+	// UseUVGradient which body/face also enable.
+	bool bHair = WuWaAnyLabelContains(Labels, "hair") || WuWaAnyLabelContains(Labels, "bangs");
 	if (!bHair)
 	{
-		for (int i = 0; i < Spec.Textures.Num(); i++)
+		for (int i = 0; i < Spec.Switches.Num(); i++)
 		{
-			if (WuWaNormContains(Spec.Textures[i].ParameterName, "hair") ||
-				WuWaNormContains(Spec.Textures[i].ParameterName, "bangs") ||
-				WuWaNormContains(Spec.Textures[i].TextureName, "hair") ||
-				WuWaNormContains(Spec.Textures[i].TextureName, "bangs"))
-			{
-				bHair = true;
-				break;
-			}
-			FString TN = SPNormalizeParameterName(*Spec.Textures[i].TextureName);
-			if (strstr(*TN, "_hm") != NULL || strstr(*TN, "_hn") != NULL)
+			if (!Spec.Switches[i].Value) continue;
+			FString SwitchName = SPNormalizeParameterName(*Spec.Switches[i].Name);
+			if (WuWaNormContains(SwitchName, "hair") || WuWaNormContains(SwitchName, "bangs"))
 			{
 				bHair = true;
 				break;
 			}
 		}
 	}
-	if (!bHair)
-	{
-		for (int i = 0; i < Spec.Scalars.Num(); i++)
-			if (WuWaNormContains(Spec.Scalars[i].Name, "hair") || WuWaNormContains(Spec.Scalars[i].Name, "bangs")) bHair = true;
-		for (int i = 0; i < Spec.Vectors.Num(); i++)
-			if (WuWaNormContains(Spec.Vectors[i].Name, "hair") || WuWaNormContains(Spec.Vectors[i].Name, "bangs")) bHair = true;
-		for (int i = 0; i < Spec.Switches.Num(); i++)
-			if (WuWaNormContains(Spec.Switches[i].Name, "hair") || WuWaNormContains(Spec.Switches[i].Name, "bangs")) bHair = true;
-	}
 
 	bool bFace = false;
 	bool bSwitchValue = false;
+	bool bBodyChain = WuWaAnyLabelContains(Labels, "charv2_body");
 	if (Spec.GetSwitch("UseSDFShadow", bSwitchValue) && bSwitchValue) bFace = true;
 	if (Spec.GetSwitch("UseFaceRamp", bSwitchValue) && bSwitchValue) bFace = true;
-	if (Spec.GetSwitch("UseOnlySkinRampColor", bSwitchValue) && bSwitchValue) bFace = true;
+	// UseOnlySkinRampColor is also enabled on body subtree parts (e.g. Up/Down);
+	// it is only face evidence outside an explicit charv2 body chain.
+	if (!bBodyChain && Spec.GetSwitch("UseOnlySkinRampColor", bSwitchValue) && bSwitchValue) bFace = true;
 	if (!bFace && WuWaAnyLabelContains(Labels, "face")) bFace = true;
 	bool bHasEyeToken = WuWaAnyLabelContains(Labels, "eye");
 	if (!bHasEyeToken)

@@ -826,6 +826,53 @@ TextureParameterValues[8] =
         sp.finalize_wuwa_spec(hair)
         self.assertEqual(hair.wuwa_family, "hair")
         self.assertTrue(hair.has_role("hair_uv"))
+        # Root-default hair params/roles alone must not classify body/face as hair.
+        root_body = sp.SPMaterialSpec(
+            name="MI_Cloth", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Body"],
+            textures={
+                "MainTex": "T_Cloth_D",
+                "HairUVMap": "T_DefaultColorWhite_Linear_D",
+                "HairRamp": "T_RemapColor_V01",
+            },
+            scalars={"UseHairColorGradient": 0.5, "0_HairMaskChannel": 0.0},
+            switches={"UseUVGradient": True},
+        )
+        sp.finalize_wuwa_spec(root_body)
+        self.assertEqual(root_body.wuwa_family, "body")
+        self.assertTrue(root_body.has_role("hair_uv"))
+        root_face = sp.SPMaterialSpec(
+            name="MI_CustomSkin", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Face"],
+            textures={
+                "HairUVMap": "T_DefaultColorWhite_Linear_D",
+                "HairRamp": "T_RemapColor_V01",
+                "MaskTex": "T_Face_SDF",
+            },
+            scalars={"UseHairColorGradient": 0.5, "0_HairMaskChannel": 0.0},
+            switches={"UseSDFShadow": True},
+        )
+        sp.finalize_wuwa_spec(root_face)
+        self.assertEqual(root_face.wuwa_family, "face")
+        bangs = sp.SPMaterialSpec(name="MI_Bangs", master="wuwa", ancestors=["M_CharV2_Com"])
+        sp.finalize_wuwa_spec(bangs)
+        self.assertEqual(bangs.wuwa_family, "hair")
+        for switch_name in ("UseHairHighlight", "UseHairVCGradient"):
+            with self.subTest(switch=switch_name):
+                hair_switch = sp.SPMaterialSpec(
+                    name="MI_CustomPart", master="wuwa",
+                    ancestors=["M_CharV2_Com", "MI_CharV2_Body"],
+                    switches={switch_name: True},
+                )
+                sp.finalize_wuwa_spec(hair_switch)
+                self.assertEqual(hair_switch.wuwa_family, "hair")
+        skin_ramp_body = sp.SPMaterialSpec(
+            name="MI_DownWithSkinRamp", master="wuwa",
+            ancestors=["M_CharV2_Com", "MI_CharV2_Body"],
+            switches={"UseOnlySkinRampColor": True},
+        )
+        sp.finalize_wuwa_spec(skin_ramp_body)
+        self.assertEqual(skin_ramp_body.wuwa_family, "body")
 
     def test_wuwa_root_defaults_switches_and_props_chain(self):
         with tempfile.TemporaryDirectory() as td:
@@ -975,6 +1022,138 @@ StaticSwitchParameters[0] =
                 with self.subTest(role=role):
                     self.assertEqual(spec.find_texture(role), name)
             self.assertEqual(set(spec.roles.keys()), set(expected_roles.keys()))
+
+    def test_wuwa_realistic_root_hair_defaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "M_CharV2_Com.props.txt").write_text("""BlendMode = BLEND_Opaque (0)
+CollectedScalarParameters[0] =
+{
+    Value=0.5 Name=UseHairColorGradient
+}
+CollectedScalarParameters[1] =
+{
+    Value=0 Name=0_HairMaskChannel
+}
+CollectedTextureParameters[0] =
+{
+    Texture=Texture2D'/Game/T/T_DefaultColorWhite_Linear_D.T_DefaultColorWhite_Linear_D' Name=HairUVMap
+}
+CollectedTextureParameters[1] =
+{
+    Texture=Texture2D'/Game/T/T_RemapColor_V01.T_RemapColor_V01' Name=HairRamp
+}
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseHairHighlight }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_CharV2_Body.props.txt").write_text(
+                "Parent = Material3'/Game/M_CharV2_Com.M_CharV2_Com'\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "MI_CharV2_Face.props.txt").write_text(
+                "Parent = Material3'/Game/M_CharV2_Com.M_CharV2_Com'\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "MI_ClothProps.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'
+TextureParameterValues[2] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MainTex }
+        ParameterValue = Texture2D'/Game/T/T_ClothProps_D.T_ClothProps_D'
+        ParameterName = None
+    }
+    TextureParameterValues[1] =
+    {
+        ParameterInfo = { Name=TypeMask }
+        ParameterValue = Texture2D'/Game/T/T_ClothProps_FTM.T_ClothProps_FTM'
+        ParameterName = None
+    }
+}
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseUVGradient }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_CustomFaceProps.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Face.MI_CharV2_Face'
+TextureParameterValues[1] =
+{
+    TextureParameterValues[0] =
+    {
+        ParameterInfo = { Name=MaskTex }
+        ParameterValue = Texture2D'/Game/T/T_Face_SDF.T_Face_SDF'
+        ParameterName = None
+    }
+}
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseSDFShadow }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_BangsProps.props.txt").write_text(
+                "Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "MI_CustomVCSwitch.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseHairVCGradient }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_CustomHighlightOverride.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseHairHighlight }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+            (Path(td) / "MI_DownProps.props.txt").write_text("""Parent = MaterialInstanceConstant'/Game/MI_CharV2_Body.MI_CharV2_Body'
+StaticSwitchParameters[0] =
+{
+    ParameterInfo = { Name=UseOnlySkinRampColor }
+    Value = true
+    bOverride = true
+}
+""", encoding="utf-8")
+
+            cloth = sp.load_sp_material_spec("MI_ClothProps", [td])
+            self.assertIsNotNone(cloth)
+            self.assertEqual(cloth.master, "wuwa")
+            self.assertEqual(cloth.wuwa_family, "body")
+            self.assertTrue(cloth.has_role("hair_uv"))
+            self.assertTrue(cloth.get_switch("UseHairHighlight"))
+            self.assertEqual(cloth.get_scalar("UseHairColorGradient"), 0.5)
+            self.assertEqual(cloth.get_scalar("0_HairMaskChannel"), 0.0)
+
+            face = sp.load_sp_material_spec("MI_CustomFaceProps", [td])
+            self.assertIsNotNone(face)
+            self.assertEqual(face.master, "wuwa")
+            self.assertEqual(face.wuwa_family, "face")
+            self.assertEqual(face.find_texture("signal_mask"), "T_Face_SDF")
+
+            bangs = sp.load_sp_material_spec("MI_BangsProps", [td])
+            self.assertEqual(bangs.wuwa_family, "hair")
+
+            vc_switch = sp.load_sp_material_spec("MI_CustomVCSwitch", [td])
+            self.assertEqual(vc_switch.wuwa_family, "hair")
+
+            highlight_override = sp.load_sp_material_spec(
+                "MI_CustomHighlightOverride", [td]
+            )
+            self.assertEqual(highlight_override.wuwa_family, "hair")
+
+            down = sp.load_sp_material_spec("MI_DownProps", [td])
+            self.assertEqual(down.wuwa_family, "body")
 
     def test_wuwa_families_and_parameter_only(self):
         with tempfile.TemporaryDirectory() as td:

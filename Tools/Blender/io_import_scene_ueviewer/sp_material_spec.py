@@ -960,38 +960,36 @@ def classify_wuwa_family(spec):
 
     roles = getattr(spec, "roles", None) or {}
     textures = getattr(spec, "textures", None) or {}
-    scalars = getattr(spec, "scalars", None) or {}
-    vectors = getattr(spec, "vectors", None) or {}
     switches = getattr(spec, "switches", None) or {}
 
-    b_hair = bool(roles.get(ROLE_HAIR_UV))
-    if not b_hair and any("hair" in s or "bangs" in s for s in norms):
-        b_hair = True
+    # Hair evidence must be explicit on the material/chain, not inherited from
+    # shared root defaults (M_CharV2_Com carries default HairUVMap/HairRamp/
+    # UseHairColorGradient/HairMaskChannel parameters for every character part).
+    # Use labels/ancestors plus active hair-specific switches such as
+    # UseHairHighlight / UseHairVCGradient; ignore generic switches like
+    # UseUVGradient which body/face also enable. When parsing props, switches
+    # originating only from the root material are tracked separately and skipped.
+    b_hair = any("hair" in s or "bangs" in s for s in norms)
     if not b_hair:
-        for param, texture in textures.items():
-            pn = normalize_param_name(param)
-            tn = normalize_param_name(texture)
-            if "hair" in pn or "bangs" in pn or "hair" in tn or "bangs" in tn:
+        explicit_switches = getattr(spec, "explicit_switch_names", None)
+        for key, value in switches.items():
+            if not value:
+                continue
+            nk = normalize_param_name(key)
+            if explicit_switches is not None and nk not in explicit_switches:
+                continue
+            if "hair" in nk or "bangs" in nk:
                 b_hair = True
-                break
-            if "_hm" in tn or "_hn" in tn:
-                b_hair = True
-                break
-    if not b_hair:
-        for container in (scalars, vectors, switches):
-            for key in container.keys():
-                nk = normalize_param_name(key)
-                if "hair" in nk or "bangs" in nk:
-                    b_hair = True
-                    break
-            if b_hair:
                 break
 
     b_face = False
-    for switch_name in ("UseSDFShadow", "UseFaceRamp", "UseOnlySkinRampColor"):
-        if spec.get_switch(switch_name, False):
-            b_face = True
-            break
+    b_body_chain = any("charv2_body" in s for s in norms)
+    if spec.get_switch("UseSDFShadow", False) or spec.get_switch("UseFaceRamp", False):
+        b_face = True
+    # UseOnlySkinRampColor is also enabled on body subtree parts (e.g. Up/Down);
+    # it is only face evidence outside an explicit charv2 body chain.
+    if not b_face and not b_body_chain and spec.get_switch("UseOnlySkinRampColor", False):
+        b_face = True
     if not b_face and any("face" in s for s in norms):
         b_face = True
     b_has_eye = any("eye" in s for s in norms)
@@ -1531,6 +1529,18 @@ def _build_props_spec(material_name, own, parent_spec=None):
         or is_wuwa_material_spec(detection_proxy)
     )
     merged_switches = OrderedDict()
+    is_root_material = (parent_spec is None) and not bool(own.get("parent_name"))
+    explicit_switch_names = set()
+    if parent_spec is not None:
+        parent_explicit = getattr(parent_spec, "explicit_switch_names", None)
+        if parent_explicit is not None:
+            explicit_switch_names.update(parent_explicit)
+        else:
+            # Parent specs without provenance (direct/JSON) expose effective switches.
+            explicit_switch_names.update(
+                normalize_param_name(key)
+                for key in (getattr(parent_spec, "switches", None) or {}).keys()
+            )
     if is_wuwa_chain:
         # Root Collected* defaults and static switches are WuWa-only. Explicit
         # parent/leaf parameter values always win over root defaults.
@@ -1545,7 +1555,12 @@ def _build_props_spec(material_name, own, parent_spec=None):
                 merged_textures[key] = value
         if parent_spec is not None:
             merged_switches.update(getattr(parent_spec, "switches", None) or {})
-        merged_switches.update(own.get("wuwa_switches") or {})
+        own_switches = own.get("wuwa_switches") or {}
+        merged_switches.update(own_switches)
+        if not is_root_material:
+            explicit_switch_names.update(
+                normalize_param_name(key) for key in own_switches.keys()
+            )
 
     master = None
     has_parent = (parent_spec is not None) or bool(own.get("parent_name"))
@@ -1584,6 +1599,7 @@ def _build_props_spec(material_name, own, parent_spec=None):
     spec.root_referenced_textures = root_refs
     spec.overrides = overrides or None
     spec.top_properties = dict(top)
+    spec.explicit_switch_names = explicit_switch_names
     if is_wuwa_material_spec(spec):
         finalize_wuwa_spec(spec)
     return spec
