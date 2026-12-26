@@ -93,9 +93,10 @@ Copy the directory `io_import_scene_ueviewer` into your Blender extensions or ad
 - Click **⚡ Auto-Detect Folder Animations** in the UEViewer N-Panel.
 - All animations in the model's export folder and subdirectories will be detected and loaded in <1–2 seconds!
 
-### 3. Import Entire Folder (Models + PSA)
-- In the UEViewer N-Panel, click **Import Entire Folder (Models + PSA)...**.
-- Select the folder containing exported UModel assets. All `.uemodel`, `.psk/.pskx` meshes (including in subfolders), textures, materials, and `.psa` animation sequences will be imported and wired automatically using fast deduplication. `.uemodel`-only folders do not require the external PSK add-on.
+### 3. Import All Models Folder (Auto Textures + PSA)
+- In the UEViewer N-Panel, click **Import All Models Folder (Auto Textures + PSA)...** (also in **File > Import > Import All Models Folder (UEViewer with Auto Textures)**).
+- Select the export root containing model subfolders (for example an `Export` folder with `ModelA/ModelA.uemodel`, `ModelB/ModelB.uemodel`, each with its own textures, `.mat`/`.props.txt`/`.spmat.json`). Every `.uemodel`, `.psk/.pskx` mesh in the folder tree is imported and each model resolves materials/textures from its own folder first, with shared fallbacks after that.
+- **Organize Collections** (default on) creates a root collection named after the export folder plus one child collection per model folder. **Arrange Models Side-by-Side** (default on) lays imported models out in a grid so all models are visible; turn it off to keep original export positions. `.psa` animations are imported according to the animation mode; `.uemodel`-only folders do not require the external PSK add-on.
 
 ### 4. Import Animation (.psa)
 - In the 3D Viewport or **File > Import > Unreal PSA Animation (UEViewer)**, select your `.psa` file(s) or folder.

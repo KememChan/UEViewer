@@ -53,7 +53,7 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
         col.operator("import_scene.ueviewer_psa", text="Import Animation (.psa)...", icon="ACTION")
         col.operator("ueviewer.auto_detect_animations", text="⚡ Auto-Detect Folder Animations", icon="ANIM_DATA")
         col.separator()
-        col.operator("ueviewer.import_folder", text="Import Entire Folder (Models + PSA)...", icon="FILE_FOLDER")
+        col.operator("ueviewer.import_folder", text="Import All Models Folder (Auto Textures + PSA)...", icon="FILE_FOLDER")
 
         box_opts = box.box()
         box_opts.label(text="Auto-Load Settings (1-Click Suite):", icon="CHECKMARK")

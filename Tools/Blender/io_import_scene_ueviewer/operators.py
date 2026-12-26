@@ -1614,10 +1614,167 @@ class UEVIEWER_OT_auto_detect_anims(bpy.types.Operator):
             return {"FINISHED"}
 
 
+def _normalized_abs_path(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _ensure_child_collection(parent, name):
+    try:
+        for child in parent.children:
+            if child.name == name:
+                return child
+    except Exception:
+        pass
+    collection = bpy.data.collections.new(name)
+    try:
+        parent.children.link(collection)
+    except Exception:
+        pass
+    return collection
+
+
+def _ensure_model_collection(root_collection, model_path, root_folder):
+    model_dir = os.path.dirname(os.path.abspath(model_path))
+    try:
+        rel = os.path.relpath(model_dir, os.path.abspath(root_folder))
+    except Exception:
+        rel = os.path.basename(model_dir)
+    parts = []
+    if rel and rel not in (".", os.curdir):
+        parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if not parts:
+        parts = [os.path.splitext(os.path.basename(model_path))[0]]
+    collection = root_collection
+    for part in parts:
+        collection = _ensure_child_collection(collection, part)
+    return collection
+
+
+def _collect_model_group(new_objs):
+    group = list(new_objs)
+    seen = set(group)
+    mesh_names = set()
+    for obj in group:
+        if getattr(obj, "type", None) == "MESH":
+            mesh_names.add(getattr(obj, "name", None))
+    try:
+        all_objects = list(bpy.data.objects)
+    except Exception:
+        all_objects = []
+    for obj in all_objects:
+        if obj in seen:
+            continue
+        try:
+            if (obj.get("ueviewer_wuwa_outline") and
+                    obj.get("ueviewer_wuwa_outline_source") in mesh_names):
+                group.append(obj)
+                seen.add(obj)
+        except Exception:
+            pass
+    return group
+
+
+def _move_objects_to_collection(objects, collection):
+    if collection is None:
+        return
+    for obj in objects:
+        try:
+            colls = list(obj.users_collection)
+        except Exception:
+            colls = []
+        already = any(coll is collection for coll in colls)
+        for coll in colls:
+            if coll is collection:
+                continue
+            try:
+                coll.objects.unlink(obj)
+            except Exception:
+                pass
+        if not already:
+            try:
+                collection.objects.link(obj)
+            except Exception:
+                pass
+
+
+def _model_world_bounds(objects):
+    try:
+        from mathutils import Vector
+    except Exception:
+        return None
+    min_x = min_y = min_z = 1e30
+    max_x = max_y = max_z = -1e30
+    found = False
+    for obj in objects:
+        if getattr(obj, "type", None) != "MESH" or getattr(obj, "data", None) is None:
+            continue
+        try:
+            matrix = obj.matrix_world
+            for corner in obj.bound_box:
+                point = matrix @ Vector((corner[0], corner[1], corner[2]))
+                if point.x < min_x: min_x = point.x
+                if point.y < min_y: min_y = point.y
+                if point.z < min_z: min_z = point.z
+                if point.x > max_x: max_x = point.x
+                if point.y > max_y: max_y = point.y
+                if point.z > max_z: max_z = point.z
+                found = True
+        except Exception:
+            continue
+    if not found:
+        return None
+    return (min_x, min_y, min_z, max_x, max_y, max_z)
+
+
+def _arrange_model_groups(groups, margin_factor=0.2, min_gap=0.15):
+    entries = []
+    for group in groups:
+        bounds = _model_world_bounds(group)
+        if bounds is None:
+            continue
+        min_x, min_y, _min_z, max_x, max_y, _max_z = bounds
+        entries.append((
+            group, (min_x + max_x) * 0.5, (min_y + max_y) * 0.5,
+            max_x - min_x, max_y - min_y,
+        ))
+    if len(entries) <= 1:
+        return
+    max_width = max(entry[3] for entry in entries)
+    max_depth = max(entry[4] for entry in entries)
+    gap = max(min_gap, max(max_width, max_depth) * margin_factor)
+    cell_width = max_width + gap
+    cell_depth = max_depth + gap
+    columns = max(1, int(math.ceil(math.sqrt(len(entries)))))
+    rows = max(1, int(math.ceil(len(entries) / float(columns))))
+    for index, (group, center_x, center_y, _width, _depth) in enumerate(entries):
+        col = index % columns
+        row = index // columns
+        target_x = (col - (columns - 1) * 0.5) * cell_width
+        target_y = (row - (rows - 1) * 0.5) * cell_depth
+        delta_x = target_x - center_x
+        delta_y = target_y - center_y
+        group_set = set(group)
+        for obj in group:
+            parent = getattr(obj, "parent", None)
+            if parent is not None and parent in group_set:
+                continue
+            try:
+                matrix = obj.matrix_world.copy()
+                matrix.translation.x += delta_x
+                matrix.translation.y += delta_y
+                obj.matrix_world = matrix
+            except Exception:
+                pass
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+
+
 class UEVIEWER_OT_import_folder(bpy.types.Operator):
-    """Import all .psk/.pskx files and .psa animations in a folder via io_scene_psk_psa with auto materials and lighting"""
+    """Batch import every .uemodel/.psk/.pskx model in a folder tree with each model's local textures and materials attached automatically; optionally import .psa animations"""
     bl_idname = "ueviewer.import_folder"
-    bl_label = "Import Entire Folder (Models + PSA)"
+    bl_label = "Import All Models Folder (Auto Textures + PSA)"
     bl_options = {"REGISTER", "UNDO"}
 
     directory: StringProperty(subtype="DIR_PATH")
@@ -1659,6 +1816,16 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
         description="Center and frame 3D viewport on imported models",
         default=True,
     )
+    organize_collections: BoolProperty(
+        name="Organize Collections",
+        description="Create a root collection for the export folder and one child collection per model folder",
+        default=True,
+    )
+    arrange_models: BoolProperty(
+        name="Arrange Models Side-by-Side",
+        description="Lay imported models out in a grid so every model is visible instead of overlapping at the origin",
+        default=True,
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -1666,6 +1833,8 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
         box.label(text="Folder Import Options:", icon="SETTINGS")
         box.prop(self, "mesh_scale")
         box.prop(self, "auto_setup_materials")
+        box.prop(self, "organize_collections")
+        box.prop(self, "arrange_models")
 
         box = layout.box()
         box.label(text="Animations (.psa):", icon="ACTION")
@@ -1750,12 +1919,31 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
         auto_materials = self.auto_setup_materials
         auto_frame = self.auto_frame_view
 
-        custom_dir = props.texture_dir if (props and props.texture_dir) else folder
+        explicit_custom_dir = props.texture_dir if (props and props.texture_dir) else None
 
-        # Pre-cache candidate search directories once for the entire folder
-        search_dirs = material_builder.collect_search_directories(folder, custom_dir=custom_dir)
+        # Shared fallback dirs (for textures/materials stored outside a model's own folder).
+        root_search_dirs = material_builder.collect_search_directories(
+            folder, custom_dir=explicit_custom_dir,
+        )
+
+        root_collection = None
+        if bool(getattr(self, "organize_collections", True)):
+            root_name = os.path.basename(os.path.normpath(folder)) or "UEViewer Export"
+            try:
+                scene_collection = context.scene.collection
+                for child in scene_collection.children:
+                    if child.name == root_name:
+                        root_collection = child
+                        break
+                if root_collection is None:
+                    root_collection = bpy.data.collections.new(root_name)
+                    scene_collection.children.link(root_collection)
+            except Exception as exc:
+                print(f"[UEViewer] Could not create export collection: {exc}")
+                root_collection = None
 
         all_imported_objs = []
+        model_groups = []
         armatures_by_name = {}
         first_armature = None
 
@@ -1766,16 +1954,35 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
 
         for fpath in psk_files:
             try:
+                # Resolve each model against its own folder first so duplicate
+                # texture/material names in sibling export folders never cross over.
+                search_dirs = material_builder.collect_search_directories(
+                    fpath, custom_dir=explicit_custom_dir,
+                )
+                seen_dirs = {_normalized_abs_path(d) for d in search_dirs}
+                for fallback_dir in root_search_dirs:
+                    norm_dir = _normalized_abs_path(fallback_dir)
+                    if norm_dir not in seen_dirs:
+                        search_dirs.append(fallback_dir)
+                        seen_dirs.add(norm_dir)
+
                 new_objs, mesh_objs, arm_obj = import_model_file(
                     fpath,
                     context,
                     scale=scale,
                     auto_setup_materials=auto_materials,
                     options=opts,
-                    custom_dir=custom_dir,
+                    custom_dir=explicit_custom_dir,
                     search_dirs=search_dirs,
                 )
-                all_imported_objs.extend(new_objs)
+                group = _collect_model_group(new_objs)
+                all_imported_objs.extend(group)
+                model_groups.append(group)
+                if root_collection is not None:
+                    model_collection = _ensure_model_collection(
+                        root_collection, fpath, folder,
+                    )
+                    _move_objects_to_collection(group, model_collection)
                 base_no_ext = os.path.splitext(os.path.basename(fpath))[0].lower()
                 if arm_obj:
                     arm_obj["ueviewer_folder"] = os.path.dirname(fpath)
@@ -1786,6 +1993,9 @@ class UEVIEWER_OT_import_folder(bpy.types.Operator):
                 err_msg = f"Error importing {os.path.basename(fpath)}: {e}"
                 print(f"[UEViewer] {err_msg}")
                 import_errors.append(err_msg)
+
+        if bool(getattr(self, "arrange_models", True)) and len(model_groups) > 1:
+            _arrange_model_groups(model_groups)
 
         # Handle PSA animations based on animation_mode
         total_actions = 0

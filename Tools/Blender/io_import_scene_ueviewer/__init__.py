@@ -238,6 +238,7 @@ class UEViewerSceneProperties(bpy.types.PropertyGroup):
     )
 
 def menu_func_import(self, context):
+    self.layout.operator(operators.UEVIEWER_OT_import_folder.bl_idname, text="Import All Models Folder (UEViewer with Auto Textures)")
     self.layout.operator(operators.UEVIEWER_OT_import_silverpalace.bl_idname, text="Silver Palace Model (UEViewer with Materials) (.uemodel, .psk, .pskx)")
     self.layout.operator(operators.UEVIEWER_OT_import_psk.bl_idname, text="Unreal PSK/PSKX (UEViewer with Materials) (.psk, .pskx)")
     self.layout.operator(operators.UEVIEWER_OT_import_psa.bl_idname, text="Unreal PSA Animation (UEViewer) (.psa)")
