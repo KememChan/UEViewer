@@ -50,6 +50,7 @@ Uncompressed output is the default so files are byte-for-byte compatible with FM
 The skeletal export is built to match FModel/CUE4Parse output:
 
 - Original UE4 reference-skeleton order and transforms are written, including non-unit bone scales. UEViewer's internal conjugated bone rotations are converted back to the original UE transforms.
+- Each bone's translation is multiplied by the componentwise product of all ancestor `Scale3D` values (excluding the bone's own scale), matching FModel/CUE4Parse `BoneScaleExtensions.GetParentScales` because the UEFormat Blender importer has no rest scale. Rotations and each bone's own scale stay raw.
 - The root bone has parent index -1.
 - All original bone influences are preserved (up to 8 per vertex). UEViewer's canonical 4-influence data is renormalized, so the exporter keeps the unmodified influence buffer separately.
 - Packed normals and tangents are unpacked with the same `/127.5 - 1` formula and the same tangent fast-inverse-square-root normalization used by CUE4Parse.
@@ -74,6 +75,6 @@ Tests/tests.exe contains writer, GZIP, static-mesh and skeletal-mesh builder che
 - Tests/UEFormatWriterTests.cpp
 - Tests/UEModelTests.cpp
 
-The builder tests parse the generated file back into header, attribute sets, LOD attributes, skeleton attributes and raw 8-slot influences. Current suite: 821 checks, 0 failures (also under MSVC AddressSanitizer).
+The builder tests parse the generated file back into header, attribute sets, LOD attributes, skeleton attributes and raw 8-slot influences. The raw bone writer test covers parent-scale translation baking, ancestor accumulation, and invalid parent indices. Current suite: 1552 checks, 0 failures (also under MSVC AddressSanitizer).
 
 The Wuthering Waves `R2T1LiliMd10011` asset was verified against an FModel export of the same mesh: vertices, indices, weights, vertex colors and morph targets are byte-identical, and the skeleton bone order/transforms/scales match exactly. Blender imports both files with the same mesh, armature, 374 bones, 335 vertex groups and no invalid vertices.

@@ -90,6 +90,10 @@ void ExportStaticMeshUEModel(const CStaticMesh* Mesh);
 // Pure data builders, used by the exporters and by tests.
 bool BuildStaticMeshUEModelData(const char* ObjectName, const char* ObjectPath, const CStaticMesh* Mesh, bool bExportLods, TArray<byte>& Result);
 bool BuildSkeletalMeshUEModelData(const char* ObjectName, const char* ObjectPath, const CSkeletalMesh* Mesh, bool bExportLods, TArray<byte>& Result);
+struct FReferenceSkeleton;
+namespace UEFormat { class FWriter; }
+// Writes the BONES attribute payload for a UE4 reference skeleton.
+void WriteUEModelRawBones(UEFormat::FWriter& Ar, const FReferenceSkeleton& Skeleton);
 // 3D
 void Export3D(const UVertMesh* Mesh);
 // TGA, DDS, PNG

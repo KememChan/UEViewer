@@ -450,6 +450,65 @@ static bool BuildSortedToRawBoneMap(const CSkeletalMesh* Mesh, const UEModelSkel
 #endif
 }
 
+// FModel/CUE4Parse bakes the componentwise product of all ancestor bone
+// scales into each bone's local translation (BoneScaleExtensions.GetParentScales)
+// because the UEFormat Blender importer has no rest scale. Rotation and each
+// bone's own Scale3D stay unchanged. Mirror that for non-unit scaled skeletons.
+static void ComputeUEModelParentScales(const FReferenceSkeleton& Skeleton, TArray<FVector>& OutScales)
+{
+	const int NumBones = Skeleton.RefBoneInfo.Num();
+	const int NumPoses = Skeleton.RefBonePose.Num();
+	OutScales.Empty();
+	OutScales.AddZeroed(NumBones);
+	for (int i = 0; i < NumBones; i++)
+	{
+		FVector Scale;
+		Scale.Set(1.0f, 1.0f, 1.0f);
+		int Parent = Skeleton.RefBoneInfo[i].ParentIndex;
+		int Depth = 0;
+		// Bound the walk so malformed cyclic parent indices cannot hang.
+		while (Parent >= 0 && Parent < NumBones && Depth < NumBones)
+		{
+			if (Parent < NumPoses)
+				Scale.Scale(Skeleton.RefBonePose[Parent].Scale3D);
+			Parent = Skeleton.RefBoneInfo[Parent].ParentIndex;
+			Depth++;
+		}
+		OutScales[i] = Scale;
+	}
+}
+
+void WriteUEModelRawBones(UEFormat::FWriter& Ar, const FReferenceSkeleton& Skeleton)
+{
+	const int NumBones = Skeleton.RefBoneInfo.Num();
+	const int NumPoses = Skeleton.RefBonePose.Num();
+	TArray<FVector> ParentScales;
+	ComputeUEModelParentScales(Skeleton, ParentScales);
+	Ar.WriteI32(NumBones);
+	for (int i = 0; i < NumBones; i++)
+	{
+		const FMeshBoneInfo& Info = Skeleton.RefBoneInfo[i];
+		FTransform T;
+		if (i < NumPoses)
+		{
+			T = Skeleton.RefBonePose[i];
+		}
+		else
+		{
+			T.Rotation.Set(0.0f, 0.0f, 0.0f, 1.0f);
+			T.Translation.Set(0.0f, 0.0f, 0.0f);
+			T.Scale3D.Set(1.0f, 1.0f, 1.0f);
+		}
+		FVector Translation = T.Translation;
+		Translation.Scale(ParentScales[i]);
+		Ar.WriteString(*Info.Name);
+		Ar.WriteI32(Info.ParentIndex);
+		WriteVector(Ar, CVT(Translation));
+		WriteQuat(Ar, CVT(T.Rotation));
+		WriteVector(Ar, CVT(T.Scale3D));
+	}
+}
+
 static void WriteSkeleton(FAttributeSet& Root, const CSkeletalMesh* Mesh, const UEModelSkeletalMesh4* RawMesh)
 {
 	FAttributeSet Skeleton;
@@ -479,18 +538,7 @@ static void WriteSkeleton(FAttributeSet& Root, const CSkeletalMesh* Mesh, const 
 #if UNREAL4
 		if (RawMesh)
 		{
-			const int NumBones = RawMesh->RefSkeleton.RefBoneInfo.Num();
-			Bones.WriteI32(NumBones);
-			for (int i = 0; i < NumBones; i++)
-			{
-				const FMeshBoneInfo& Info = RawMesh->RefSkeleton.RefBoneInfo[i];
-				const FTransform& T = RawMesh->RefSkeleton.RefBonePose[i];
-				Bones.WriteString(*Info.Name);
-				Bones.WriteI32(Info.ParentIndex);
-				WriteVector(Bones, CVT(T.Translation));
-				WriteQuat(Bones, CVT(T.Rotation));
-				WriteVector(Bones, CVT(T.Scale3D));
-			}
+			WriteUEModelRawBones(Bones, RawMesh->RefSkeleton);
 		}
 		else
 #endif

@@ -3,6 +3,9 @@
 #include "UnObject.h"
 #include "Mesh/StaticMesh.h"
 #include "Mesh/SkeletalMesh.h"
+#if UNREAL4
+#include "UnrealMesh/UnMesh4.h"
+#endif
 #include "../Exporters/Exporters.h"
 #include "UEFormatWriter.h"
 
@@ -253,6 +256,85 @@ static void BuildSkeletalMesh(CSkeletalMesh& Mesh)
 	Bone->Orientation.Set(0.0f, 0.0f, 0.0f, 1.0f);
 }
 
+#if UNREAL4
+struct FExpectedRawBone
+{
+	const char* Name;
+	int Parent;
+	float Pos[3];
+	float Rot[4];
+	float Scale[3];
+};
+
+static void AddRawBone(FReferenceSkeleton& Skeleton, const FExpectedRawBone& Bone)
+{
+	FMeshBoneInfo* Info = new (Skeleton.RefBoneInfo) FMeshBoneInfo;
+	Info->Name = Bone.Name;
+	Info->ParentIndex = Bone.Parent;
+	FTransform* Pose = new (Skeleton.RefBonePose) FTransform;
+	Pose->Translation.Set(Bone.Pos[0], Bone.Pos[1], Bone.Pos[2]);
+	Pose->Rotation.Set(Bone.Rot[0], Bone.Rot[1], Bone.Rot[2], Bone.Rot[3]);
+	Pose->Scale3D.Set(Bone.Scale[0], Bone.Scale[1], Bone.Scale[2]);
+}
+
+static void TestUEModelBoneScales()
+{
+	// FModel multiplies each bone translation by the componentwise product of
+	// all ancestor Scale3D values (parents only; own scale is kept raw).
+	const FExpectedRawBone RawBones[] = {
+		// Name, parent, raw position, raw rotation, own scale
+		{ "Root",   -1, { 10.0f, 20.0f, 30.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 2.0f, 3.0f, 4.0f } },
+		{ "Arm",     0, {  1.0f,  2.0f,  3.0f }, { 0.1f, 0.2f, 0.3f, 0.9f }, { 0.5f, 0.25f, 2.0f } },
+		{ "Hand",    1, {  4.0f,  5.0f,  6.0f }, { 0.0f, 0.6f, 0.8f, 0.0f }, { 2.0f, 2.0f, 2.0f } },
+		{ "Leg",     0, { -1.0f, -2.0f, -3.0f }, { -0.5f, 0.5f, -0.5f, 0.5f }, { 1.0f, 1.0f, 1.0f } },
+		{ "Orphan", 99, {  7.0f,  8.0f,  9.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f } },
+	};
+	FReferenceSkeleton Skeleton;
+	for (int i = 0; i < ARRAY_COUNT(RawBones); i++)
+		AddRawBone(Skeleton, RawBones[i]);
+
+	UEFormat::FWriter Writer;
+	WriteUEModelRawBones(Writer, Skeleton);
+
+	FMemReader Reader(Writer.GetData().GetData(), Writer.Num());
+	int32 Count = 0;
+	Reader << Count;
+	CHECK_INT(Count, ARRAY_COUNT(RawBones));
+
+	const FExpectedRawBone Expected[] = {
+		// root: own scale does not scale its own translation
+		{ "Root",   -1, { 10.0f, 20.0f, 30.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 2.0f, 3.0f, 4.0f } },
+		// arm: multiplied by Root scale (2,3,4)
+		{ "Arm",     0, {  2.0f,  6.0f, 12.0f }, { 0.1f, 0.2f, 0.3f, 0.9f }, { 0.5f, 0.25f, 2.0f } },
+		// hand: multiplied by Root * Arm scale (1,0.75,8)
+		{ "Hand",    1, {  4.0f, 3.75f, 48.0f }, { 0.0f, 0.6f, 0.8f, 0.0f }, { 2.0f, 2.0f, 2.0f } },
+		// sibling: multiplied by Root scale only
+		{ "Leg",     0, { -2.0f, -6.0f, -12.0f }, { -0.5f, 0.5f, -0.5f, 0.5f }, { 1.0f, 1.0f, 1.0f } },
+		// invalid parent index: no valid ancestor scales, treat as unscaled
+		{ "Orphan", 99, {  7.0f,  8.0f,  9.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f } },
+	};
+	for (int i = 0; i < ARRAY_COUNT(Expected); i++)
+	{
+		const FExpectedRawBone& E = Expected[i];
+		FString Name = ReadUString(Reader);
+		CHECK_STR(*Name, E.Name);
+		int Parent = 0;
+		Reader << Parent;
+		CHECK_INT(Parent, E.Parent);
+		float Pos[3] = { 0, 0, 0 };
+		float Rot[4] = { 0, 0, 0, 0 };
+		float Scale[3] = { 0, 0, 0 };
+		for (int j = 0; j < 3; j++) Reader << Pos[j];
+		for (int j = 0; j < 4; j++) Reader << Rot[j];
+		for (int j = 0; j < 3; j++) Reader << Scale[j];
+		for (int j = 0; j < 3; j++) CHECK(fabsf(Pos[j] - E.Pos[j]) < 1e-4f);
+		for (int j = 0; j < 4; j++) CHECK(fabsf(Rot[j] - E.Rot[j]) < 1e-4f);
+		for (int j = 0; j < 3; j++) CHECK(fabsf(Scale[j] - E.Scale[j]) < 1e-4f);
+	}
+	CHECK_INT(Reader.Tell(), Writer.Num());
+}
+#endif // UNREAL4
+
 void TestUEModelBuilder()
 {
 	CStaticMesh Mesh(NULL);
@@ -280,4 +362,8 @@ void TestUEModelBuilder()
 	CHECK(BuildStaticMeshUEModelData("TestStaticMesh", "/Game/Test/TestStaticMesh", &Mesh, false, CompressedData));
 	ParseUEModel(CompressedData, "TestStaticMesh", false);
 	GCompressUEModel = false;
+
+#if UNREAL4
+	TestUEModelBoneScales();
+#endif
 }
