@@ -220,78 +220,281 @@ def _apply_morph_targets(mesh, mesh_obj, morph_targets, base_vertices, vertex_lo
                 continue
 
 
-def _compute_bone_world_matrices(bones):
-    """Return UE-space world matrices for local skeleton bone transforms."""
+def _as_int(value, default=-1):
     try:
-        from mathutils import Matrix, Quaternion, Vector
+        return int(value)
     except Exception:
+        return default
+
+
+def _ue_position_to_ueformat(pos, scale):
+    """UE (x, y, z) -> UEFormat Blender space (x, -y, z) * scale."""
+    x = float(pos[0]) * scale
+    y = float(pos[1]) * scale
+    z = float(pos[2]) * scale
+    return (x, -y, z)
+
+
+def _ue_quaternion_to_ueformat(rot):
+    """Mirror a UE (x, y, z, w) rotation into UEFormat's Blender space."""
+    from mathutils import Quaternion
+
+    if not rot or len(rot) < 4:
+        return Quaternion((1.0, 0.0, 0.0, 0.0))
+    return Quaternion(
+        (
+            -float(rot[3]),
+            float(rot[0]),
+            -float(rot[1]),
+            float(rot[2]),
+        )
+    )
+
+
+def _make_axis_vector(vec):
+    from mathutils import Vector
+
+    out = [0.0, 0.0, 0.0]
+    x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
+    if abs(x) > abs(y):
+        if abs(x) > abs(z):
+            out[0] = 1.0 if x >= 0 else -1.0
+        else:
+            out[2] = 1.0 if z >= 0 else -1.0
+    elif abs(y) > abs(z):
+        out[1] = 1.0 if y >= 0 else -1.0
+    else:
+        out[2] = 1.0 if z >= 0 else -1.0
+    return Vector(out)
+
+
+def _find_edit_bone(edit_bones, name):
+    if not name:
         return None
-    matrices = []
-    for index, bone in enumerate(bones):
-        pos = bone.get("position") or (0.0, 0.0, 0.0)
-        rot = bone.get("rotation") or (0.0, 0.0, 0.0, 1.0)
-        scl = bone.get("scale") or (1.0, 1.0, 1.0)
-        if len(rot) >= 4:
-            w, x, y, z = rot[3], rot[0], rot[1], rot[2]
+    try:
+        found = edit_bones.get(name)
+    except Exception:
+        found = None
+    if found is not None:
+        return found
+    lowered = str(name).lower()
+    for edit_bone in edit_bones:
+        if (getattr(edit_bone, "name", "") or "").lower() == lowered:
+            return edit_bone
+    return None
+
+
+def _reorient_bones(armature_data, bone_length, allowed_reorient_children=None):
+    """Match io_scene_ueformat's reorient_bones() bone layout pass."""
+    from mathutils import Quaternion, Vector
+
+    edit_bones = armature_data.edit_bones
+    for bone in edit_bones:
+        if bone.get("is_socket"):
+            continue
+        children = [child for child in bone.children if not child.get("is_socket")]
+        if not children and bone.parent is None:
+            continue
+
+        target_length = bone_length
+        if not children:
+            parent_direction = bone.parent.get("reorient_direction") if bone.parent else None
+            if parent_direction is None:
+                continue
+            new_rot = Vector(parent_direction)
+            new_rot.rotate(Quaternion(bone["orig_quat"]).conjugated())
+            target_rotation = _make_axis_vector(new_rot)
         else:
-            w, x, y, z = 1.0, 0.0, 0.0, 0.0
+            avg_child_pos = Vector((0.0, 0.0, 0.0))
+            avg_child_length = 0.0
+            allowed_children = None
+            if allowed_reorient_children is not None:
+                allowed_children = allowed_reorient_children.get(bone.name)
+            for child in children:
+                if allowed_children is not None and child.name not in allowed_children:
+                    continue
+                pos = Vector(child["orig_loc"])
+                avg_child_pos += pos
+                avg_child_length += pos.length
+            avg_child_pos /= len(children)
+            avg_child_length /= len(children)
+            target_rotation = _make_axis_vector(avg_child_pos)
+            bone["reorient_direction"] = target_rotation
+            target_length = avg_child_length
+
+        post_quat = Vector((0.0, 1.0, 0.0)).rotation_difference(target_rotation)
+        bone.matrix @= post_quat.to_matrix().to_4x4()
+        bone.length = max(0.01, target_length)
+        post_quat.rotate(Quaternion(bone["orig_quat"]).conjugated())
+        bone["post_quat"] = post_quat
+
+
+def _map_armature_bones_to_viewer_space(armature_data):
+    """Re-map UEFormat-space rest bones onto this add-on's mesh coordinate space.
+
+    The mesh importer maps UE positions with (x, y, z) -> (y, -x, z), while
+    UEFormat mirrors Y with (x, y, z) -> (x, -y, z).  The two spaces are related
+    by the reflection M = [[0, -1, 0], [-1, 0, 0], [0, 0, 1]].  A reflection
+    cannot be stored as a Blender bone's local rotation, so after letting
+    Blender resolve UEFormat's exact skeleton, sockets and reorientation, each
+    bone matrix is transformed as M @ matrix @ D where D flips local X.  D has
+    determinant -1, restoring a right-handed bone frame while keeping the
+    mapped head, tail (local Y) and length exact.
+    """
+    from mathutils import Matrix, Quaternion, Vector
+
+    try:
+        if getattr(armature_data, "bones", None) is None:
+            return
+    except Exception:
+        return
+
+    world_map = Matrix(
+        (
+            (0.0, -1.0, 0.0, 0.0),
+            (-1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+    local_mirror_x = Matrix(
+        (
+            (-1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+
+    snapshots = {}
+    for bone in armature_data.bones:
+        props = {}
         try:
-            quat = Quaternion((w, x, y, z))
-            if quat.magnitude > 1e-8:
-                quat.normalize()
-            local = (
-                Matrix.Translation(Vector((float(pos[0]), float(pos[1]), float(pos[2]))))
-                @ quat.to_matrix().to_4x4()
-                @ Matrix.Diagonal((float(scl[0]), float(scl[1]), float(scl[2]), 1.0))
-            )
+            keys = list(bone.keys())
         except Exception:
-            local = Matrix.Translation(Vector((float(pos[0]), float(pos[1]), float(pos[2]))))
-        parent_index = int(bone.get("parent_index", -1))
-        if 0 <= parent_index < len(matrices) and parent_index != index:
-            world = matrices[parent_index] @ local
-        else:
-            world = local
-        matrices.append(world)
-    return matrices
+            keys = []
+        for key in ("orig_loc", "orig_quat", "post_quat", "reorient_direction", "is_socket"):
+            if key not in keys:
+                continue
+            try:
+                value = bone[key]
+            except Exception:
+                continue
+            if key in ("orig_loc", "reorient_direction"):
+                try:
+                    props[key] = Vector((-float(value[0]), float(value[1]), float(value[2])))
+                except Exception:
+                    pass
+            elif key in ("orig_quat", "post_quat"):
+                try:
+                    props[key] = Quaternion(
+                        (
+                            float(value[0]),
+                            float(value[1]),
+                            -float(value[2]),
+                            -float(value[3]),
+                        )
+                    )
+                except Exception:
+                    pass
+            else:
+                props[key] = value
+        try:
+            matrix = world_map @ bone.matrix_local @ local_mirror_x
+        except Exception:
+            continue
+        snapshots[bone.name] = {
+            "matrix": matrix,
+            "length": bone.length,
+            "props": props,
+        }
+
+    try:
+        bpy.ops.object.mode_set(mode="EDIT")
+    except Exception:
+        pass
+
+    edit_bones = armature_data.edit_bones
+
+    def _depth(edit_bone):
+        depth = 0
+        parent = edit_bone.parent
+        while parent is not None and depth < 4096:
+            depth += 1
+            parent = parent.parent
+        return depth
+
+    ordered = sorted(list(edit_bones), key=_depth)
+    for edit_bone in ordered:
+        snapshot = snapshots.get(edit_bone.name)
+        if snapshot is None:
+            continue
+        try:
+            edit_bone.matrix = snapshot["matrix"]
+        except Exception:
+            pass
+        try:
+            edit_bone.length = snapshot["length"]
+        except Exception:
+            pass
+        for key, value in snapshot["props"].items():
+            try:
+                edit_bone[key] = value
+            except Exception:
+                pass
+
+    try:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        pass
 
 
-def _build_armature(context, skeleton, name, scale):
+def _build_armature(
+    context,
+    skeleton,
+    name,
+    scale,
+    reorient_bones=True,
+    bone_length=4.0,
+    import_sockets=True,
+):
+    """Build the skeleton with io_scene_ueformat's rules, aligned to our mesh.
+
+    UEFormat's create_skeleton / reorient_bones algorithm is reproduced in its
+    own Blender space (Y mirrored) so negative-scale bones, parent/child edit
+    propagation and sockets behave identically to the reference add-on, then
+    the final rest bones are mapped onto this add-on's (y, -x, z) mesh space.
+    """
     bones = (skeleton or {}).get("bones") or []
-    if not bones:
+    sockets = (skeleton or {}).get("sockets") or []
+    if not bones and not (import_sockets and sockets):
         return None, []
+    try:
+        bone_length = float(bone_length)
+    except Exception:
+        bone_length = 4.0
+    if bone_length <= 0.0:
+        bone_length = 4.0
+    scaled_bone_length = bone_length * scale
+
     arm_data = bpy.data.armatures.new(name + "_Armature")
     arm_obj = bpy.data.objects.new(name + "_Armature", arm_data)
     _link_object(context, arm_obj)
-
-    world_matrices = _compute_bone_world_matrices(bones)
-    world_positions = []
-    world_dirs = []
-    world_z_dirs = []
     try:
-        from mathutils import Vector
+        arm_data.display_type = "STICK"
     except Exception:
-        Vector = None
-    for index, bone in enumerate(bones):
-        pos = [0.0, 0.0, 0.0]
-        direction = [0.0, 1.0, 0.0]
-        zdir = [0.0, 0.0, 1.0]
-        if world_matrices is not None:
-            mat = world_matrices[index]
-            try:
-                pos = list(mat.translation)
-                yv = mat.to_3x3() @ Vector((0.0, 1.0, 0.0))
-                zv = mat.to_3x3() @ Vector((0.0, 0.0, 1.0))
-                direction = [yv[0], yv[1], yv[2]]
-                zdir = [zv[0], zv[1], zv[2]]
-            except Exception:
-                pass
-        world_positions.append(_convert_vector(pos, scale))
-        world_dirs.append(_convert_vector(direction, 1.0))
-        world_z_dirs.append(_convert_vector(zdir, 1.0))
-
-    previous_active = context.view_layer.objects.active if hasattr(context, "view_layer") else None
+        pass
     try:
-        if context.view_layer.objects.active and getattr(context.view_layer.objects.active, "mode", "OBJECT") != "OBJECT":
+        arm_obj.show_in_front = True
+    except Exception:
+        pass
+
+    previous_active = (
+        context.view_layer.objects.active if hasattr(context, "view_layer") else None
+    )
+    try:
+        active_obj = context.view_layer.objects.active
+        if active_obj and getattr(active_obj, "mode", "OBJECT") != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         for obj in list(getattr(context, "selected_objects", None) or []):
             try:
@@ -300,13 +503,76 @@ def _build_armature(context, skeleton, name, scale):
                 pass
         arm_obj.select_set(True)
         context.view_layer.objects.active = arm_obj
+    except Exception:
+        pass
+
+    try:
+        from mathutils import Matrix, Quaternion, Vector
+
+        has_math = True
+    except Exception:
+        Matrix = Quaternion = Vector = None
+        has_math = False
+
+    created = []
+    bone_names = []
+    edit_bones = arm_data.edit_bones
+
+    if not has_math:
+        # Minimal fallback used by the non-Blender test stub.
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+        except Exception:
+            pass
+        for index, bone in enumerate(bones):
+            raw_name = bone.get("name") or ("Bone_%d" % index)
+            try:
+                eb = edit_bones.new(raw_name)
+            except Exception:
+                eb = None
+            if eb is None:
+                bone_names.append(raw_name)
+                created.append(None)
+                continue
+            try:
+                eb.name = raw_name
+            except Exception:
+                pass
+            bone_names.append(getattr(eb, "name", raw_name))
+            created.append(eb)
+            head = _convert_position(bone.get("position") or (0.0, 0.0, 0.0), scale)
+            try:
+                eb.head = head
+                eb.tail = (head[0], head[1], head[2] + scaled_bone_length)
+            except Exception:
+                pass
+        for index, bone in enumerate(bones):
+            eb = created[index]
+            if eb is None:
+                continue
+            parent_index = _as_int(bone.get("parent_index"), -1)
+            if 0 <= parent_index < len(created) and parent_index != index:
+                parent_eb = created[parent_index]
+                if parent_eb is not None:
+                    try:
+                        eb.parent = parent_eb
+                    except Exception:
+                        pass
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+        try:
+            context.view_layer.objects.active = previous_active
+        except Exception:
+            pass
+        return arm_obj, bone_names
+
+    try:
         bpy.ops.object.mode_set(mode="EDIT")
     except Exception:
         pass
 
-    edit_bones = arm_data.edit_bones
-    bone_names = []
-    created = []
     for index, bone in enumerate(bones):
         raw_name = bone.get("name") or ("Bone_%d" % index)
         try:
@@ -321,63 +587,154 @@ def _build_armature(context, skeleton, name, scale):
             eb.name = raw_name
         except Exception:
             pass
-        bone_names.append(eb.name)
+        bone_names.append(getattr(eb, "name", raw_name))
         created.append(eb)
-        head = world_positions[index]
-        direction = world_dirs[index]
-        dlen = (direction[0] ** 2 + direction[1] ** 2 + direction[2] ** 2) ** 0.5
-        if dlen > 1e-8:
-            direction = (direction[0] / dlen, direction[1] / dlen, direction[2] / dlen)
-        else:
-            direction = (0.0, 0.0, 1.0)
-        children = [
-            j for j, other in enumerate(bones)
-            if int(other.get("parent_index", -1)) == index and j != index
-        ]
-        length = 5.0 * scale
-        if children:
-            cpos = world_positions[children[0]]
-            dist = (
-                (cpos[0] - head[0]) ** 2
-                + (cpos[1] - head[1]) ** 2
-                + (cpos[2] - head[2]) ** 2
-            ) ** 0.5
-            if dist > 1e-6:
-                length = dist
-        eb.head = head
-        eb.tail = (
-            head[0] + direction[0] * length,
-            head[1] + direction[1] * length,
-            head[2] + direction[2] * length,
+
+        bone_pos = Vector(
+            _ue_position_to_ueformat(bone.get("position") or (0.0, 0.0, 0.0), scale)
         )
+        bone_rot = _ue_quaternion_to_ueformat(bone.get("rotation"))
         try:
-            eb.use_connect = False
+            raw_scale = bone.get("scale") or (1.0, 1.0, 1.0)
+            bone_scale = Vector(
+                (float(raw_scale[0]), float(raw_scale[1]), float(raw_scale[2]))
+            )
+        except Exception:
+            bone_scale = Vector((1.0, 1.0, 1.0))
+        try:
+            eb["orig_loc"] = bone_pos
+            eb["orig_quat"] = bone_rot.conjugated()
         except Exception:
             pass
-        if Vector is not None:
+        try:
+            eb.length = scaled_bone_length
+        except Exception:
+            pass
+
+        local_matrix = Matrix.LocRotScale(bone_pos, bone_rot, bone_scale)
+        parent_index = _as_int(bone.get("parent_index"), -1)
+        if (
+            0 <= parent_index < len(created)
+            and parent_index != index
+            and created[parent_index] is not None
+        ):
+            parent_eb = created[parent_index]
             try:
-                zdir = world_z_dirs[index]
-                eb.align_roll(Vector(zdir))
+                eb.parent = parent_eb
             except Exception:
                 pass
-
-    for index, bone in enumerate(bones):
-        eb = created[index]
-        if eb is None:
-            continue
-        parent_index = int(bone.get("parent_index", -1))
-        if 0 <= parent_index < len(created) and parent_index != index:
-            parent_eb = created[parent_index]
-            if parent_eb is not None:
-                try:
-                    eb.parent = parent_eb
-                except Exception:
-                    pass
+            try:
+                world_matrix = parent_eb.matrix @ local_matrix
+            except Exception:
+                world_matrix = local_matrix
+        else:
+            world_matrix = local_matrix
+        try:
+            eb.matrix = world_matrix
+        except Exception:
+            try:
+                eb.head = bone_pos
+                eb.tail = bone_pos + Vector((0.0, 1.0, 0.0)) * scaled_bone_length
+            except Exception:
+                pass
+        if not reorient_bones:
+            try:
+                eb["post_quat"] = bone_rot
+            except Exception:
+                pass
 
     try:
         bpy.ops.object.mode_set(mode="OBJECT")
     except Exception:
         pass
+
+    if import_sockets and sockets:
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+        except Exception:
+            pass
+        edit_bones = arm_data.edit_bones
+        socket_collection = None
+        try:
+            collections = getattr(arm_data, "collections", None)
+            if collections is not None:
+                socket_collection = collections.new("Sockets")
+        except Exception:
+            socket_collection = None
+        for socket_index, socket in enumerate(sockets):
+            raw_name = socket.get("name") or ("Socket_%d" % socket_index)
+            try:
+                socket_bone = edit_bones.new(raw_name)
+            except Exception:
+                socket_bone = None
+            if socket_bone is None:
+                continue
+            try:
+                socket_bone.name = raw_name
+            except Exception:
+                pass
+            if socket_collection is not None:
+                try:
+                    socket_collection.assign(socket_bone)
+                except Exception:
+                    pass
+            try:
+                socket_bone["is_socket"] = True
+            except Exception:
+                pass
+            parent_name = (
+                socket.get("bone") or socket.get("parent_name") or ""
+            )
+            parent_bone = _find_edit_bone(edit_bones, parent_name)
+            if parent_bone is None:
+                continue
+            try:
+                socket_bone.parent = parent_bone
+            except Exception:
+                pass
+            try:
+                socket_bone.use_connect = False
+            except Exception:
+                pass
+            try:
+                socket_bone.length = scaled_bone_length
+            except Exception:
+                pass
+            socket_pos = Vector(
+                _ue_position_to_ueformat(
+                    socket.get("position") or (0.0, 0.0, 0.0), scale
+                )
+            )
+            socket_rot = _ue_quaternion_to_ueformat(socket.get("rotation"))
+            try:
+                socket_bone.matrix = (
+                    parent_bone.matrix
+                    @ Matrix.Translation(socket_pos)
+                    @ socket_rot.to_matrix().to_4x4()
+                )
+            except Exception:
+                pass
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+
+    if bones and reorient_bones:
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+            _reorient_bones(arm_data, scaled_bone_length)
+        except Exception:
+            pass
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+
+    try:
+        _map_armature_bones_to_viewer_space(arm_data)
+    except Exception:
+        pass
+
     try:
         context.view_layer.objects.active = previous_active
     except Exception:
@@ -385,12 +742,38 @@ def _build_armature(context, skeleton, name, scale):
     return arm_obj, bone_names
 
 
+def _apply_bone_colors(mesh_obj, arm_obj, skeleton):
+    """Match UEFormat's weighted/leaf/socket pose-bone palette."""
+    weighted_groups = set()
+    try:
+        for vertex in mesh_obj.data.vertices:
+            for group in getattr(vertex, "groups", ()) or ():
+                if group.weight > 0.0:
+                    weighted_groups.add(group.group)
+    except Exception:
+        weighted_groups = set()
+    try:
+        for pose_bone in arm_obj.pose.bones:
+            vertex_group = mesh_obj.vertex_groups.get(pose_bone.name)
+            if vertex_group is None or vertex_group.index not in weighted_groups:
+                pose_bone.color.palette = "THEME14"
+                continue
+            if not pose_bone.children:
+                pose_bone.color.palette = "THEME03"
+        for socket in (skeleton or {}).get("sockets") or []:
+            pose_bone = arm_obj.pose.bones.get(socket.get("name") or "")
+            if pose_bone is not None:
+                pose_bone.color.palette = "THEME05"
+    except Exception:
+        pass
+
+
 def _bind_weights(mesh_obj, arm_obj, skeleton, weights, bone_names):
-    if arm_obj is None or not weights:
+    if arm_obj is None:
         return
     bones = (skeleton or {}).get("bones") or []
     groups = {}
-    for entry in weights:
+    for entry in weights or []:
         try:
             bone_index, vertex_index, weight = entry
             bi = int(bone_index)
@@ -425,6 +808,7 @@ def _bind_weights(mesh_obj, arm_obj, skeleton, weights, bone_names):
         mod.object = arm_obj
     except Exception:
         pass
+    _apply_bone_colors(mesh_obj, arm_obj, skeleton)
 
 
 def _setup_materials(mesh_obj, filepath, options, search_dirs, custom_dir):
@@ -455,6 +839,9 @@ def import_uemodel_file(
     custom_dir=None,
     flip_v=True,
     coordinate_mode="ue_to_blender",
+    reorient_bones=True,
+    bone_length=4.0,
+    import_sockets=True,
 ):
     """Import a UEFormat v10 .uemodel file into Blender and set up materials.
 
@@ -571,8 +958,19 @@ def import_uemodel_file(
 
         skeleton = model.get("skeleton")
         bone_names = []
-        if skeleton and (skeleton.get("bones") or []):
-            arm_obj, bone_names = _build_armature(context, skeleton, base_name, scale)
+        if skeleton and (
+            skeleton.get("bones")
+            or (import_sockets and skeleton.get("sockets"))
+        ):
+            arm_obj, bone_names = _build_armature(
+                context,
+                skeleton,
+                base_name,
+                scale,
+                reorient_bones=reorient_bones,
+                bone_length=bone_length,
+                import_sockets=import_sockets,
+            )
             if arm_obj is not None:
                 created_objects.append(arm_obj)
                 created_armatures.append(arm_obj)

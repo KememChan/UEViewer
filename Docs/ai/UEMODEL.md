@@ -60,6 +60,10 @@ The skeletal export is built to match FModel/CUE4Parse output:
 
 UEViewer writes Unreal-space coordinates. The UEFormat Blender importer applies the version-10 mirror transformation internally. Do not apply the glTF axis swap or the 0.01 scale used by the glTF exporter.
 
+## Blender import
+
+The add-on's native `.uemodel` importer builds armatures with the same rest-bone layout as the official UEFormat importer, transformed from UEFormat's `(x, -y, z)` space into UEViewer's `(y, -x, z)` mesh space. It preserves reference-skeleton bone order and parenting, applies `reorient_bones=True` by default (bone length `4.0 * scale`), imports sockets into a case-insensitive-parent `Sockets` collection, stores UEFormat's `orig_loc`/`orig_quat`/`post_quat`/`reorient_direction`/`is_socket` bone properties, and colors pose bones by weighting/leaf/socket state. `import_uemodel_file(..., reorient_bones=False, bone_length=..., import_sockets=False)` exposes the corresponding UEFormat options.
+
 ## Current limitations
 
 - No convex collision export (COLLISION). UEViewer's canonical mesh data does not retain BodySetup convex geometry.
