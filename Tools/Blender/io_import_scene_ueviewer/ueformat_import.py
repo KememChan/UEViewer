@@ -843,7 +843,7 @@ def import_uemodel_file(
     bone_length=4.0,
     import_sockets=True,
 ):
-    """Import a UEFormat v10 .uemodel file into Blender and set up materials.
+    """Import a UEFormat v9/v10 .uemodel file into Blender and set up materials.
 
     Returns (new_objs, mesh_objs, armature_obj) matching import_psk_with_external_addon.
     """

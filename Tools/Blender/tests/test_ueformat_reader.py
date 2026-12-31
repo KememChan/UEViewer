@@ -116,6 +116,68 @@ def make_skeleton(with_sockets=True):
     return attrset(attrs)
 
 
+def attr_v9(name, count, payload):
+    return pstr(name) + i32(count) + i32(len(payload)) + payload
+
+
+def attrset_v9(attrs):
+    return b"".join(attr_v9(name, count, payload) for name, count, payload in attrs)
+
+
+def make_lod_v9(name="LOD0"):
+    vertices = i32(2) + vec3(1, 2, 3) + vec3(4, 5, 6)
+    normals = f32(1) + vec3(0, 0, 1) + f32(-1) + vec3(0, 1, 0)
+    tangents = vec3(1, 0, 0) + vec3(0, 1, 0)
+    texcoords = b"".join(
+        i32(2) + f32(u0) + f32(v0) + f32(u1) + f32(v1)
+        for u0, v0, u1, v1 in ((0.1, 0.2, 0.3, 0.4), (0.5, 0.6, 0.7, 0.8))
+    )
+    indices = u32(0) + u32(1) + u32(2)
+    colors = pstr("COL0") + i32(2) + bytes([255, 0, 0, 255, 0, 255, 0, 128])
+    materials = pstr("MI_One") + pstr("/Game/Mat/MI_One.MI_One") + i32(0) + i32(1)
+    weights = u16(0) + i32(0) + f32(1.0)
+    morphs = (
+        pstr("Smile") + i32(1)
+        + vec3(0.1, 0.2, 0.3) + vec3(0.0, 0.0, 1.0) + u32(1)
+    )
+    attrs = attrset_v9([
+        ("VERTICES", 2, vertices[4:]),
+        ("NORMALS", 2, normals),
+        ("TANGENTS", 2, tangents),
+        ("TEXCOORDS", 2, texcoords),
+        ("INDICES", 3, indices),
+        ("VERTEXCOLORS", 1, colors),
+        ("MATERIALS", 1, materials),
+        ("WEIGHTS", 1, weights),
+        ("MORPHTARGETS", 1, morphs),
+    ])
+    return pstr(name) + i32(len(attrs)) + attrs
+
+
+def make_skeleton_v9():
+    meta = attr_v9("METADATA", 1, pstr("/Game/Char/Skeleton.Skeleton"))
+    bone_root = pstr("Root") + i32(-1) + vec3(0, 0, 0) + quat(0, 0, 0, 1)
+    bone_head = pstr("Head") + i32(0) + vec3(0, 0, 20) + quat(0, 0.70710678, 0, 0.70710678)
+    bones = attr_v9("BONES", 2, bone_root + bone_head)
+    sockets = attr_v9(
+        "SOCKETS", 1,
+        pstr("HandSocket") + pstr("Head") + vec3(1, 2, 3) + quat(0, 0, 0, 1) + vec3(1, 2, 3),
+    )
+    virtual_bones = attr_v9(
+        "VIRTUALBONES", 1,
+        pstr("Root") + pstr("Head") + pstr("VB_Head"),
+    )
+    return b"".join([meta, bones, sockets, virtual_bones])
+
+
+def make_uemodel_v9(name="SK_V9"):
+    lod = make_lod_v9("LOD0")
+    lods = attr_v9("LODS", 1, lod)
+    skeleton = attr_v9("SKELETON", 1, make_skeleton_v9())
+    body = lods + skeleton
+    return b"UEFORMAT" + pstr("UEMODEL") + u8(9) + pstr(name) + u8(0) + body
+
+
 def make_uemodel(name="SK_Test", path="/Game/Char/SK_Test.SK_Test", version=10, compress=False, body=None, lods=None, skeleton=None):
     if body is None:
         if lods is None:
@@ -203,6 +265,45 @@ class TestUEModelReader(unittest.TestCase):
         self.assertEqual(skel["sockets"][0]["scale"], (1.0, 2.0, 3.0))
         self.assertEqual(skel["virtual_bones"], [("Root", "Head", "VB_Head"), ("Spine", "Head", "VB_SpineHead")])
 
+    def test_version_9_layout(self):
+        model = ue.parse_uemodel_bytes(make_uemodel_v9())
+        self.assertEqual(model["name"], "SK_V9")
+        self.assertEqual(model["path"], "")
+        self.assertEqual(model["version"], 9)
+        self.assertFalse(model["compressed"])
+        lod = model["lods"][0]
+        self.assertEqual(lod["name"], "LOD0")
+        self.assertEqual(lod["vertices"], [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)])
+        self.assertEqual(lod["normals"], [(1.0, 0.0, 0.0, 1.0), (-1.0, 0.0, 1.0, 0.0)])
+        self.assertEqual(lod["tangents"], [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        self.assertEqual([uv[0] for uv in lod["uv_sets"]], ["UV0", "UV1"])
+        for actual, expected in zip(lod["uv_sets"][0][1], ((0.1, 0.2), (0.3, 0.4))):
+            self.assertAlmostEqual(actual[0], expected[0], places=5)
+            self.assertAlmostEqual(actual[1], expected[1], places=5)
+        self.assertAlmostEqual(lod["uv_sets"][1][1][1][1], 0.8, places=5)
+        self.assertEqual(lod["indices"], [0, 1, 2])
+        self.assertEqual(lod["colors"][0][0], "COL0")
+        self.assertEqual(lod["colors"][0][1][1], (0, 255, 0, 128))
+        self.assertEqual(lod["materials"], [
+            ("MI_One", "/Game/Mat/MI_One.MI_One", 0, 1),
+        ])
+        self.assertEqual(lod["weights"], [(0, 0, 1.0)])
+        self.assertEqual(len(lod["morph_targets"]), 1)
+        morph = lod["morph_targets"][0]
+        self.assertEqual(morph["name"], "Smile")
+        self.assertEqual(morph["vertices"][0][2], 1)
+
+        skeleton = model["skeleton"]
+        self.assertEqual(skeleton["metadata"], "/Game/Char/Skeleton.Skeleton")
+        self.assertEqual(len(skeleton["bones"]), 2)
+        self.assertEqual(skeleton["bones"][0]["name"], "Root")
+        self.assertEqual(skeleton["bones"][0]["scale"], (1.0, 1.0, 1.0))
+        self.assertEqual(skeleton["bones"][1]["parent_index"], 0)
+        self.assertEqual(skeleton["bones"][1]["position"], (0.0, 0.0, 20.0))
+        self.assertEqual(skeleton["sockets"][0]["name"], "HandSocket")
+        self.assertEqual(skeleton["sockets"][0]["scale"], (1.0, 2.0, 3.0))
+        self.assertEqual(skeleton["virtual_bones"], [("Root", "Head", "VB_Head")])
+
     def test_compressed_variant(self):
         body = attrset([("LODS", i32(1) + make_lod("LOD0", True)), ("SKELETON", make_skeleton(False))])
         plain = ue.parse_uemodel_bytes(make_uemodel(body=body, compress=False))
@@ -229,7 +330,7 @@ class TestUEModelReader(unittest.TestCase):
         with self.assertRaises(ue.UEModelFormatError):
             ue.parse_uemodel_bytes(b"UEFORMAT" + pstr("NOTMODEL") + good[8 + 4 + 7:])
         with self.assertRaises(ue.UEModelFormatError):
-            ue.parse_uemodel_bytes(make_uemodel(version=9))
+            ue.parse_uemodel_bytes(make_uemodel(version=8))
         with self.assertRaises(ue.UEModelFormatError):
             ue.parse_uemodel_bytes(b"UEFORMAT")
         with self.assertRaises(ue.UEModelFormatError):

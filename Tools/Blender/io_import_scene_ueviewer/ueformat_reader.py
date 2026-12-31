@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Pure-Python reader for UEFormat v10 .uemodel files.
+"""Pure-Python reader for UEFormat v9/v10 .uemodel files.
 
 No bpy dependency: this parser can be unit-tested with system Python and used
 by the Blender importer for static/skeletal meshes, skeletons, weights,
@@ -12,6 +12,7 @@ import struct
 import zlib
 
 UEMODEL_VERSION = 10
+SUPPORTED_UEMODEL_VERSIONS = (9, 10)
 MAGIC = b"UEFORMAT"
 IDENTIFIER = "UEMODEL"
 
@@ -263,9 +264,10 @@ def _parse_lods(data):
     return lods
 
 
-def _parse_bones(data):
+def _parse_bones(data, with_scale=True):
     reader = _Reader(data)
-    count = _read_count(reader, 48, MAX_ELEMENT_COUNT, "BONES")
+    min_bone_size = 48 if with_scale else 40
+    count = _read_count(reader, min_bone_size, MAX_ELEMENT_COUNT, "BONES")
     bones = []
     for _ in range(count):
         name = reader.string("bone name")
@@ -277,7 +279,11 @@ def _parse_bones(data):
             reader.f32("bone qz"),
             reader.f32("bone qw"),
         )
-        scale = (reader.f32("bone sx"), reader.f32("bone sy"), reader.f32("bone sz"))
+        if with_scale:
+            scale = (reader.f32("bone sx"), reader.f32("bone sy"), reader.f32("bone sz"))
+        else:
+            # Version 9 stored only position and rotation per bone.
+            scale = (1.0, 1.0, 1.0)
         bones.append({
             "name": name,
             "parent_index": parent_index,
@@ -342,8 +348,124 @@ def _parse_skeleton(data):
     }
 
 
+def _prepend_i32(value):
+    return struct.pack("<i", value)
+
+
+def _parse_attrset_v9(data, context="attribute set"):
+    """Parse a v9 attribute stream.
+
+    Version 9 stores attributes sequentially until the enclosing container's
+    byte size is exhausted.  Unlike v10 there is no attribute count, and each
+    attribute carries both its element count and payload byte size.
+    """
+    reader = _Reader(data)
+    attrs = {}
+    while reader.remaining() > 0:
+        name = reader.string(context + " attribute name")
+        count = reader.i32(context + " attribute count")
+        size = reader.i32(context + " attribute size")
+        if count < 0:
+            raise UEModelFormatError(
+                "negative %s attribute %s count %d" % (context, name, count)
+            )
+        if size < 0:
+            raise UEModelFormatError(
+                "negative size %d for %s attribute %s" % (size, context, name)
+            )
+        if size > reader.remaining():
+            raise UEModelFormatError(
+                "truncated %s attribute %s: need %d, %d remaining"
+                % (context, name, size, reader.remaining())
+            )
+        attrs[name] = (count, reader.read(size, context + " attribute " + name))
+    return attrs
+
+
+def _parse_counted_v9(attrs, name, parser):
+    if name not in attrs:
+        return []
+    count, payload = attrs[name]
+    return parser(_prepend_i32(count) + payload)
+
+
+def _parse_texcoords_v9(entry):
+    set_count, data = entry
+    if set_count > MAX_UV_SETS:
+        raise UEModelFormatError(
+            "TEXCOORDS set count %d exceeds limit %d" % (set_count, MAX_UV_SETS)
+        )
+    reader = _Reader(data)
+    result = []
+    for set_index in range(set_count):
+        count = _read_count(reader, 8, MAX_ELEMENT_COUNT, "TEXCOORDS UV")
+        uv_list = []
+        for _ in range(count):
+            uv_list.append((reader.f32("UV u"), reader.f32("UV v")))
+        result.append(("UV%d" % set_index, uv_list))
+    return result
+
+
+def _parse_lods_v9(entry):
+    lod_count, data = entry
+    if lod_count > MAX_LOD_COUNT:
+        raise UEModelFormatError(
+            "LODS count %d exceeds limit %d" % (lod_count, MAX_LOD_COUNT)
+        )
+    reader = _Reader(data)
+    lods = []
+    for _ in range(lod_count):
+        lod_name = reader.string("LOD name")
+        attrset_size = reader.i32("LOD attribute set size")
+        if attrset_size < 0:
+            raise UEModelFormatError(
+                "negative LOD attribute set size %d" % attrset_size
+            )
+        attrs = _parse_attrset_v9(
+            reader.read(attrset_size, "LOD attribute set"), "LOD"
+        )
+        lods.append({
+            "name": lod_name,
+            "vertices": _parse_counted_v9(attrs, "VERTICES", _parse_vertices),
+            "normals": _parse_counted_v9(attrs, "NORMALS", _parse_normals),
+            "tangents": _parse_counted_v9(attrs, "TANGENTS", _parse_tangents),
+            "uv_sets": _parse_texcoords_v9(attrs["TEXCOORDS"]) if "TEXCOORDS" in attrs else [],
+            "indices": _parse_counted_v9(attrs, "INDICES", _parse_indices),
+            "colors": _parse_counted_v9(attrs, "VERTEXCOLORS", _parse_vertexcolors),
+            "materials": _parse_counted_v9(attrs, "MATERIALS", _parse_materials),
+            "weights": _parse_counted_v9(attrs, "WEIGHTS", _parse_weights),
+            "morph_targets": _parse_counted_v9(attrs, "MORPHTARGETS", _parse_morph_targets),
+        })
+    if reader.remaining() != 0:
+        raise UEModelFormatError("trailing data in v9 LODS attribute")
+    return lods
+
+
+def _parse_skeleton_v9(entry):
+    _, data = entry
+    attrs = _parse_attrset_v9(data, "SKELETON")
+    metadata = None
+    if "METADATA" in attrs:
+        metadata = _Reader(attrs["METADATA"][1]).string("skeleton metadata")
+    return {
+        "metadata": metadata,
+        "bones": _parse_counted_v9(
+            attrs, "BONES", lambda payload: _parse_bones(payload, with_scale=False)
+        ),
+        "sockets": _parse_counted_v9(attrs, "SOCKETS", _parse_sockets),
+        "virtual_bones": _parse_counted_v9(attrs, "VIRTUALBONES", _parse_virtual_bones),
+    }
+
+
+def _parse_body_v9(data):
+    attrs = _parse_attrset_v9(data, "root")
+    lods = _parse_lods_v9(attrs["LODS"]) if "LODS" in attrs else []
+    skeleton = _parse_skeleton_v9(attrs["SKELETON"]) if "SKELETON" in attrs else None
+    return lods, skeleton
+
+
 def parse_uemodel_bytes(data):
-    """Parse raw UEFormat v10 .uemodel bytes into a structured dictionary."""
+    """Parse raw UEFormat v9/v10 .uemodel bytes into a structured dictionary."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise UEModelFormatError("uemodel data must be bytes")
     raw = bytes(data)
@@ -357,10 +479,13 @@ def parse_uemodel_bytes(data):
     if identifier != IDENTIFIER:
         raise UEModelFormatError("unsupported UEFormat identifier %r" % (identifier,))
     version = reader.u8("UEFormat version")
-    if version != UEMODEL_VERSION:
-        raise UEModelFormatError("unsupported .uemodel version %d (expected %d)" % (version, UEMODEL_VERSION))
+    if version not in SUPPORTED_UEMODEL_VERSIONS:
+        raise UEModelFormatError(
+            "unsupported .uemodel version %d (expected %s)"
+            % (version, " or ".join(str(v) for v in SUPPORTED_UEMODEL_VERSIONS))
+        )
     name = reader.string("object name")
-    path = reader.string("object path")
+    path = reader.string("object path") if version >= 10 else ""
     compressed = reader.u8("compressed flag")
     if compressed not in (0, 1):
         raise UEModelFormatError("invalid compressed flag %d" % compressed)
@@ -412,10 +537,13 @@ def parse_uemodel_bytes(data):
     else:
         body = reader.read(reader.remaining(), "body")
 
-    body_reader = _Reader(body)
-    attrs = _parse_attrset(body_reader, "root")
-    lods = _parse_lods(attrs["LODS"]) if "LODS" in attrs else []
-    skeleton = _parse_skeleton(attrs["SKELETON"]) if "SKELETON" in attrs else None
+    if version == 10:
+        body_reader = _Reader(body)
+        attrs = _parse_attrset(body_reader, "root")
+        lods = _parse_lods(attrs["LODS"]) if "LODS" in attrs else []
+        skeleton = _parse_skeleton(attrs["SKELETON"]) if "SKELETON" in attrs else None
+    else:
+        lods, skeleton = _parse_body_v9(body)
     return {
         "name": name,
         "path": path,
