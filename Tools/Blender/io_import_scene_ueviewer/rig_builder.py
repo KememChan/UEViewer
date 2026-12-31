@@ -12,6 +12,7 @@ import math
 import mathutils
 from mathutils import Vector, Matrix
 from math import pi, cos, sin
+from collections import defaultdict, deque
 
 # Required Biped bones for Rigify generation
 REQUIRED_BIPED_BONES = [
@@ -47,16 +48,34 @@ ALL_FACE_PANEL_SHAPE_KEYS = [
 
 
 def ensure_rigify_enabled():
-    """Ensure Blender's built-in rigify addon is active."""
+    """Ensure Blender's built-in rigify addon is active.
+
+    In background / factory-startup sessions the add-on preference entry may
+    not exist yet, so make sure it is registered before enabling Rigify.
+    """
+    import sys
     import addon_utils
-    avail, active = addon_utils.check("rigify")
-    if not active:
+    try:
+        addons = bpy.context.preferences.addons
+        if addons.get("rigify") is None:
+            entry = addons.new()
+            entry.module = "rigify"
+    except Exception as e:
+        print(f"[UEViewer] Could not register rigify preference entry: {e}")
+
+    _, active = addon_utils.check("rigify")
+    if not active or "rigify" not in sys.modules:
         try:
-            addon_utils.enable("rigify")
-            _, active = addon_utils.check("rigify")
+            addon_utils.enable("rigify", default_set=True, persistent=False)
         except Exception as e:
             print(f"[UEViewer] Could not enable rigify addon: {e}")
-    return active
+        try:
+            if not addon_utils.check("rigify")[1]:
+                bpy.ops.preferences.addon_enable(module="rigify")
+        except Exception:
+            pass
+        _, active = addon_utils.check("rigify")
+    return bool(active)
 
 
 def is_biped_armature(armature):
@@ -344,7 +363,7 @@ def create_double_capsule_widget(name, inner_radius=0.14, outer_radius=0.17, spa
     return obj
 
 
-def create_circle_widget(name, radius=0.1, coll=None):
+def create_circle_widget(name, radius=0.1, coll=None, location=(0.0, 0.0, 0.0)):
     if name in bpy.data.objects:
         return bpy.data.objects[name]
     mesh = bpy.data.meshes.new(name + "_Mesh")
@@ -353,6 +372,7 @@ def create_circle_widget(name, radius=0.1, coll=None):
         coll.objects.link(obj)
     else:
         bpy.context.collection.objects.link(obj)
+    obj.location = location
     obj.hide_viewport = True
     obj.hide_render = True
 
@@ -373,6 +393,514 @@ def create_circle_widget(name, radius=0.1, coll=None):
 # 2. Rigify Rig Generator
 # -----------------------------------------------------------------------------
 
+def _wuwa_to_addon(vec):
+    """Convert a WuWa/UEFormat-space vector (x, y, z) into add-on space.
+
+    WuWa coordinates use +X = character left, -Y = forward, +Z = up.  The
+    add-on importer maps UE data to (left=-Y, forward=+X, up=+Z).  The
+    mapping is an involution, so it also converts add-on vectors back to
+    WuWa space when needed.
+    """
+    return Vector((-vec[1], -vec[0], vec[2]))
+
+
+_addon_to_wuwa = _wuwa_to_addon
+
+
+# Twist/helper vertex groups merged into Rigify DEF- deform groups, matching
+# the WuWa Rigify workflow.
+WUWA_WEIGHT_MAPPINGS = {
+    "ORG-Bip001UpArmTwist.L": "DEF-upper_arm.L",
+    "ORG-Bip001UpArmTwist1.L": "DEF-upper_arm.L",
+    "ORG-Bip001UpArmTwist2.L": "DEF-upper_arm.L.001",
+    "ORG-upper_arm.L": "DEF-upper_arm.L.001",
+    "ORG-forearm.L": "DEF-forearm.L",
+    "ORG-Bip001ForeTwist.L": "DEF-forearm.L.001",
+    "ORG-Bip001ForeTwist1.L": "DEF-forearm.L.001",
+    "ORG-Bone_HandTwist_L": "DEF-forearm.L.001",
+    "ORG-Bip001ForeTwist2.L": "DEF-forearm.L.001",
+    "ORG-Bip001_L_Elbow_F": "DEF-upper_arm.L.001",
+    "ORG-Bip001_L_Elbow_B": "DEF-upper_arm.L.001",
+    "ORG-Bip001UpArmTwist.R": "DEF-upper_arm.R",
+    "ORG-Bip001UpArmTwist1.R": "DEF-upper_arm.R",
+    "ORG-Bip001UpArmTwist2.R": "DEF-upper_arm.R.001",
+    "ORG-upper_arm.R": "DEF-upper_arm.R.001",
+    "ORG-forearm.R": "DEF-forearm.R",
+    "ORG-Bip001ForeTwist.R": "DEF-forearm.R.001",
+    "ORG-Bip001ForeTwist1.R": "DEF-forearm.R.001",
+    "ORG-Bone_HandTwist_R": "DEF-forearm.R.001",
+    "ORG-Bip001ForeTwist2.R": "DEF-forearm.R.001",
+    "ORG-Bip001_R_Elbow_F": "DEF-upper_arm.R.001",
+    "ORG-Bip001_R_Elbow_B": "DEF-upper_arm.R.001",
+    "ORG-Bip001ThighTwist.L": "DEF-thigh.L",
+    "ORG-thigh.L": "DEF-thigh.L.001",
+    "ORG-Bip001_L_Calf": "DEF-shin.L",
+    "ORG-Bip001_L_Knee_B": "DEF-thigh.L.001",
+    "ORG-Bip001_L_Knee_F": "DEF-thigh.L.001",
+    "ORG-Bip001ThighTwist1.L": "DEF-thigh.L",
+    "ORG-Bip001_L_CalfTwist": "DEF-shin.L.001",
+    "ORG-Bip001ThighTwist.R": "DEF-thigh.R",
+    "ORG-thigh.R": "DEF-thigh.R.001",
+    "ORG-Bip001_R_Calf": "DEF-shin.R",
+    "ORG-Bip001_R_Knee_B": "DEF-thigh.R.001",
+    "ORG-Bip001_R_Knee_F": "DEF-thigh.R.001",
+    "ORG-Bip001ThighTwist1.R": "DEF-thigh.R",
+    "ORG-Bip001_R_CalfTwist": "DEF-shin.R.001",
+}
+
+
+def _augment_weight_mapping_variants(mapping):
+    """Add names produced by this add-on's Bip001 side-suffix rename logic."""
+    variants = dict(mapping)
+    for source, target in mapping.items():
+        if not source.startswith("ORG-"):
+            continue
+        name = source[4:]
+        for side in ("L", "R"):
+            suffix = "." + side
+            if not name.startswith("Bip001") or not name.endswith(suffix):
+                continue
+            stem = name[len("Bip001"):-len(suffix)]
+            if not stem or stem.startswith(side + "_"):
+                continue
+            for candidate in (
+                "Bip001" + side + stem + suffix,
+                "Bip001" + side + stem,
+                "Bip001" + stem,
+            ):
+                variants.setdefault("ORG-" + candidate, target)
+    return variants
+
+
+WEIGHT_TRANSFER_MAPPING = _augment_weight_mapping_variants(WUWA_WEIGHT_MAPPINGS)
+
+
+def unlock_bone_transforms(pbone):
+    """Match WuWa's helper: make secondary bones editable in pose mode."""
+    pbone.lock_location = (False, False, False)
+    pbone.lock_rotation_w = False
+    pbone.lock_rotation = (False, False, False)
+    pbone.lock_scale = (False, False, False)
+
+
+def move_bone_to_collection(rig_obj, bone, collection_index):
+    """Move a bone exclusively into one bone collection (unassign elsewhere)."""
+    collections = rig_obj.data.collections
+    if collection_index < 0 or collection_index >= len(collections):
+        return False
+    target = collections[collection_index]
+    for col in collections:
+        if col == target:
+            continue
+        try:
+            col.unassign(bone)
+        except Exception:
+            pass
+    try:
+        target.assign(bone)
+    except Exception:
+        return False
+    return True
+
+
+def move_pose_bones_to_collection(rig_obj, bone_names, collection_index):
+    moved = False
+    for name in bone_names:
+        if not name:
+            continue
+        bone = rig_obj.data.bones.get(name)
+        if bone and move_bone_to_collection(rig_obj, bone, collection_index):
+            moved = True
+    return moved
+
+
+def move_bones_by_keyword(rig_obj, keyword, collection_index, unlock=True):
+    collections = rig_obj.data.collections
+    if collection_index < 0 or collection_index >= len(collections):
+        return 0
+    matched = []
+    for pbone in rig_obj.pose.bones:
+        if keyword in pbone.name:
+            matched.append(pbone.name)
+            if unlock:
+                unlock_bone_transforms(pbone)
+    for name in matched:
+        bone = rig_obj.data.bones.get(name)
+        if bone:
+            move_bone_to_collection(rig_obj, bone, collection_index)
+    return len(matched)
+
+
+def get_hair_chain_length(bone):
+    root = bone
+    while root.parent and "Hair" in root.parent.name:
+        root = root.parent
+    length = 1
+    current = root
+    while current.children:
+        hair_children = [c for c in current.children if "Hair" in c.name]
+        if not hair_children:
+            break
+        current = hair_children[0]
+        length += 1
+    return length
+
+
+def _find_meshes_for_armature(context, armature_obj):
+    old_name = armature_obj.name
+    meshes = []
+    seen = set()
+
+    def add(obj):
+        if obj and obj.type == "MESH" and obj.name not in seen:
+            seen.add(obj.name)
+            meshes.append(obj)
+
+    for obj in context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        attached = obj.parent == armature_obj
+        for mod in obj.modifiers:
+            if mod.type == "ARMATURE" and (
+                mod.object == armature_obj or (mod.object and mod.object.name == old_name)
+            ):
+                attached = True
+                break
+        if attached:
+            add(obj)
+    for mesh_obj in list(meshes):
+        seethru = bpy.data.objects.get(mesh_obj.name + "_SEETHRU")
+        if seethru and seethru.type == "MESH":
+            add(seethru)
+    return meshes
+
+
+def _prefix_vertex_groups(mesh_obj):
+    for group in mesh_obj.vertex_groups:
+        if not group.name.startswith(("ORG-", "DEF-")):
+            group.name = "ORG-" + group.name
+
+
+def _transfer_weights_to_deform(mesh_obj, rig_obj):
+    vgroups = mesh_obj.vertex_groups
+    rig_bones = rig_obj.data.bones
+    vertices = mesh_obj.data.vertices
+    for source, target in WEIGHT_TRANSFER_MAPPING.items():
+        if target not in rig_bones:
+            continue
+        src_grp = vgroups.get(source)
+        if src_grp is None:
+            continue
+        if source == target:
+            continue
+        tgt_grp = vgroups.get(target)
+        if tgt_grp is None:
+            tgt_grp = vgroups.new(name=target)
+        src_idx = src_grp.index
+        tgt_idx = tgt_grp.index
+        for vert in vertices:
+            src_weight = None
+            tgt_weight = 0.0
+            for g in vert.groups:
+                if g.group == src_idx:
+                    src_weight = g.weight if src_weight is None else src_weight + g.weight
+                elif g.group == tgt_idx:
+                    tgt_weight += g.weight
+            if src_weight is not None:
+                tgt_grp.add([vert.index], src_weight + tgt_weight, 'REPLACE')
+                src_grp.remove([vert.index])
+        # The source helper group is now empty; remove it so only deform
+        # groups remain on the mesh.
+        vgroups.remove(src_grp)
+
+
+def _resolve_vertex_groups_to_bones(mesh_obj, rig_obj):
+    """Map remaining prefixed groups onto Rigify deform/ORG bones.
+
+    Raw UE vertex groups use source bone names (for example Bip001Pelvis).
+    Prefer the matching Rigify DEF- bone when one exists, otherwise keep the
+    ORG- group used by secondary/helper bones.
+    """
+    rig_bones = rig_obj.data.bones
+    for group in list(mesh_obj.vertex_groups):
+        base = group.name
+        if base.startswith("ORG-"):
+            base = base[4:]
+        elif base.startswith("DEF-"):
+            base = base[4:]
+        if f"DEF-{base}" in rig_bones:
+            group.name = f"DEF-{base}"
+        elif f"ORG-{base}" in rig_bones:
+            group.name = f"ORG-{base}"
+
+
+def _retarget_mesh_to_rig(mesh_obj, old_armature, rig_obj):
+    for mod in mesh_obj.modifiers:
+        if mod.type == 'ARMATURE' and mod.object == old_armature:
+            mod.object = rig_obj
+    world = mesh_obj.matrix_world.copy()
+    mesh_obj.parent = rig_obj
+    mesh_obj.matrix_parent_inverse = rig_obj.matrix_world.inverted()
+    mesh_obj.matrix_world = world
+
+
+def _split_pupil_shape_keys(mesh_obj):
+    if not mesh_obj or not mesh_obj.data.shape_keys:
+        return
+    target_material_name = None
+    for slot in mesh_obj.material_slots:
+        if slot.name and "Eye" in slot.name:
+            target_material_name = slot.name
+            break
+    if not target_material_name:
+        return
+
+    slots = mesh_obj.material_slots
+    polygons = mesh_obj.data.polygons
+    relevant_face_vert_indices = set()
+    connectivity = defaultdict(set)
+    edge_faces = defaultdict(int)
+
+    for poly in polygons:
+        if poly.material_index < len(slots) and slots[poly.material_index].name == target_material_name:
+            verts = poly.vertices
+            for v in verts:
+                relevant_face_vert_indices.add(v)
+            for i in range(len(verts)):
+                for j in range(i + 1, len(verts)):
+                    vi, vj = verts[i], verts[j]
+                    edge = tuple(sorted((vi, vj)))
+                    connectivity[vi].add(vj)
+                    connectivity[vj].add(vi)
+                    edge_faces[edge] += 1
+
+    if not relevant_face_vert_indices:
+        return
+
+    neighbor_depth = 4
+    seed_vertices = {v for v, linked in connectivity.items() if len(linked) > 10}
+    connected_vertices = set()
+    visited = set()
+    for seed in seed_vertices:
+        queue = deque()
+        queue.append((seed, 0))
+        visited.add(seed)
+        connected_vertices.add(seed)
+        while queue:
+            current, depth = queue.popleft()
+            if depth >= neighbor_depth:
+                continue
+            for neighbor in connectivity[current]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    connected_vertices.add(neighbor)
+                    queue.append((neighbor, depth + 1))
+
+    unconnected_vertices = relevant_face_vert_indices - connected_vertices
+    border_vertices = set()
+    for edge, count in edge_faces.items():
+        if count == 1:
+            border_vertices.update(edge)
+    movable_unconnected = unconnected_vertices - border_vertices
+
+    # WuWa offsets (Y is forward/back in WuWa space) mapped into add-on space.
+    offset_connected = _wuwa_to_addon(Vector((0.0, -0.001, 0.0)))
+    offset_unconnected = _wuwa_to_addon(Vector((0.0, 0.001, 0.0)))
+
+    shape_keys = mesh_obj.data.shape_keys
+    keys = shape_keys.key_blocks
+    basis = shape_keys.reference_key
+    source_shape_keys = ["Pupil_R", "Pupil_L", "Pupil_Up", "Pupil_Down"]
+
+    for source_name in source_shape_keys:
+        source_key = keys.get(source_name)
+        if source_key is None:
+            continue
+        if keys.get(source_name + ".L") is not None and keys.get(source_name + ".R") is not None:
+            continue
+        key_l = mesh_obj.shape_key_add(name=source_name + ".L", from_mix=False)
+        key_r = mesh_obj.shape_key_add(name=source_name + ".R", from_mix=False)
+        for i in relevant_face_vert_indices:
+            base_co = basis.data[i].co
+            source_co = source_key.data[i].co
+            delta = source_co - base_co
+            if i in connected_vertices:
+                offset = offset_connected
+            elif i in movable_unconnected:
+                offset = offset_unconnected
+            else:
+                offset = Vector((0.0, 0.0, 0.0))
+            # WuWa +X is character left; add-on left is -Y.
+            if base_co.y <= 0.0:
+                key_l.data[i].co = base_co + delta * 2.0 + offset
+            else:
+                key_r.data[i].co = base_co + delta * 2.0 + offset
+
+
+def _add_eye_shape_driver(shape_key, rig_obj, bone_name, transform_axis, expression):
+    if shape_key is None:
+        return
+    try:
+        shape_key.driver_remove('value')
+    except Exception:
+        pass
+    driver = shape_key.driver_add('value').driver
+    driver.type = 'SCRIPTED'
+    var = driver.variables.new()
+    var.name = 'bone_' + transform_axis[-1].lower()
+    var.type = 'TRANSFORMS'
+    target = var.targets[0]
+    target.id = rig_obj
+    target.bone_target = bone_name
+    target.transform_type = transform_axis
+    target.transform_space = 'LOCAL_SPACE'
+    driver.expression = expression
+
+
+def _setup_eye_shape_drivers(rig_obj, meshes):
+    axis_map = {
+        "Pupil_L": "LOC_X",
+        "Pupil_R": "LOC_X",
+        "Pupil_Up": "LOC_Y",
+        "Pupil_Down": "LOC_Y",
+    }
+    expressions = {
+        "Pupil_L": 'max(min((bone_x * 10), 1), 0) if bone_x > 0 else 0',
+        "Pupil_R": 'max(min((-bone_x * 10), 1), 0) if bone_x < 0 else 0',
+        "Pupil_Up": 'max(min((bone_y * 10), 1), 0) if bone_y > 0 else 0',
+        "Pupil_Down": 'max(min((-bone_y * 10), 1), 0) if bone_y < 0 else 0',
+    }
+    for mesh_obj in meshes:
+        if not mesh_obj or not mesh_obj.data.shape_keys:
+            continue
+        blocks = mesh_obj.data.shape_keys.key_blocks
+        for prefix, axis in axis_map.items():
+            expr = expressions[prefix]
+            _add_eye_shape_driver(blocks.get(prefix), rig_obj, "EyeTracker", axis, expr)
+            for suffix in (".L", ".R"):
+                _add_eye_shape_driver(
+                    blocks.get(prefix + suffix), rig_obj, "Eye" + suffix, axis, expr
+                )
+
+
+def _find_or_create_wgts_collection(context):
+    wgts_collection = None
+    for col in bpy.data.collections:
+        if col.name.startswith("WGTS_RIG-"):
+            wgts_collection = col
+            break
+    if wgts_collection is None:
+        for col in bpy.data.collections:
+            if col.name.startswith("WGTS"):
+                wgts_collection = col
+                break
+    if wgts_collection is None:
+        wgts_collection = bpy.data.collections.new("WGTS_Custom")
+        context.scene.collection.children.link(wgts_collection)
+    return wgts_collection
+
+
+def _link_widget_to_collection(obj, collection):
+    if collection.objects.get(obj.name) is None:
+        collection.objects.link(obj)
+    for col in list(obj.users_collection):
+        if col != collection:
+            col.objects.unlink(obj)
+
+
+def _setup_eye_tracker(rig_obj, meshes):
+    context = bpy.context
+    bpy.ops.object.mode_set(mode='EDIT')
+    eb = rig_obj.data.edit_bones
+    head_eb = eb.get("ORG-head") or eb.get("head")
+    if head_eb:
+        et_head = head_eb.head + _wuwa_to_addon(Vector((0.0, -0.15, 0.03)))
+        eye_tracker = eb.get("EyeTracker") or eb.new("EyeTracker")
+        eye_tracker.head = et_head
+        eye_tracker.tail = et_head + Vector((0.0, 0.0, 0.03))
+        eye_tracker.parent = head_eb
+        eye_tracker.use_connect = False
+        tail_offset = eye_tracker.tail - eye_tracker.head
+        for side, x_off in (("L", 0.03), ("R", -0.03)):
+            eye_bone = eb.get("Eye." + side) or eb.new("Eye." + side)
+            eye_bone.head = et_head + _wuwa_to_addon(Vector((x_off, 0.0, 0.0)))
+            eye_bone.tail = eye_bone.head + tail_offset
+            eye_bone.parent = eye_tracker
+            eye_bone.use_connect = False
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    wgts_collection = _find_or_create_wgts_collection(context)
+    wgts_collection.hide_viewport = True
+    eye_widget_l = create_circle_widget(
+        "WGT-rig_eye.L", radius=0.1, coll=wgts_collection,
+        location=_wuwa_to_addon(Vector((-0.3, 0.0, 0.0))),
+    )
+    eye_widget_r = create_circle_widget(
+        "WGT-rig_eye.R", radius=0.1, coll=wgts_collection,
+        location=_wuwa_to_addon(Vector((0.3, 0.0, 0.0))),
+    )
+    eyes_widget = create_double_capsule_widget(
+        "WGT-rig_eyes", inner_radius=0.14, outer_radius=0.17,
+        spacing=0.6, coll=wgts_collection,
+    )
+    for widget in (eye_widget_l, eye_widget_r, eyes_widget):
+        if widget:
+            _link_widget_to_collection(widget, wgts_collection)
+
+    bpy.ops.object.mode_set(mode='POSE')
+    pbones = rig_obj.pose.bones
+    custom_shapes = {
+        "EyeTracker": "WGT-rig_eyes",
+        "Eye.L": "WGT-rig_eye.L",
+        "Eye.R": "WGT-rig_eye.R",
+    }
+    for bone_name, shape_name in custom_shapes.items():
+        pbone = pbones.get(bone_name)
+        shape_obj = bpy.data.objects.get(shape_name)
+        if pbone and shape_obj:
+            pbone.custom_shape = shape_obj
+            pbone.custom_shape_scale_xyz = (4.0, 4.0, 4.0)
+
+    _setup_eye_shape_drivers(rig_obj, meshes)
+
+
+def _set_collection_visibility(rig_obj, names, visible):
+    cols_all = getattr(rig_obj.data, "collections_all", rig_obj.data.collections)
+    for cname in names:
+        col = cols_all.get(cname)
+        if col:
+            col.is_visible = visible
+
+
+def _create_horizontal_tweak_bone(ebones, source_name, new_name):
+    src = ebones.get(source_name)
+    if not src:
+        return None
+    tweak = ebones.get(new_name)
+    if tweak is None:
+        tweak = ebones.new(new_name)
+    else:
+        tweak.head = src.head.copy()
+        tweak.tail = src.tail.copy()
+        tweak.roll = src.roll
+    tweak.head = src.head.copy()
+    direction = src.tail - src.head
+    direction_w = _addon_to_wuwa(direction)
+    rotated = Matrix.Rotation(-pi / 2.0, 3, 'X') @ direction_w
+    rotated.z = 0.0
+    if rotated.length < 1e-8:
+        rotated = Vector((direction_w.x, direction_w.y, 0.0))
+    if rotated.length < 1e-8:
+        rotated = Vector((1.0, 0.0, 0.0))
+    rotated.normalize()
+    tweak.tail = tweak.head + _wuwa_to_addon(rotated) * 0.05
+    tweak.roll = src.roll
+    tweak.parent = src.parent
+    src.use_connect = False
+    src.parent = tweak
+    return tweak
+
+
 def generate_rigify_rig(armature_obj, context):
     """
     Transforms the character's Biped skeleton into a full Rigify rig (RIG-<Name>)
@@ -389,25 +917,15 @@ def generate_rigify_rig(armature_obj, context):
         raise ValueError(f"Armature is missing required Biped bones: {', '.join(missing)}")
 
     # Ensure rest pose before rig generation so animation pose doesn't warp the rig
-    orig_action = None
     if armature_obj.animation_data and armature_obj.animation_data.action:
-        orig_action = armature_obj.animation_data.action
         armature_obj.animation_data.action = None
     for pb in armature_obj.pose.bones:
         pb.matrix_basis.identity()
     context.view_layer.update()
 
-    # 1. Locate character mesh
+    # 1. Locate character meshes (including SEETHRU mesh if present)
     orig_armature_name = armature_obj.name
-    char_mesh = None
-    for o in context.scene.objects:
-        if o.type == "MESH":
-            for mod in o.modifiers:
-                if mod.type == "ARMATURE" and mod.object and mod.object.name == orig_armature_name:
-                    char_mesh = o
-                    break
-            if char_mesh:
-                break
+    target_meshes = _find_meshes_for_armature(context, armature_obj)
 
     # Apply scale on armature
     context.view_layer.objects.active = armature_obj
@@ -428,7 +946,9 @@ def generate_rigify_rig(armature_obj, context):
         if bone_length < 0.06:
             direction = (spine_bone.tail - spine_bone.head).normalized()
             spine_bone.tail = spine_bone.head + direction * 0.15
-            spine_bone.tail.y = spine_bone.head.y
+            # WuWa sets world Y (forward/back) to the spine head's Y, which is
+            # add-on X after coordinate conversion.
+            spine_bone.tail.x = spine_bone.head.x
             spine_bone.head.z += 0.03
             spine_bone.tail.z += 0.03
 
@@ -551,7 +1071,7 @@ def generate_rigify_rig(armature_obj, context):
                     bpy.ops.armature.rigify_collection_set_ui_row(index=idx, row=row)
                 except Exception:
                     pass
-            except Exception as e:
+            except Exception:
                 pass
 
         try:
@@ -693,7 +1213,8 @@ def generate_rigify_rig(armature_obj, context):
     bpy.ops.object.mode_set(mode='POSE')
     for bone in armature_obj.pose.bones:
         for key in list(bone.keys()):
-            if key.startswith("_"): continue
+            if key.startswith("_"):
+                continue
             val = bone[key]
             if isinstance(val, str) and val in renames:
                 bone[key] = renames[val]
@@ -721,13 +1242,17 @@ def generate_rigify_rig(armature_obj, context):
     # 7. Post-generation configuration
     bpy.ops.object.mode_set(mode='EDIT')
     eb = rig_obj.data.edit_bones
+    neck_edit = eb.get("neck")
+    neck_length = (neck_edit.tail - neck_edit.head).length / 2.0 if neck_edit else 0.0
+    head_edit = eb.get("head")
+    head_length = (head_edit.tail - head_edit.head).length if head_edit else 0.0
 
-    # 1. Enable deform on ORG- bones that are not overridden
+    # Enable deform on ORG- bones that are not overridden
     for b in eb:
         if b.name.startswith("ORG-"):
             b.use_deform = True
 
-    # 2. Re-parent twist & secondary limb helper bones to DEF- bones so Tweak Bones directly deform mesh
+    # Re-parent twist & secondary limb helper bones to DEF- bones so Tweak Bones directly deform mesh
     twist_parent_pairs = [
         # Arms
         (["Bip001LUpArmTwist.L", "Bip001LUpArmTwist1.L", "Bone_Omuscle01_L", "Bone_Other001_L", "Bone_Other002_L", "Bone_Other003_L"], "DEF-upper_arm.L"),
@@ -748,7 +1273,6 @@ def generate_rigify_rig(armature_obj, context):
         (["Bip001_R_Knee_F", "Bip001_R_Knee_B", "Bip001_R_Calf"], "DEF-shin.R"),
         (["Bip001_R_CalfTwist"], "DEF-shin.R.001"),
     ]
-
     for b_names, target_def in twist_parent_pairs:
         target_eb = eb.get(target_def)
         if not target_eb:
@@ -759,60 +1283,56 @@ def generate_rigify_rig(armature_obj, context):
                 b.parent = target_eb
                 b.use_deform = True
                 b.inherit_scale = 'FULL'
-
     bpy.ops.object.mode_set(mode='OBJECT')
 
-    # Re-target all meshes parented to old armature
-    for o in context.scene.objects:
-        if o.type == "MESH":
-            for mod in o.modifiers:
-                if mod.type == "ARMATURE" and (mod.object == armature_obj or (mod.object and mod.object.name == orig_armature_name)):
-                    mod.object = rig_obj
-            # Rename vertex groups to DEF- if matching DEF bone, otherwise ORG-
-            for vg in list(o.vertex_groups):
-                base = vg.name
-                if base.startswith("ORG-"):
-                    base = base[4:]
-                elif base.startswith("DEF-"):
-                    base = base[4:]
+    # Custom shape placement for neck/head controls
+    bpy.ops.object.mode_set(mode='POSE')
+    pbones = rig_obj.pose.bones
+    pb_neck = pbones.get("neck")
+    if pb_neck:
+        trans = pb_neck.custom_shape_translation.copy()
+        trans.y = neck_length
+        pb_neck.custom_shape_translation = trans
+        pb_neck.custom_shape_scale_xyz = (1.5, 1.5, 1.5)
+    pb_head = pbones.get("head")
+    if pb_head:
+        trans = pb_head.custom_shape_translation.copy()
+        trans.y = head_length * 1.2
+        pb_head.custom_shape_translation = trans
+        pb_head.custom_shape_scale_xyz = (2.0, 2.0, 2.0)
 
-                if f"DEF-{base}" in rig_obj.data.bones:
-                    vg.name = f"DEF-{base}"
-                elif f"ORG-{base}" in rig_obj.data.bones:
-                    vg.name = f"ORG-{base}"
-
-    # Setup IK pole properties & parents
+    # IK Stretch / pole properties
     for side in [".L", ".R"]:
         b_name = "upper_arm_parent" + side
-        if b_name in rig_obj.pose.bones:
-            rig_obj.pose.bones[b_name]["IK_Stretch"] = 0.000
-            rig_obj.pose.bones[b_name]["IK_parent"] = 4
-            rig_obj.pose.bones[b_name]["pole_parent"] = 2
-            rig_obj.pose.bones[b_name]["pole_vector"] = True
-
-    for b_name in ["thigh_parent.L", "thigh_parent.R"]:
-        if b_name in rig_obj.pose.bones:
-            rig_obj.pose.bones[b_name]["IK_Stretch"] = 0.000
-            rig_obj.pose.bones[b_name]["pole_vector"] = True
-
-    # Move IK pole bones to IK collections
-    bpy.ops.object.mode_set(mode='POSE')
-    pole_col_map = {
-        "upper_arm_ik_target.L": 4, "upper_arm_ik_target.R": 5,
-        "thigh_ik_target.L": 10, "thigh_ik_target.R": 11,
-    }
-    for pole_name, col_idx in pole_col_map.items():
-        pb = rig_obj.pose.bones.get(pole_name)
+        pb = pbones.get(b_name)
         if pb:
-            bpy.ops.pose.select_all(action='DESELECT')
-            select_bone(pb, True)
-            try:
-                bpy.ops.armature.move_to_collection(collection_index=col_idx)
-            except Exception:
-                pass
+            pb["IK_Stretch"] = 0.000
+            pb["IK_parent"] = 4
+            pb["pole_parent"] = 2
+            pb["pole_vector"] = True
+    for b_name in ["thigh_parent.L", "thigh_parent.R"]:
+        pb = pbones.get(b_name)
+        if pb:
+            pb["IK_Stretch"] = 0.000
+            pb["pole_vector"] = True
+
+    # Mesh updates: ORG- prefix, WuWa weight transfer, modifier/parent retarget
     bpy.ops.object.mode_set(mode='OBJECT')
+    for mesh_obj in target_meshes:
+        _prefix_vertex_groups(mesh_obj)
+        _transfer_weights_to_deform(mesh_obj, rig_obj)
+        _resolve_vertex_groups_to_bones(mesh_obj, rig_obj)
+        _retarget_mesh_to_rig(mesh_obj, armature_obj, rig_obj)
+
+    # Secondary pupil/eyelid shape keys split by Eye material and connectivity
+    for mesh_obj in target_meshes:
+        _split_pupil_shape_keys(mesh_obj)
+
+    # Eye tracker bones, widgets and pupil drivers
+    _setup_eye_tracker(rig_obj, target_meshes)
 
     # 8. Post-generation Rigify collection assignment & bone grouping
+    bpy.ops.object.mode_set(mode='POSE')
     bones_to_move = {
         0: ["torso", "chest", "shoulder.L", "shoulder.R", "hips", "neck", "head"],
         1: ["Spine_fk", "Spine1_fk", "Spine2_fk", "tweak_Spine1",
@@ -844,12 +1364,7 @@ def generate_rigify_rig(armature_obj, context):
     }
 
     for col_idx, b_names in bones_to_move.items():
-        if col_idx < len(rig_obj.data.collections):
-            target_col = rig_obj.data.collections[col_idx]
-            for b_name in b_names:
-                b = rig_obj.data.bones.get(b_name)
-                if b:
-                    target_col.assign(b)
+        move_pose_bones_to_collection(rig_obj, b_names, col_idx)
 
     theme_for_groups = {
         0: 'THEME09', 1: 'THEME04', 2: 'THEME14', 3: 'THEME03', 4: 'THEME01', 5: 'THEME01',
@@ -864,7 +1379,7 @@ def generate_rigify_rig(armature_obj, context):
                 if pb and hasattr(pb, "color"):
                     pb.color.palette = theme
 
-    # Scale root control widget so it cleanly frames the character's feet/stance (~1.14m diameter)
+    # Scale root control widget so it cleanly frames the character's feet/stance
     pb_root = rig_obj.pose.bones.get("root")
     if pb_root:
         if hasattr(pb_root, "use_custom_shape_bone_size"):
@@ -872,85 +1387,200 @@ def generate_rigify_rig(armature_obj, context):
         if hasattr(pb_root, "custom_shape_scale_xyz"):
             pb_root.custom_shape_scale_xyz = Vector((0.15, 0.15, 0.15))
 
-    # Position and scale head control widget so it snugly encircles the cranium / forehead
-    pb_head = rig_obj.pose.bones.get("head")
-    if pb_head:
-        b_head = rig_obj.data.bones.get("head")
-        head_len = b_head.length if b_head else 1.0
-        if hasattr(pb_head, "custom_shape_scale_xyz"):
-            pb_head.custom_shape_scale_xyz = Vector((0.75, 0.75, 0.75))
-        if hasattr(pb_head, "use_custom_shape_bone_size"):
-            pb_head.use_custom_shape_bone_size = False
-        if hasattr(pb_head, "custom_shape_translation"):
-            pb_head.custom_shape_translation = Vector((0.0, head_len * 0.25, 0.0))
+    # Hair bones handled separately with chain length logic
+    hair_bones = [pb for pb in rig_obj.pose.bones if "Hair" in pb.name]
+    hair1_names = []
+    hair2_names = []
+    for pb in hair_bones:
+        unlock_bone_transforms(pb)
+        arm_bone = rig_obj.data.bones.get(pb.name)
+        if arm_bone and get_hair_chain_length(arm_bone) >= 4:
+            hair2_names.append(pb.name)
+        else:
+            hair1_names.append(pb.name)
+    if hair1_names:
+        move_pose_bones_to_collection(rig_obj, hair1_names, 16)
+    if hair2_names:
+        move_pose_bones_to_collection(rig_obj, hair2_names, 17)
 
     # Secondary collections: Hair, Cloth, Skirt, Breast, Others
     keywords_and_collections = [
-        ("Earrings", 16), ("Piao", 18), ("Skirt", 19), ("Trousers", 19),
-        ("Tail", 20), ("Chest", 20),
-        ("Other", 22), ("Weapon", 22), ("Prop", 22), ("Chibang", 22),
-        ("neck.001", 22), ("head.001", 22),
+        ("Earrings", 16),
+        ("Piao", 18),
+        ("Skirt", 19), ("Trousers", 19),
+        ("Tail", 20), ("Other", 22), ("Weapon", 22), ("Prop", 22), ("Chibang", 22),
+        ("EyeTracker", 0), ("neck.001", 22), ("head.001", 22), ("Chest", 20),
+        ("Eye.L", 0), ("Eye.R", 0),
+        ("Bone_Chest001", 20), ("Bone_Chest002", 20), ("Bone_Chest003", 20),
+        ("L_ChestBone01", 20), ("L_ChestBone02", 20),
+        ("R_ChestBone01", 20), ("R_ChestBone02", 20),
+        ("Bip001Neck.001", 22), ("Bip001Head.001", 22),
     ]
     for kw, c_idx in keywords_and_collections:
-        if c_idx < len(rig_obj.data.collections):
-            target_col = rig_obj.data.collections[c_idx]
-            for b in rig_obj.data.bones:
-                if kw in b.name:
-                    target_col.assign(b)
+        move_bones_by_keyword(rig_obj, kw, c_idx, unlock=True)
 
-    # Hair chains sorting by length: <=3 -> Hair 1 (16), >=4 -> Hair 2 (17)
-    for b in rig_obj.data.bones:
-        if "Hair" in b.name:
-            root = b
-            while root.parent and "Hair" in root.parent.name:
-                root = root.parent
-            length = 1
-            curr = root
-            while curr.children:
-                h_children = [c for c in curr.children if "Hair" in c.name]
-                if not h_children: break
-                curr = h_children[0]
-                length += 1
-            h_idx = 17 if length >= 4 else 16
-            if h_idx < len(rig_obj.data.collections):
-                rig_obj.data.collections[h_idx].assign(b)
-
-    # Move skirt bones parented to waist bones
+    # Skirt separation: Piao bones parented to waist bones go into Skirt
     waist_bones = ["Bip001Pelvis", "Bip001Spine", "Bip001Spine1", "Bip001Spine2", "Pelvis", "Spine"]
-    if 19 < len(rig_obj.data.collections):
-        skirt_col = rig_obj.data.collections[19]
-        for b in rig_obj.data.bones:
-            if "Piao" in b.name and b.parent:
-                if any(w in b.parent.name for w in waist_bones):
-                    skirt_col.assign(b)
+    piao_skirt_names = []
+    for pb in rig_obj.pose.bones:
+        if "Piao" in pb.name and pb.parent:
+            if any(waist_kw in pb.parent.name for waist_kw in waist_bones):
+                piao_skirt_names.append(pb.name)
+                unlock_bone_transforms(pb)
+    if piao_skirt_names:
+        move_pose_bones_to_collection(rig_obj, piao_skirt_names, 19)
 
-    # Hide tweak & secondary collections by default for a clean viewport
-    collections_to_hide = [
-        "Torso (Tweak)", "Fingers (Details)", "Arm.L (FK)", "Arm.R (FK)", "Arm.L (Tweak)", "Arm.R (Tweak)",
-        "Leg.L (FK)", "Leg.R (FK)", "Leg.L (Tweak)", "Leg.R (Tweak)",
-        "Hair 1", "Hair 2", "Cloth", "Skirt", "Breast / Tail", "Others", "ORG", "MCH", "DEF"
-    ]
-    cols_all = getattr(rig_obj.data, "collections_all", rig_obj.data.collections)
-    for cname in collections_to_hide:
-        c = cols_all.get(cname)
-        if c:
-            c.is_visible = False
+    # IK pole targets moved into IK collections
+    pole_collection_map = {
+        "upper_arm_ik_target.L": 4,
+        "upper_arm_ik_target.R": 5,
+        "thigh_ik_target.L": 10,
+        "thigh_ik_target.R": 11,
+        "VIS_upper_arm_ik_pole.L": 4,
+        "VIS_upper_arm_ik_pole.R": 5,
+        "VIS_thigh_ik_pole.L": 10,
+        "VIS_thigh_ik_pole.R": 11,
+    }
+    for pole_name, col_idx in pole_collection_map.items():
+        move_pose_bones_to_collection(rig_obj, [pole_name], col_idx)
 
-    # Ensure main animation collections are visible
-    for cname in ["Torso", "Fingers", "Arm.L (IK)", "Arm.R (IK)", "Leg.L (IK)", "Leg.R (IK)", "Root"]:
-        c = cols_all.get(cname)
-        if c:
-            c.is_visible = True
+    # Theme assignments for eye controls
+    for b_name, theme in {"EyeTracker": "THEME01", "Eye.L": "THEME09", "Eye.R": "THEME09"}.items():
+        pb = rig_obj.pose.bones.get(b_name)
+        if pb and hasattr(pb, "color"):
+            pb.color.palette = theme
 
-    # Viewport display
+    # Create FK toe bones (toe_fk.L/R) from ORG-toe_ik bones
+    bpy.ops.object.mode_set(mode='EDIT')
+    eb = rig_obj.data.edit_bones
+    for side in [".L", ".R"]:
+        org_toe = eb.get(f"ORG-toe_ik{side}")
+        foot_fk = eb.get(f"foot_fk{side}")
+        if org_toe and foot_fk:
+            new_bone = eb.get(f"toe_fk{side}") or eb.new(f"toe_fk{side}")
+            new_bone.head = org_toe.head.copy()
+            new_bone.tail = org_toe.tail.copy()
+            new_bone.roll = org_toe.roll
+            new_bone.parent = foot_fk
+            new_bone.use_connect = True
+    bpy.ops.object.mode_set(mode='POSE')
+
+    foot_fk_l = rig_obj.pose.bones.get("foot_fk.L")
+    for side in [".L", ".R"]:
+        toe_fk = rig_obj.pose.bones.get(f"toe_fk{side}")
+        if toe_fk and foot_fk_l:
+            toe_fk.custom_shape = foot_fk_l.custom_shape
+            if hasattr(toe_fk, "color"):
+                toe_fk.color.palette = 'THEME03'
+    move_pose_bones_to_collection(rig_obj, ["toe_fk.L"], 12)
+    move_pose_bones_to_collection(rig_obj, ["toe_fk.R"], 13)
+
+    # Neck / head tweak controls
+    bpy.ops.object.mode_set(mode='EDIT')
+    eb = rig_obj.data.edit_bones
+    neck_src = "ORG-Bip001Neck" if "ORG-Bip001Neck" in eb else ("ORG-neck" if "ORG-neck" in eb else None)
+    head_src = "ORG-Bip001Head" if "ORG-Bip001Head" in eb else ("ORG-head" if "ORG-head" in eb else None)
+    if neck_src:
+        if neck_src != "Bip001Neck":
+            eb[neck_src].name = "Bip001Neck"
+        _create_horizontal_tweak_bone(eb, "Bip001Neck", "Bip001Neck._fk")
+    if head_src:
+        if head_src != "Bip001Head":
+            eb[head_src].name = "Bip001Head"
+        _create_horizontal_tweak_bone(eb, "Bip001Head", "Bip001Head._fk")
+    bpy.ops.object.mode_set(mode='POSE')
+
+    spine2_fk = rig_obj.pose.bones.get("Spine2_fk")
+    for src_name, tweak_name in (("Bip001Neck", "Bip001Neck._fk"), ("Bip001Head", "Bip001Head._fk")):
+        tweak_pb = rig_obj.pose.bones.get(tweak_name)
+        if tweak_pb:
+            if spine2_fk and spine2_fk.custom_shape:
+                tweak_pb.custom_shape = spine2_fk.custom_shape
+            src_pb = rig_obj.pose.bones.get(src_name)
+            if src_pb:
+                tweak_pb.custom_shape_transform = src_pb
+    move_pose_bones_to_collection(rig_obj, ["Bip001Neck", "Bip001Head"], 0)
+    move_pose_bones_to_collection(rig_obj, ["Bip001Neck._fk", "Bip001Head._fk"], 1)
+
+    # Toe FK/IK switching (IK_FK = 0 -> IK toe, 1 -> FK toe)
+    for side in [".L", ".R"]:
+        toe_fk_bone = rig_obj.pose.bones.get(f"toe_fk{side}")
+        org_toe = rig_obj.pose.bones.get(f"ORG-toe_ik{side}")
+        toe_ik_bone = rig_obj.pose.bones.get(f"toe_ik{side}")
+        thigh_parent = rig_obj.pose.bones.get(f"thigh_parent{side}")
+        if not (toe_fk_bone and org_toe and thigh_parent and toe_ik_bone):
+            continue
+        for con in org_toe.constraints:
+            if con.type == 'COPY_TRANSFORMS' and con.subtarget == f"toe_ik{side}":
+                try:
+                    con.driver_remove('influence')
+                except Exception:
+                    pass
+                ik_driver = con.driver_add('influence').driver
+                ik_driver.type = 'SCRIPTED'
+                ik_var = ik_driver.variables.new()
+                ik_var.name = 'ik_fk'
+                ik_var.type = 'SINGLE_PROP'
+                ik_var.targets[0].id = rig_obj
+                ik_var.targets[0].data_path = f'pose.bones["thigh_parent{side}"]["IK_FK"]'
+                ik_driver.expression = '1 - ik_fk'
+                break
+        fk_constraint = org_toe.constraints.get('Copy Rotation FK')
+        if fk_constraint is None:
+            fk_constraint = org_toe.constraints.new('COPY_ROTATION')
+        fk_constraint.name = 'Copy Rotation FK'
+        fk_constraint.target = rig_obj
+        fk_constraint.subtarget = f'toe_fk{side}'
+        fk_constraint.target_space = 'LOCAL'
+        fk_constraint.owner_space = 'LOCAL'
+        try:
+            fk_constraint.driver_remove('influence')
+        except Exception:
+            pass
+        driver = fk_constraint.driver_add('influence').driver
+        driver.type = 'SCRIPTED'
+        var = driver.variables.new()
+        var.name = 'ik_fk'
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id = rig_obj
+        var.targets[0].data_path = f'pose.bones["thigh_parent{side}"]["IK_FK"]'
+        driver.expression = 'ik_fk'
+
+    # Bone length clamp
+    bpy.ops.object.mode_set(mode='EDIT')
+    for bone in rig_obj.data.edit_bones:
+        if (bone.head - bone.tail).length > 1.0:
+            bone.tail = bone.head + (bone.tail - bone.head).normalized() * 0.5
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    rig_obj.data.display_type = 'STICK'
     rig_obj.show_in_front = True
 
-    # Hide original raw skeleton
-    armature_obj.hide_viewport = True
-    armature_obj.hide_render = True
+    # Visibility
+    _set_collection_visibility(rig_obj, ["ORG"], False)
+    _set_collection_visibility(
+        rig_obj,
+        [
+            "Torso (Tweak)", "Fingers (Details)", "Arm.L (FK)", "Arm.R (FK)",
+            "Arm.L (Tweak)", "Arm.R (Tweak)", "Leg.L (FK)", "Leg.R (FK)",
+            "Leg.L (Tweak)", "Leg.R (Tweak)", "Hair 1", "Hair 2", "Cloth",
+            "Skirt", "Breast / Tail", "Others", "ORG", "MCH", "DEF",
+        ],
+        False,
+    )
+    _set_collection_visibility(
+        rig_obj,
+        ["Torso", "Fingers", "Arm.L (IK)", "Arm.R (IK)", "Leg.L (IK)", "Leg.R (IK)", "Root"],
+        True,
+    )
 
-    if orig_action and armature_obj.animation_data:
-        armature_obj.animation_data.action = orig_action
+    # Delete original raw skeleton, like the WuWa workflow
+    orig_arm = bpy.data.objects.get(orig_armature_name)
+    if orig_arm:
+        try:
+            bpy.data.objects.remove(orig_arm, do_unlink=True)
+        except Exception as e:
+            print(f"[UEViewer] Could not remove original armature '{orig_armature_name}': {e}")
 
     return rig_obj
 
