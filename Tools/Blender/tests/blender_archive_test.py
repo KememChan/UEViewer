@@ -34,9 +34,17 @@ def main():
         assert hasattr(bpy.ops.import_scene, "ueviewer_archive")
 
         body = tue.attrset([("LODS", tue.i32(1) + tue.make_lod("LOD0", True))])
-        model = tue.make_uemodel(
-            name="R2T1AnnaMd10011", path="/Game/WuWa/R2T1AnnaMd10011",
-            body=body)
+        # ZSTD-compressed body, like the real Anna pack: Blender's
+        # bundled zstandard module must decompress it during import.
+        comp = tue.zstd_compress(body)
+        assert comp is not None, "no zstd compressor in Blender Python"
+        model = (
+            b"UEFORMAT" + tue.pstr("UEMODEL") + tue.u8(10)
+            + tue.pstr("R2T1AnnaMd10011")
+            + tue.pstr("/Game/WuWa/R2T1AnnaMd10011")
+            + tue.u8(1) + tue.pstr("ZSTD")
+            + tue.i32(len(body)) + tue.i32(len(comp)) + comp
+        )
         with tempfile.TemporaryDirectory() as td:
             archive = Path(td) / "Anna.zip"
             with zipfile.ZipFile(archive, "w") as zf:

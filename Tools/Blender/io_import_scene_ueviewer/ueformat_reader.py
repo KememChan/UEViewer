@@ -464,6 +464,79 @@ def _parse_body_v9(data):
     return lods, skeleton
 
 
+
+def _decompress_zstd(compressed_data, uncompressed_size):
+    """Decompress a ZSTD body, bounded to the declared size.
+
+    Blender ships the ``zstandard`` module, which is the primary route
+    inside the add-on. Python 3.14+ ``compression.zstd`` and a system
+    libzstd (via ctypes) are fallbacks for running the reader outside
+    Blender.
+    """
+    limit = uncompressed_size + 1
+    try:
+        import io
+
+        import zstandard
+    except ImportError:
+        zstandard = None
+    if zstandard is not None:
+        try:
+            reader = zstandard.ZstdDecompressor().stream_reader(
+                io.BytesIO(compressed_data))
+            body = reader.read(limit)
+            extra = reader.read(1) if len(body) == limit else b""
+        except Exception as error:
+            raise UEModelFormatError("invalid ZSTD body: %s" % error)
+        if extra or len(body) > uncompressed_size:
+            raise UEModelFormatError("ZSTD body exceeds declared size")
+        return body
+    try:
+        from compression import zstd as _stdlib_zstd
+    except ImportError:
+        _stdlib_zstd = None
+    if _stdlib_zstd is not None:
+        try:
+            body = _stdlib_zstd.decompress(compressed_data)
+        except Exception as error:
+            raise UEModelFormatError("invalid ZSTD body: %s" % error)
+        if len(body) > uncompressed_size:
+            raise UEModelFormatError("ZSTD body exceeds declared size")
+        return body
+    try:
+        import ctypes
+        import ctypes.util
+
+        lib_name = ctypes.util.find_library("zstd")
+        lib = ctypes.CDLL(lib_name) if lib_name else None
+    except Exception:
+        lib = None
+    if lib is not None:
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_decompress.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+        lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+        dst = ctypes.create_string_buffer(limit)
+        src_buf = ctypes.create_string_buffer(
+            compressed_data, len(compressed_data))
+        result = lib.ZSTD_decompress(
+            dst, limit, src_buf, len(compressed_data))
+        if lib.ZSTD_isError(result):
+            message = lib.ZSTD_getErrorName(result)
+            raise UEModelFormatError(
+                "invalid ZSTD body: %s"
+                % (message.decode("utf-8", "replace") if message else result))
+        if result > uncompressed_size:
+            raise UEModelFormatError("ZSTD body exceeds declared size")
+        return dst.raw[:result]
+    raise UEModelFormatError(
+        "ZSTD-compressed .uemodel needs the zstandard module "
+        "(bundled with Blender 4.2+) or a system libzstd")
+
 def parse_uemodel_bytes(data):
     """Parse raw UEFormat v9/v10 .uemodel bytes into a structured dictionary."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -492,7 +565,7 @@ def parse_uemodel_bytes(data):
 
     if compressed:
         method = reader.string("compression method")
-        if method.upper() != "GZIP":
+        if method.upper() not in ("GZIP", "ZSTD"):
             raise UEModelFormatError("unsupported compression method %r" % (method,))
         uncompressed_size = reader.i32("uncompressed size")
         compressed_size = reader.i32("compressed size")
@@ -508,6 +581,14 @@ def parse_uemodel_bytes(data):
         compressed_data = reader.read(compressed_size, "compressed body")
         if reader.remaining() != 0:
             raise UEModelFormatError("trailing data after compressed body")
+        if method.upper() == "ZSTD":
+            body = _decompress_zstd(compressed_data, uncompressed_size)
+            if len(body) != uncompressed_size:
+                raise UEModelFormatError(
+                    "ZSTD body size %d does not match declared size %d"
+                    % (len(body), uncompressed_size)
+                )
+            return _finish_parse(version, name, path, compressed, body)
         # Bounded decompression: never expand beyond the declared size (and with
         # one extra byte to detect oversized/concatenated streams before OOM).
         try:
@@ -536,7 +617,10 @@ def parse_uemodel_bytes(data):
             )
     else:
         body = reader.read(reader.remaining(), "body")
+    return _finish_parse(version, name, path, compressed, body)
 
+
+def _finish_parse(version, name, path, compressed, body):
     if version == 10:
         body_reader = _Reader(body)
         attrs = _parse_attrset(body_reader, "root")
