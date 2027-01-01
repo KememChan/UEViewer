@@ -32,6 +32,21 @@ def main():
         assert handler.bl_import_operator == "import_scene.ueviewer_archive"
         assert handler.bl_file_extensions == ".zip;.7z;.rar"
         assert hasattr(bpy.ops.import_scene, "ueviewer_archive")
+        # Drop poll must accept the viewport via space_data even when
+        # context.area is None, or Blender treats .zip drops as
+        # extension installs and fails manifest validation.
+        class _Space:
+            type = "VIEW_3D"
+        class _DropContext:
+            space_data = _Space()
+            area = None
+        assert handler.poll_drop(_DropContext()) is True
+        class _OtherSpace:
+            type = "IMAGE_EDITOR"
+        class _OtherContext:
+            space_data = _OtherSpace()
+            area = None
+        assert handler.poll_drop(_OtherContext()) is False
 
         body = tue.attrset([("LODS", tue.i32(1) + tue.make_lod("LOD0", True))])
         # ZSTD-compressed body, like the real Anna pack: Blender's

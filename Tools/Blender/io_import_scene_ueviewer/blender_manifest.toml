@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "io_import_scene_ueviewer"
 version = "1.4.0"
 name = "UEViewer / UModel Importer & Material Setup"
-tagline = "ActorX PSK/PSKX and UEFormat .uemodel importer with Silver Palace game materials"
+tagline = "PSK/PSKX and UEFormat .uemodel importer with materials"
 maintainer = "Gildor / UEViewer Team"
 type = "add-on"
 

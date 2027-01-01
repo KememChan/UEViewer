@@ -1651,7 +1651,15 @@ class UEVIEWER_FH_archive(bpy.types.FileHandler):
 
     @classmethod
     def poll_drop(cls, context):
-        return context.area is not None and context.area.type == "VIEW_3D"
+        # During a drop, context.space_data is set but context.area may
+        # be None; checking area made Blender fall back to its built-in
+        # extension installer for .zip files ("Archive has no
+        # manifest") instead of this handler.
+        space = getattr(context, "space_data", None)
+        if space is not None:
+            return space.type == "VIEW_3D"
+        area = getattr(context, "area", None)
+        return area is not None and area.type == "VIEW_3D"
 
 
 class UEVIEWER_OT_import_psa(bpy.types.Operator, ImportHelper):
