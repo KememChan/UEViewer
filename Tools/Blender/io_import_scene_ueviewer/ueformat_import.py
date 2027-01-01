@@ -78,6 +78,19 @@ def _apply_wuwa_import_layout(context, mesh_obj, arm_obj, base_name):
     if not prefix:
         return
     character = extract_character_name(base_name)
+    # Material setup runs before this rename and may already have
+    # created an outline shell recorded against the original model
+    # name; retarget it or the outline toggle can no longer find it.
+    outline_shells = []
+    try:
+        for candidate in list(bpy.data.objects):
+            if candidate is mesh_obj or candidate is arm_obj:
+                continue
+            if candidate.get("ueviewer_wuwa_outline") and \
+                    candidate.get("ueviewer_wuwa_outline_source") == base_name:
+                outline_shells.append(candidate)
+    except Exception:
+        outline_shells = []
     try:
         if mesh_obj is not None:
             mesh_obj.name = character
@@ -96,7 +109,13 @@ def _apply_wuwa_import_layout(context, mesh_obj, arm_obj, base_name):
             collection = bpy.data.collections.new(character)
             context.scene.collection.children.link(collection)
             collection.color_tag = "COLOR_01"
-        for obj in (mesh_obj, arm_obj):
+        for shell in outline_shells:
+            try:
+                shell["ueviewer_wuwa_outline_source"] = character
+                shell.name = character + "_WUWA_Outline"
+            except Exception:
+                pass
+        for obj in (mesh_obj, arm_obj, *outline_shells):
             if obj is None:
                 continue
             if obj.name not in collection.objects:

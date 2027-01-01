@@ -1776,7 +1776,8 @@ def remove_wuwa_outline_shells_for_source(source):
     for candidate in candidates:
         if candidate is source:
             continue
-        if not _is_wuwa_outline_shell(candidate, source_name):
+        if not _is_wuwa_outline_shell(candidate, source_name) and \
+                getattr(candidate, "name", None) != source_name + _WUWA_OUTLINE_SUFFIX:
             continue
         try:
             try:
@@ -1789,11 +1790,17 @@ def remove_wuwa_outline_shells_for_source(source):
     return removed
 
 
-def update_wuwa_outline_shell(obj, options):
-    """Create/refresh or remove the outline shell according to options."""
-    if obj is None or getattr(obj, "type", None) != "MESH":
-        return None
-    has_character_family = False
+def _is_any_wuwa_outline_shell(candidate):
+    try:
+        return (
+            getattr(candidate, "type", None) == "MESH"
+            and bool(candidate.get(_WUWA_OUTLINE_PROP))
+        )
+    except Exception:
+        return False
+
+
+def _has_wuwa_character_family(obj):
     try:
         for slot in obj.material_slots:
             mat = getattr(slot, "material", None)
@@ -1804,24 +1811,50 @@ def update_wuwa_outline_shell(obj, options):
             except Exception:
                 family = None
             if family in ("body", "hair", "face"):
-                has_character_family = True
-                break
+                return True
+            if not family:
+                # Materials set up before the family property existed:
+                # fall back to the material name.
+                name = (getattr(mat, "name", "") or "").lower()
+                if any(k in name for k in ("body", "hair", "bangs", "face")):
+                    return True
     except Exception:
+        return False
+    return False
+
+
+def update_wuwa_outline_shell(obj, options):
+    """Create/refresh or remove the outline shell according to options.
+
+    The off path removes shells unconditionally: gating removal on the
+    material family (or on the source name still matching the shell's
+    recorded source after a rename) left orphan shells behind and made
+    the toggle appear to do nothing.
+    """
+    if obj is None or getattr(obj, "type", None) != "MESH":
         return None
-    if not has_character_family:
-        return None
-    if bool(getattr(options, "enable_wuwa_outline", True)):
+    enabled = bool(getattr(options, "enable_wuwa_outline", True))
+    if _is_any_wuwa_outline_shell(obj):
+        if enabled:
+            return obj
         objects = getattr(getattr(bpy, "data", None), "objects", None)
         if objects is not None:
-            source_name = getattr(obj, "name", None)
-            if source_name:
-                outline_name = source_name + _WUWA_OUTLINE_SUFFIX
-                existing = _find_wuwa_outline_shell(objects, source_name, outline_name)
-                if existing is not None:
-                    return existing
-        return ensure_wuwa_outline_shell(obj, options)
-    remove_wuwa_outline_shells_for_source(obj)
-    return None
+            try:
+                objects.remove(obj, do_unlink=True)
+            except TypeError:
+                try:
+                    objects.remove(obj)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        return None
+    if not enabled:
+        remove_wuwa_outline_shells_for_source(obj)
+        return None
+    if not _has_wuwa_character_family(obj):
+        return None
+    return ensure_wuwa_outline_shell(obj, options)
 
 
 def ensure_wuwa_outline_shell(obj, options):
