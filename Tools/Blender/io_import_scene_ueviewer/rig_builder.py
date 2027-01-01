@@ -78,6 +78,53 @@ def ensure_rigify_enabled():
     return bool(active)
 
 
+# WuWa model naming, matching Blender-WuWa-Character-Setup: imported
+# objects are renamed to the character name (armature gets a _Skeleton
+# suffix) and the generated rig is RIG-<Character>.
+_MODEL_PREFIXES = ("R2T1", "NHT1", "NH_", "MB1", "ML1", "NA0", "NM0")
+
+
+def get_model_prefix(name):
+    """Return the WuWa model prefix of an asset/object name, or None."""
+    if not name:
+        return None
+    base = name[:-9] if name.endswith("_Skeleton") else name
+    for prefix in _MODEL_PREFIXES:
+        if base.startswith(prefix):
+            return prefix
+    return None
+
+
+def extract_character_name(name):
+    """R2T1ChangLiMd10011_LOD0 -> Changli; Changli_Skeleton -> Changli.
+
+    Names that do not match a WuWa model pattern are returned unchanged
+    (minus a trailing _Skeleton/_Armature suffix).
+    """
+    import re
+
+    if not name:
+        return name
+    base = name
+    for suffix in ("_Skeleton", "_Armature"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    patterns = (
+        r"R2T1(.+?)Md\d+(?:_LOD\d+)?$",
+        r"MB1(.+?)Md\d+(?:_\w+)?(?:_LOD\d+)?$",
+        r"ML1(.+?)Md\d+(?:_\w+)?(?:_LOD\d+)?$",
+        r"((?:NA0|NM0).+?)_LOD\d+",
+        r"NHT1(.+?)_LOD\d+",
+        r"NH_(.+?)_LOD\d+",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, base)
+        if match:
+            return match.group(1).title()
+    return base
+
+
 def is_biped_armature(armature):
     """Check if the armature has all required Biped bones for Rigify setup."""
     if not armature or armature.type != "ARMATURE":
@@ -150,73 +197,14 @@ MOVE_AMOUNT = 0.0001
 
 
 def align_finger_bones(armature):
-    """
-    Connects finger bone chains (head to child head) and aligns rolls
-    to the hand palm plane so Rigify circle widgets wrap cleanly around
-    finger segments and curl on local X.
+    """Nudge finger bone tails until adjacent local X axes differ.
+
+    This is the reference WuWa workflow's only finger adjustment: while
+    any finger pair is nearly collinear (local X angle below the
+    threshold), move outward tails along +X and inward tails along -X
+    by a tiny amount so Rigify generation does not fail.
     """
     ebones = armature.data.edit_bones
-
-    # 1. Connect finger bone heads and tails along each finger chain
-    for prefix in ["Bip001LFinger", "Bip001RFinger"]:
-        for f in ["0", "1", "2", "3", "4"]:
-            f0 = ebones.get(prefix + f)
-            f1 = ebones.get(prefix + f + "1")
-            f2 = ebones.get(prefix + f + "2")
-            f3 = ebones.get(prefix + f + "3")
-            chain = [b for b in [f0, f1, f2, f3] if b is not None]
-            for i in range(len(chain) - 1):
-                chain[i].tail = chain[i + 1].head.copy()
-            if len(chain) >= 2:
-                last = chain[-1]
-                prev = chain[-2]
-                last_dir = (prev.tail - prev.head).normalized()
-                last.tail = last.head + last_dir * (prev.tail - prev.head).length * 0.8
-
-    # 2. Resize hand bone to palm length and compute palm normal to align rolls
-    for side in ["L", "R"]:
-        hand_b = ebones.get(f"Bip001{side}Hand")
-        index_b = (ebones.get(f"Bip001{side}Finger1") or ebones.get(f"Bip001{side}Finger11"))
-        middle_b = (ebones.get(f"Bip001{side}Finger2") or ebones.get(f"Bip001{side}Finger21"))
-        pinky_b = (ebones.get(f"Bip001{side}Finger4") or ebones.get(f"Bip001{side}Finger41"))
-
-        # Resize hand bone so it spans the entire palm from wrist to knuckles
-        if hand_b and middle_b:
-            hand_b.tail = middle_b.head.copy()
-        elif hand_b and index_b:
-            hand_b.tail = index_b.head.copy()
-
-        palm_norm = Vector((0.0, 0.0, 1.0))
-        if hand_b and index_b and pinky_b:
-            knuckle_across = (pinky_b.head - index_b.head).normalized()
-            hand_along = (hand_b.tail - hand_b.head).normalized()
-            calc_norm = hand_along.cross(knuckle_across).normalized()
-            if calc_norm.length > 0.1:
-                palm_norm = calc_norm
-
-        if hand_b and palm_norm.length > 0.1:
-            h_dir = (hand_b.tail - hand_b.head).normalized()
-            target_x = h_dir.cross(palm_norm).normalized()
-            if side == "R":
-                target_x = -target_x
-            if target_x.length > 0.1:
-                hand_b.align_roll(target_x)
-
-        for f in ["0", "1", "2", "3", "4"]:
-            f0 = ebones.get(f"Bip001{side}Finger" + f)
-            f1 = ebones.get(f"Bip001{side}Finger" + f + "1")
-            f2 = ebones.get(f"Bip001{side}Finger" + f + "2")
-            f3 = ebones.get(f"Bip001{side}Finger" + f + "3")
-            chain = [b for b in [f0, f1, f2, f3] if b is not None]
-            for b in chain:
-                f_dir = (b.tail - b.head).normalized()
-                target_x = f_dir.cross(palm_norm).normalized()
-                if side == "R":
-                    target_x = -target_x
-                if target_x.length > 0.1:
-                    b.align_roll(target_x)
-
-    # 3. Fine-tune any nearly collinear bones so Rigify doesn't fail
     finger13_left = "Bip001LFinger13" in ebones
     finger13_right = "Bip001RFinger13" in ebones
     all_pairs = LEFT_FINGER_PAIRS + RIGHT_FINGER_PAIRS
@@ -229,14 +217,12 @@ def align_finger_bones(armature):
             b1 = ebones.get(name1)
             b2 = ebones.get(name2)
             if b1 and b2:
-                x1 = get_local_x(b1)
-                x2 = get_local_x(b2)
-                if angle_between(x1, x2) < ALIGN_THRESHOLD:
+                if angle_between(get_local_x(b1), get_local_x(b2)) < ALIGN_THRESHOLD:
                     return True
         return False
 
     def apply_adjustment():
-        if finger13_left or finger13_right:
+        if finger13_left:
             outward = [
                 "Bip001LFinger11", "Bip001LFinger21", "Bip001LFinger31", "Bip001LFinger41",
                 "Bip001RFinger11", "Bip001RFinger21", "Bip001RFinger31", "Bip001RFinger41"
@@ -435,30 +421,7 @@ WUWA_WEIGHT_MAPPINGS = {
 }
 
 
-def _augment_weight_mapping_variants(mapping):
-    """Add names produced by this add-on's Bip001 side-suffix rename logic."""
-    variants = dict(mapping)
-    for source, target in mapping.items():
-        if not source.startswith("ORG-"):
-            continue
-        name = source[4:]
-        for side in ("L", "R"):
-            suffix = "." + side
-            if not name.startswith("Bip001") or not name.endswith(suffix):
-                continue
-            stem = name[len("Bip001"):-len(suffix)]
-            if not stem or stem.startswith(side + "_"):
-                continue
-            for candidate in (
-                "Bip001" + side + stem + suffix,
-                "Bip001" + side + stem,
-                "Bip001" + stem,
-            ):
-                variants.setdefault("ORG-" + candidate, target)
-    return variants
-
-
-WEIGHT_TRANSFER_MAPPING = _augment_weight_mapping_variants(WUWA_WEIGHT_MAPPINGS)
+WEIGHT_TRANSFER_MAPPING = dict(WUWA_WEIGHT_MAPPINGS)
 
 
 def unlock_bone_transforms(pbone):
@@ -563,7 +526,7 @@ def _find_meshes_for_armature(context, armature_obj):
 
 def _prefix_vertex_groups(mesh_obj):
     for group in mesh_obj.vertex_groups:
-        if not group.name.startswith(("ORG-", "DEF-")):
+        if not group.name.startswith("ORG-"):
             group.name = "ORG-" + group.name
 
 
@@ -595,29 +558,6 @@ def _transfer_weights_to_deform(mesh_obj, rig_obj):
             if src_weight is not None:
                 tgt_grp.add([vert.index], src_weight + tgt_weight, 'REPLACE')
                 src_grp.remove([vert.index])
-        # The source helper group is now empty; remove it so only deform
-        # groups remain on the mesh.
-        vgroups.remove(src_grp)
-
-
-def _resolve_vertex_groups_to_bones(mesh_obj, rig_obj):
-    """Map remaining prefixed groups onto Rigify deform/ORG bones.
-
-    Raw UE vertex groups use source bone names (for example Bip001Pelvis).
-    Prefer the matching Rigify DEF- bone when one exists, otherwise keep the
-    ORG- group used by secondary/helper bones.
-    """
-    rig_bones = rig_obj.data.bones
-    for group in list(mesh_obj.vertex_groups):
-        base = group.name
-        if base.startswith("ORG-"):
-            base = base[4:]
-        elif base.startswith("DEF-"):
-            base = base[4:]
-        if f"DEF-{base}" in rig_bones:
-            group.name = f"DEF-{base}"
-        elif f"ORG-{base}" in rig_bones:
-            group.name = f"ORG-{base}"
 
 
 def _retarget_mesh_to_rig(mesh_obj, old_armature, rig_obj):
@@ -857,34 +797,6 @@ def _set_collection_visibility(rig_obj, names, visible):
             col.is_visible = visible
 
 
-def _create_horizontal_tweak_bone(ebones, source_name, new_name):
-    src = ebones.get(source_name)
-    if not src:
-        return None
-    tweak = ebones.get(new_name)
-    if tweak is None:
-        tweak = ebones.new(new_name)
-    else:
-        tweak.head = src.head.copy()
-        tweak.tail = src.tail.copy()
-        tweak.roll = src.roll
-    tweak.head = src.head.copy()
-    direction = src.tail - src.head
-    rotated = Matrix.Rotation(-pi / 2.0, 3, 'X') @ direction
-    rotated.z = 0.0
-    if rotated.length < 1e-8:
-        rotated = Vector((direction.x, direction.y, 0.0))
-    if rotated.length < 1e-8:
-        rotated = Vector((1.0, 0.0, 0.0))
-    rotated.normalize()
-    tweak.tail = tweak.head + rotated * 0.05
-    tweak.roll = src.roll
-    tweak.parent = src.parent
-    src.use_connect = False
-    src.parent = tweak
-    return tweak
-
-
 def generate_rigify_rig(armature_obj, context):
     """
     Transforms the character's Biped skeleton into a full Rigify rig (RIG-<Name>)
@@ -923,6 +835,10 @@ def generate_rigify_rig(armature_obj, context):
     bpy.ops.object.mode_set(mode='EDIT')
     ebones = armature_obj.data.edit_bones
 
+    # Check and adjust finger bone alignment so Rigify doesn't fail
+    align_finger_bones(armature_obj)
+    ebones = armature_obj.data.edit_bones
+
     # Adjust Spine2 length if needed
     spine_bone = ebones.get("Bip001Spine2")
     if spine_bone:
@@ -934,9 +850,6 @@ def generate_rigify_rig(armature_obj, context):
             spine_bone.tail.y = spine_bone.head.y
             spine_bone.head.z += 0.03
             spine_bone.tail.z += 0.03
-
-    # Check and adjust finger bone alignment so Rigify doesn't fail
-    align_finger_bones(armature_obj)
 
     finger13_left = "Bip001LFinger13" in ebones
     finger13_right = "Bip001RFinger13" in ebones
@@ -955,18 +868,10 @@ def generate_rigify_rig(armature_obj, context):
         ('Bip001RForearm', 'Bip001RHand'),
         ('Bip001LFoot', 'Bip001LToe0'),
         ('Bip001RFoot', 'Bip001RToe0'),
-        ('Bip001Neck', 'Bip001Head'),
     ]
     for b1, b2 in bone_pairs:
         if b1 in ebones and b2 in ebones:
             ebones[b1].tail = ebones[b2].head
-
-    # Extend head tail straight up through crown of skull
-    if "Bip001Head" in ebones:
-        head_b = ebones["Bip001Head"]
-        head_scale = (head_b.head.z / 1.45) if abs(head_b.head.z) > 0.1 else 1.0
-        extend_z = max(head_b.length * 1.5, 0.16 * head_scale)
-        head_b.tail = Vector((head_b.head.x, head_b.head.y, head_b.head.z + extend_z))
 
     # Twist bone parenting
     twist_bones = {
@@ -1180,6 +1085,10 @@ def generate_rigify_rig(armature_obj, context):
 
         if base in name_mapping:
             new_name = name_mapping[base] + suffix
+        elif base != old_name:
+            # Non-mapped side bones lose the L/R inside the prefix:
+            # Bip001LThighTwist -> Bip001ThighTwist.L
+            new_name = base + suffix
         if new_name != old_name:
             renames[old_name] = new_name
 
@@ -1203,7 +1112,7 @@ def generate_rigify_rig(armature_obj, context):
                 bone[key] = renames[val]
 
     # 6. Generate Rigify Rig
-    expected_rig_name = f"RIG-{orig_armature_name}"
+    expected_rig_name = "RIG-" + extract_character_name(orig_armature_name)
     bpy.ops.pose.rigify_generate()
 
     rig_obj = bpy.data.objects.get(expected_rig_name)
@@ -1235,37 +1144,6 @@ def generate_rigify_rig(armature_obj, context):
         if b.name.startswith("ORG-"):
             b.use_deform = True
 
-    # Re-parent twist & secondary limb helper bones to DEF- bones so Tweak Bones directly deform mesh
-    twist_parent_pairs = [
-        # Arms
-        (["Bip001LUpArmTwist.L", "Bip001LUpArmTwist1.L", "Bone_Omuscle01_L", "Bone_Other001_L", "Bone_Other002_L", "Bone_Other003_L"], "DEF-upper_arm.L"),
-        (["Bip001LUpArmTwist2.L"], "DEF-upper_arm.L.001"),
-        (["Bip001RUpArmTwist.R", "Bip001RUpArmTwist1.R", "Bone_Omuscle01_R", "Bone_Other001_R", "Bone_Other002_R", "Bone_Other003_R"], "DEF-upper_arm.R"),
-        (["Bip001RUpArmTwist2.R"], "DEF-upper_arm.R.001"),
-        (["Bip001LForeTwist.L", "Bip001_L_Elbow_F", "Bip001_L_Elbow_B"], "DEF-forearm.L"),
-        (["Bip001LForeTwist1.L", "Bone_HandTwist_L"], "DEF-forearm.L.001"),
-        (["Bip001RForeTwist.R", "Bip001_R_Elbow_F", "Bip001_R_Elbow_B"], "DEF-forearm.R"),
-        (["Bip001RForeTwist1.R", "Bone_HandTwist_R"], "DEF-forearm.R.001"),
-        # Legs
-        (["Bip001LThighTwist.L", "Bip001_Leg_L_M", "Bip001_Leg_L_F", "Bip001_Leg_L_B"], "DEF-thigh.L"),
-        (["Bip001LThighTwist1.L"], "DEF-thigh.L.001"),
-        (["Bip001RThighTwist.R", "Bip001_Leg_R_M", "Bip001_Leg_R_F", "Bip001_Leg_R_B"], "DEF-thigh.R"),
-        (["Bip001RThighTwist1.R"], "DEF-thigh.R.001"),
-        (["Bip001_L_Knee_F", "Bip001_L_Knee_B", "Bip001_L_Calf"], "DEF-shin.L"),
-        (["Bip001_L_CalfTwist"], "DEF-shin.L.001"),
-        (["Bip001_R_Knee_F", "Bip001_R_Knee_B", "Bip001_R_Calf"], "DEF-shin.R"),
-        (["Bip001_R_CalfTwist"], "DEF-shin.R.001"),
-    ]
-    for b_names, target_def in twist_parent_pairs:
-        target_eb = eb.get(target_def)
-        if not target_eb:
-            continue
-        for bn in b_names:
-            b = eb.get(bn) or eb.get(f"ORG-{bn}")
-            if b:
-                b.parent = target_eb
-                b.use_deform = True
-                b.inherit_scale = 'FULL'
     bpy.ops.object.mode_set(mode='OBJECT')
 
     # Custom shape placement for neck/head controls
@@ -1304,7 +1182,6 @@ def generate_rigify_rig(armature_obj, context):
     for mesh_obj in target_meshes:
         _prefix_vertex_groups(mesh_obj)
         _transfer_weights_to_deform(mesh_obj, rig_obj)
-        _resolve_vertex_groups_to_bones(mesh_obj, rig_obj)
         _retarget_mesh_to_rig(mesh_obj, armature_obj, rig_obj)
 
     # Secondary pupil/eyelid shape keys split by Eye material and connectivity
@@ -1361,14 +1238,6 @@ def generate_rigify_rig(armature_obj, context):
                 pb = rig_obj.pose.bones.get(b_name)
                 if pb and hasattr(pb, "color"):
                     pb.color.palette = theme
-
-    # Scale root control widget so it cleanly frames the character's feet/stance
-    pb_root = rig_obj.pose.bones.get("root")
-    if pb_root:
-        if hasattr(pb_root, "use_custom_shape_bone_size"):
-            pb_root.use_custom_shape_bone_size = False
-        if hasattr(pb_root, "custom_shape_scale_xyz"):
-            pb_root.custom_shape_scale_xyz = Vector((0.15, 0.15, 0.15))
 
     # Hair bones handled separately with chain length logic
     hair_bones = [pb for pb in rig_obj.pose.bones if "Hair" in pb.name]
@@ -1458,33 +1327,6 @@ def generate_rigify_rig(armature_obj, context):
     move_pose_bones_to_collection(rig_obj, ["toe_fk.L"], 12)
     move_pose_bones_to_collection(rig_obj, ["toe_fk.R"], 13)
 
-    # Neck / head tweak controls
-    bpy.ops.object.mode_set(mode='EDIT')
-    eb = rig_obj.data.edit_bones
-    neck_src = "ORG-Bip001Neck" if "ORG-Bip001Neck" in eb else ("ORG-neck" if "ORG-neck" in eb else None)
-    head_src = "ORG-Bip001Head" if "ORG-Bip001Head" in eb else ("ORG-head" if "ORG-head" in eb else None)
-    if neck_src:
-        if neck_src != "Bip001Neck":
-            eb[neck_src].name = "Bip001Neck"
-        _create_horizontal_tweak_bone(eb, "Bip001Neck", "Bip001Neck._fk")
-    if head_src:
-        if head_src != "Bip001Head":
-            eb[head_src].name = "Bip001Head"
-        _create_horizontal_tweak_bone(eb, "Bip001Head", "Bip001Head._fk")
-    bpy.ops.object.mode_set(mode='POSE')
-
-    spine2_fk = rig_obj.pose.bones.get("Spine2_fk")
-    for src_name, tweak_name in (("Bip001Neck", "Bip001Neck._fk"), ("Bip001Head", "Bip001Head._fk")):
-        tweak_pb = rig_obj.pose.bones.get(tweak_name)
-        if tweak_pb:
-            if spine2_fk and spine2_fk.custom_shape:
-                tweak_pb.custom_shape = spine2_fk.custom_shape
-            src_pb = rig_obj.pose.bones.get(src_name)
-            if src_pb:
-                tweak_pb.custom_shape_transform = src_pb
-    move_pose_bones_to_collection(rig_obj, ["Bip001Neck", "Bip001Head"], 0)
-    move_pose_bones_to_collection(rig_obj, ["Bip001Neck._fk", "Bip001Head._fk"], 1)
-
     # Toe FK/IK switching (IK_FK = 0 -> IK toe, 1 -> FK toe)
     for side in [".L", ".R"]:
         toe_fk_bone = rig_obj.pose.bones.get(f"toe_fk{side}")
@@ -1547,7 +1389,7 @@ def generate_rigify_rig(armature_obj, context):
             "Torso (Tweak)", "Fingers (Details)", "Arm.L (FK)", "Arm.R (FK)",
             "Arm.L (Tweak)", "Arm.R (Tweak)", "Leg.L (FK)", "Leg.R (FK)",
             "Leg.L (Tweak)", "Leg.R (Tweak)", "Hair 1", "Hair 2", "Cloth",
-            "Skirt", "Breast / Tail", "Others", "ORG", "MCH", "DEF",
+            "Skirt", "Breast / Tail", "ORG",
         ],
         False,
     )
@@ -1837,183 +1679,6 @@ def setup_face_panel_drivers(rig_obj, char_mesh, scale=1.0):
 
 
 
-def setup_facial_bone_constraints(rig_obj, scale=1.0):
-    """
-    Directly constrains the 29 ORG-Facial_* bones to the Face Panel controllers
-    so real-time facial deformation works immediately on PSK skinned models.
-    """
-    pb = rig_obj.pose.bones
-
-    def add_transform(owner_name, target_name, con_name, from_axis, to_axis, from_range, to_range, owner_space='LOCAL', target_space='LOCAL'):
-        b = pb.get(owner_name) or pb.get(f"ORG-{owner_name}")
-        if not b or target_name not in pb:
-            return
-        con = b.constraints.get(con_name) or b.constraints.new(type='TRANSFORM')
-        con.name = con_name
-        con.target = rig_obj
-        con.subtarget = target_name
-        con.owner_space = owner_space
-        con.target_space = target_space
-        con.map_from = 'LOCATION'
-        con.map_to = 'LOCATION'
-        if hasattr(con, "mix_mode"):
-            con.mix_mode = 'ADD'
-
-        if to_axis == 'X': con.map_to_x_from = from_axis
-        elif to_axis == 'Y': con.map_to_y_from = from_axis
-        elif to_axis == 'Z': con.map_to_z_from = from_axis
-
-        if from_axis == 'X':
-            con.from_min_x, con.from_max_x = from_range
-        elif from_axis == 'Y':
-            con.from_min_y, con.from_max_y = from_range
-        elif from_axis == 'Z':
-            con.from_min_z, con.from_max_z = from_range
-
-        if to_axis == 'X':
-            con.to_min_x, con.to_max_x = to_range
-        elif to_axis == 'Y':
-            con.to_min_y, con.to_max_y = to_range
-        elif to_axis == 'Z':
-            con.to_min_z, con.to_max_z = to_range
-        con.use_motion_extrapolate = False
-
-    # 1. Eyebrows master bracket (local Y is vertical UP/DOWN)
-    # Left: UP is +Y. Right: UP is -Y.
-    for code in ["A", "B", "C"]:
-        add_transform(f"Facial_EyebrowLine_{code}_01_L", "Eyebrows", f"FP_Eyebrows_Master_L_{code}", 'Y', 'Y',
-                      (-0.01 * scale, 0.01 * scale), (-0.005 * scale, 0.005 * scale))
-        add_transform(f"Facial_EyebrowLine_{code}_01_R", "Eyebrows", f"FP_Eyebrows_Master_R_{code}", 'Y', 'Y',
-                      (-0.01 * scale, 0.01 * scale), (0.005 * scale, -0.005 * scale))
-
-    # 2. Eyebrow sliders
-    # B_Happy: raise mid/inner brows
-    add_transform("Facial_EyebrowLine_A_01_L", "B_Happy", "FP_B_Happy_L_A", 'Y', 'Y', (0, 0.02 * scale), (0, 0.004 * scale))
-    add_transform("Facial_EyebrowLine_B_01_L", "B_Happy", "FP_B_Happy_L_B", 'Y', 'Y', (0, 0.02 * scale), (0, 0.004 * scale))
-    add_transform("Facial_EyebrowLine_A_01_R", "B_Happy", "FP_B_Happy_R_A", 'Y', 'Y', (0, 0.02 * scale), (0, -0.004 * scale))
-    add_transform("Facial_EyebrowLine_B_01_R", "B_Happy", "FP_B_Happy_R_B", 'Y', 'Y', (0, 0.02 * scale), (0, -0.004 * scale))
-
-    # B_Anger: lower inner, raise outer
-    add_transform("Facial_EyebrowLine_A_01_L", "B_Anger", "FP_B_Anger_L_A", 'Y', 'Y', (0, 0.02 * scale), (0, -0.004 * scale))
-    add_transform("Facial_EyebrowLine_C_01_L", "B_Anger", "FP_B_Anger_L_C", 'Y', 'Y', (0, 0.02 * scale), (0, 0.003 * scale))
-    add_transform("Facial_EyebrowLine_A_01_R", "B_Anger", "FP_B_Anger_R_A", 'Y', 'Y', (0, 0.02 * scale), (0, 0.004 * scale))
-    add_transform("Facial_EyebrowLine_C_01_R", "B_Anger", "FP_B_Anger_R_C", 'Y', 'Y', (0, 0.02 * scale), (0, -0.003 * scale))
-
-    # B_Sad: raise inner, lower outer
-    add_transform("Facial_EyebrowLine_A_01_L", "B_Sad", "FP_B_Sad_L_A", 'Y', 'Y', (0, 0.02 * scale), (0, 0.004 * scale))
-    add_transform("Facial_EyebrowLine_C_01_L", "B_Sad", "FP_B_Sad_L_C", 'Y', 'Y', (0, 0.02 * scale), (0, -0.003 * scale))
-    add_transform("Facial_EyebrowLine_A_01_R", "B_Sad", "FP_B_Sad_R_A", 'Y', 'Y', (0, 0.02 * scale), (0, -0.004 * scale))
-    add_transform("Facial_EyebrowLine_C_01_R", "B_Sad", "FP_B_Sad_R_C", 'Y', 'Y', (0, 0.02 * scale), (0, 0.003 * scale))
-
-    # B_Cheerful: raise mid and outer
-    add_transform("Facial_EyebrowLine_B_01_L", "B_Cheerful", "FP_B_Cheerful_L_B", 'Y', 'Y', (0, 0.02 * scale), (0, 0.003 * scale))
-    add_transform("Facial_EyebrowLine_C_01_L", "B_Cheerful", "FP_B_Cheerful_L_C", 'Y', 'Y', (0, 0.02 * scale), (0, 0.003 * scale))
-    add_transform("Facial_EyebrowLine_B_01_R", "B_Cheerful", "FP_B_Cheerful_R_B", 'Y', 'Y', (0, 0.02 * scale), (0, -0.003 * scale))
-    add_transform("Facial_EyebrowLine_C_01_R", "B_Cheerful", "FP_B_Cheerful_R_C", 'Y', 'Y', (0, 0.02 * scale), (0, -0.003 * scale))
-
-    # B_Flat: flatten brows
-    add_transform("Facial_EyebrowLine_B_01_L", "B_Flat", "FP_B_Flat_L", 'Y', 'Y', (0, 0.02 * scale), (0, -0.002 * scale))
-    add_transform("Facial_EyebrowLine_B_01_R", "B_Flat", "FP_B_Flat_R", 'Y', 'Y', (0, 0.02 * scale), (0, 0.002 * scale))
-
-    # B_Inside_Add: squeeze brows horizontally
-    add_transform("Facial_EyebrowLine_A_01_L", "B_Inside_Add", "FP_B_Inside_Add_L", 'Y', 'X', (0, 0.02 * scale), (0, -0.002 * scale))
-    add_transform("Facial_EyebrowLine_A_01_R", "B_Inside_Add", "FP_B_Inside_Add_R", 'Y', 'X', (0, 0.02 * scale), (0, 0.002 * scale))
-
-    # 3. Direct Eye Gaze (Eye.L & Eye.R)
-    # Range is ±0.015 * scale in X and Y
-    # Left eye:
-    add_transform("Facial_EyeLine_C_01_L", "Eye.L", "FP_Eye_C_L_X", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_C_01_L", "Eye.L", "FP_Eye_C_L_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_L", "Eye.L", "FP_Eye_D_L_X", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_L", "Eye.L", "FP_Eye_D_L_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_A_01_L", "Eye.L", "FP_Eye_LidA_L", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0015 * scale, 0.0015 * scale))
-    add_transform("Facial_EyeLine_B_01_L", "Eye.L", "FP_Eye_LidB_L", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0010 * scale, 0.0010 * scale))
-
-    # Right eye (Y inverted on R facial bones):
-    add_transform("Facial_EyeLine_C_01_R", "Eye.R", "FP_Eye_C_R_X", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_C_01_R", "Eye.R", "FP_Eye_C_R_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.003 * scale, -0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_R", "Eye.R", "FP_Eye_D_R_X", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_R", "Eye.R", "FP_Eye_D_R_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.003 * scale, -0.003 * scale))
-    add_transform("Facial_EyeLine_A_01_R", "Eye.R", "FP_Eye_LidA_R", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0015 * scale, 0.0015 * scale))
-    add_transform("Facial_EyeLine_B_01_R", "Eye.R", "FP_Eye_LidB_R", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.0010 * scale, -0.0010 * scale))
-
-    # 3b. Master EyeTracker (both eyes gaze together)
-    # Left eye:
-    add_transform("Facial_EyeLine_C_01_L", "EyeTracker", "FP_Tracker_C_L_X", 'X', 'X', (-0.020 * scale, 0.020 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_C_01_L", "EyeTracker", "FP_Tracker_C_L_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_L", "EyeTracker", "FP_Tracker_D_L_X", 'X', 'X', (-0.020 * scale, 0.020 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_L", "EyeTracker", "FP_Tracker_D_L_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_A_01_L", "EyeTracker", "FP_Tracker_LidA_L", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0015 * scale, 0.0015 * scale))
-    add_transform("Facial_EyeLine_B_01_L", "EyeTracker", "FP_Tracker_LidB_L", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0010 * scale, 0.0010 * scale))
-
-    # Right eye:
-    add_transform("Facial_EyeLine_C_01_R", "EyeTracker", "FP_Tracker_C_R_X", 'X', 'X', (-0.020 * scale, 0.020 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_C_01_R", "EyeTracker", "FP_Tracker_C_R_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.003 * scale, -0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_R", "EyeTracker", "FP_Tracker_D_R_X", 'X', 'X', (-0.020 * scale, 0.020 * scale), (-0.003 * scale, 0.003 * scale))
-    add_transform("Facial_EyeLine_D_01_R", "EyeTracker", "FP_Tracker_D_R_Y", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.003 * scale, -0.003 * scale))
-    add_transform("Facial_EyeLine_A_01_R", "EyeTracker", "FP_Tracker_LidA_R", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (-0.0015 * scale, 0.0015 * scale))
-    add_transform("Facial_EyeLine_B_01_R", "EyeTracker", "FP_Tracker_LidB_R", 'Y', 'Y', (-0.015 * scale, 0.015 * scale), (0.0010 * scale, -0.0010 * scale))
-
-    # 4. Eye Expressions (Smile, Anger, Sad, Focus, Insipid) & EyeScale
-    for side, s_char, y_mult, x_sign in [(".L", "_L", 1.0, 1.0), (".R", "_R", -1.0, -1.0)]:
-        add_transform(f"Facial_EyeLine_B_01{s_char}", f"Smile{side}", f"FP_Smile_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, 0.003 * scale * y_mult))
-        add_transform(f"Facial_CheekLine_A_01{s_char}", f"Smile{side}", f"FP_SmileCheek_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, 0.002 * scale * y_mult))
-        add_transform(f"Facial_MouthLine_A_01{s_char}", f"Smile{side}", f"FP_SmileMouth_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, 0.004 * scale * y_mult))
-        add_transform(f"Facial_MouthLine_A_01{s_char}", f"Smile{side}", f"FP_SmileMouthX_{side}", 'Y', 'X', (0.0, 0.02 * scale), (0.0, 0.002 * scale * x_sign))
-
-        add_transform(f"Facial_EyeLine_A_01{s_char}", f"Anger{side}", f"FP_Anger_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.003 * scale))
-        add_transform(f"Facial_EyeLine_A_01{s_char}", f"Sad{side}", f"FP_Sad_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.002 * scale))
-        add_transform(f"Facial_EyeLine_D_01{s_char}", f"Sad{side}", f"FP_SadD_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.002 * scale * y_mult))
-        add_transform(f"Facial_EyeLine_A_01{s_char}", f"Focus{side}", f"FP_FocusA_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.002 * scale))
-        add_transform(f"Facial_EyeLine_B_01{s_char}", f"Focus{side}", f"FP_FocusB_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, 0.002 * scale * y_mult))
-        add_transform(f"Facial_EyeLine_A_01{s_char}", f"Insipid{side}", f"FP_Insipid_{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.003 * scale))
-
-        # EyeScale (blink): upper lid down, lower lid up
-        add_transform(f"Facial_EyeLine_A_01{s_char}", "EyeScale", f"FP_EyeScale_A{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, -0.004 * scale))
-        add_transform(f"Facial_EyeLine_B_01{s_char}", "EyeScale", f"FP_EyeScale_B{side}", 'Y', 'Y', (0.0, 0.02 * scale), (0.0, 0.003 * scale * y_mult))
-
-    # 5. Main Mouth Controller & Mouth.L/R
-    # Moving Mouth down (negative Y: 0 to -0.02*scale) opens the mouth wide:
-    add_transform("Facial_MouthLine_B_01_M", "Mouth", "FP_Mouth_Open", 'Y', 'Y', (0.0, -0.02 * scale), (0.0, -0.014 * scale))
-    add_transform("Facial_MouthLine_A_01_M", "Mouth", "FP_Mouth_Upper", 'Y', 'Y', (0.0, -0.02 * scale), (0.0, 0.003 * scale))
-    add_transform("Facial_FaceLine_A_01_M",  "Mouth", "FP_Mouth_Jaw", 'Y', 'Z', (0.0, -0.02 * scale), (0.0, 0.006 * scale))
-    add_transform("Facial_MouthLine_A_01_L", "Mouth", "FP_Mouth_CornerY_L", 'Y', 'Y', (0.0, -0.02 * scale), (0.0, -0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_L", "Mouth", "FP_Mouth_CornerX_L", 'Y', 'X', (0.0, -0.02 * scale), (0.0, 0.003 * scale))
-    add_transform("Facial_MouthLine_A_01_R", "Mouth", "FP_Mouth_CornerY_R", 'Y', 'Y', (0.0, -0.02 * scale), (0.0, 0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_R", "Mouth", "FP_Mouth_CornerX_R", 'Y', 'X', (0.0, -0.02 * scale), (0.0, -0.003 * scale))
-
-    # Mouth shifting horizontally (X -> X):
-    add_transform("Facial_MouthLine_B_01_M", "Mouth", "FP_Mouth_ShiftX_B", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.005 * scale, 0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_M", "Mouth", "FP_Mouth_ShiftX_A", 'X', 'X', (-0.015 * scale, 0.015 * scale), (-0.005 * scale, 0.005 * scale))
-
-    # Mouth corners individual controls:
-    add_transform("Facial_MouthLine_A_01_L", "Mouth.L", "FP_MouthCorner_X_L", 'X', 'X', (-0.01 * scale, 0.01 * scale), (-0.005 * scale, 0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_L", "Mouth.L", "FP_MouthCorner_Y_L", 'Y', 'Y', (-0.01 * scale, 0.01 * scale), (-0.005 * scale, 0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_R", "Mouth.R", "FP_MouthCorner_X_R", 'X', 'X', (-0.01 * scale, 0.01 * scale), (-0.005 * scale, 0.005 * scale))
-    add_transform("Facial_MouthLine_A_01_R", "Mouth.R", "FP_MouthCorner_Y_R", 'Y', 'Y', (-0.01 * scale, 0.01 * scale), (0.005 * scale, -0.005 * scale))
-
-    # 6. Chin / Mouth Expression Sliders (Aa, M_OpenSmall, M_Laugh, etc.)
-    mouth_sliders = [
-        ("Aa", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.014 * scale)), ("Facial_FaceLine_A_01_M", 'Z', (0, 0.006 * scale))]),
-        ("M_OpenSmall", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.007 * scale))]),
-        ("M_Laugh", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.012 * scale)),
-                     ("Facial_MouthLine_A_01_L", 'Y', (0, 0.004 * scale)), ("Facial_MouthLine_A_01_R", 'Y', (0, -0.004 * scale))]),
-        ("M_Anger", [("Facial_MouthLine_A_01_M", 'Y', (0, 0.004 * scale)), ("Facial_MouthLine_B_01_M", 'Y', (0, -0.006 * scale)),
-                     ("Facial_MouthLine_A_01_L", 'X', (0, 0.003 * scale)), ("Facial_MouthLine_A_01_R", 'X', (0, -0.003 * scale))]),
-        ("M_O", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.008 * scale)),
-                 ("Facial_MouthLine_A_01_L", 'X', (0, -0.003 * scale)), ("Facial_MouthLine_A_01_R", 'X', (0, 0.003 * scale))]),
-        ("M_Trapezoid", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.010 * scale))]),
-        ("M_Scared", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.008 * scale)),
-                      ("Facial_MouthLine_A_01_L", 'X', (0, -0.002 * scale)), ("Facial_MouthLine_A_01_R", 'X', (0, 0.002 * scale))]),
-        ("M_ScaredTooth", [("Facial_MouthLine_A_01_M", 'Y', (0, 0.003 * scale)), ("Facial_MouthLine_B_01_M", 'Y', (0, -0.010 * scale))]),
-        ("M_Nutcracker", [("Facial_MouthLine_A_01_M", 'Y', (0, -0.002 * scale)), ("Facial_MouthLine_B_01_M", 'Y', (0, 0.002 * scale))]),
-        ("M_A", [("Facial_MouthLine_B_01_M", 'Y', (0, -0.012 * scale))]),
-    ]
-    for ctrl, targets in mouth_sliders:
-        for bname, axis, out_range in targets:
-            add_transform(bname, ctrl, f"FP_{ctrl}_{axis}", 'Y', axis, (0.0, 0.02 * scale), out_range)
-
-
 def create_face_panel(rig_obj, context):
     """Create the interactive face panel on a Rigify rig.
 
@@ -2026,25 +1691,23 @@ def create_face_panel(rig_obj, context):
     centimetre-unit models get the same relative panel; at scale 1.0
     the geometry matches that workflow exactly.
 
-    UEViewer additionally constrains the ORG-Facial_* bones to the
-    panel controllers (setup_facial_bone_constraints) so skinned
-    facial bones deform in real time.
+    Expressions are driven by shape keys only, like the reference:
+    the ORG-Facial_* deform bones are not constrained to the panel
+    controllers, which would deform the face twice.
     """
     if not rig_obj or rig_obj.type != "ARMATURE":
         raise ValueError(f"Target must be an Armature, got: {rig_obj}")
 
-    # 1. Identify character mesh, split combined shape keys, make sure
-    #    every driven shape key exists.
-    char_mesh = None
-    for o in context.scene.objects:
-        if o.type == "MESH":
-            for mod in o.modifiers:
-                if mod.type == "ARMATURE" and mod.object == rig_obj:
-                    char_mesh = o
-                    break
-            if char_mesh:
-                break
-    if char_mesh:
+    # 1. Identify character meshes. The reference workflow has a
+    #    single character mesh; UEViewer scenes can have several parts
+    #    (body/face/hair siblings, SEETHRU), so every attached mesh
+    #    that carries shape keys gets the split + drivers, instead of
+    #    only the first mesh found.
+    char_meshes = [
+        o for o in _find_meshes_for_armature(context, rig_obj)
+        if o.data.shape_keys
+    ]
+    for char_mesh in char_meshes:
         split_face_panel_shape_keys(char_mesh)
         ensure_shape_keys(char_mesh)
 
@@ -2057,8 +1720,15 @@ def create_face_panel(rig_obj, context):
     if not head_eb:
         head_eb = ebones[0]
     head_pos = head_eb.head.copy()
-    scale = (head_pos.z / 1.45) if abs(head_pos.z) > 0.1 else 1.0
-    s = scale
+    # The reference panel uses absolute metre offsets. Keep scale 1.0
+    # for metre-unit characters (the UEFormat import default) and only
+    # scale for centimetre-unit models.
+    if 0.5 < abs(head_pos.z) < 3.0:
+        s = 1.0
+    elif abs(head_pos.z) > 0.1:
+        s = head_pos.z / 1.45
+    else:
+        s = 1.0
 
     def get_or_new(name, head, tail, parent):
         bone = ebones.get(name) or ebones.new(name)
@@ -2313,10 +1983,17 @@ def create_face_panel(rig_obj, context):
         pb.lock_scale = (True, False, True)
         limit_scale(pb, y=(0.5, 1.0))
 
-    # 8. Drivers and facial bone constraints.
-    _delete_non_preserved_shape_key_drivers(char_mesh)
-    setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
-    setup_facial_bone_constraints(rig_obj, scale=s)
+    # 8. Drivers on every attached mesh with shape keys. Also remove
+    #    FP_* facial-bone constraints left by older UEViewer versions:
+    #    they moved the ORG-Facial_* deform bones on top of the shape
+    #    keys, doubling the expression deformation.
+    for pb in rig_obj.pose.bones:
+        for con in list(pb.constraints):
+            if con.name.startswith("FP_"):
+                pb.constraints.remove(con)
+    for char_mesh in char_meshes:
+        _delete_non_preserved_shape_key_drivers(char_mesh)
+        setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
 
     # 9. Theme colours and bone collections.
     theme_bones = {

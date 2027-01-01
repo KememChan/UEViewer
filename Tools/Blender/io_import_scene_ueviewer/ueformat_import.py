@@ -23,6 +23,101 @@ except ImportError:
     import ueformat_reader
 
 
+# WuWa model naming/settings, matching Blender-WuWa-Character-Setup's
+# Import Model step (which drives the UEFormat add-on with
+# import_collision=False, import_morph_targets=True, import_sockets=True,
+# import_virtual_bones=False, reorient_bones=True, bone_length=4.0 and
+# the UEFormat default scale 0.01, then renames the mesh to the
+# character name and the armature to <Character>_Skeleton).
+_MODEL_PREFIXES = ("R2T1", "NHT1", "NH_", "MB1", "ML1", "NA0", "NM0")
+
+
+def get_model_prefix(name):
+    if not name:
+        return None
+    base = name[:-9] if name.endswith("_Skeleton") else name
+    for prefix in _MODEL_PREFIXES:
+        if base.startswith(prefix):
+            return prefix
+    return None
+
+
+def extract_character_name(name):
+    import re
+
+    if not name:
+        return name
+    base = name
+    for suffix in ("_Skeleton", "_Armature"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    patterns = (
+        r"R2T1(.+?)Md\d+(?:_LOD\d+)?$",
+        r"MB1(.+?)Md\d+(?:_\w+)?(?:_LOD\d+)?$",
+        r"ML1(.+?)Md\d+(?:_\w+)?(?:_LOD\d+)?$",
+        r"((?:NA0|NM0).+?)_LOD\d+",
+        r"NHT1(.+?)_LOD\d+",
+        r"NH_(.+?)_LOD\d+",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, base)
+        if match:
+            return match.group(1).title()
+    return base
+
+
+def _apply_wuwa_import_layout(context, mesh_obj, arm_obj, base_name):
+    """Rename/move a WuWa import like the reference workflow.
+
+    Mesh -> <Character>, armature -> <Character>_Skeleton with a
+    ww_model_prefix property, both moved into a <Character> collection,
+    armature selected and active for the Rigify step.
+    """
+    prefix = get_model_prefix(base_name)
+    if not prefix:
+        return
+    character = extract_character_name(base_name)
+    try:
+        if mesh_obj is not None:
+            mesh_obj.name = character
+            if mesh_obj.data:
+                mesh_obj.data.name = character
+        if arm_obj is not None:
+            arm_obj["ww_model_prefix"] = prefix
+            arm_obj.name = character + "_Skeleton"
+            if arm_obj.data:
+                arm_obj.data.name = character + "_Skeleton"
+    except Exception:
+        pass
+    try:
+        collection = bpy.data.collections.get(character)
+        if collection is None:
+            collection = bpy.data.collections.new(character)
+            context.scene.collection.children.link(collection)
+            collection.color_tag = "COLOR_01"
+        for obj in (mesh_obj, arm_obj):
+            if obj is None:
+                continue
+            if obj.name not in collection.objects:
+                collection.objects.link(obj)
+            for col in list(obj.users_collection):
+                if col != collection:
+                    col.objects.unlink(obj)
+        layer_col = context.view_layer.layer_collection.children.get(character)
+        if layer_col is not None:
+            context.view_layer.active_layer_collection = layer_col
+    except Exception:
+        pass
+    try:
+        for obj in list(context.selected_objects):
+            obj.select_set(False)
+        if arm_obj is not None:
+            arm_obj.select_set(True)
+            context.view_layer.objects.active = arm_obj
+    except Exception:
+        pass
+
 def _convert_position(pos, scale):
     """UE (x,y,z) -> UEFormat/WuWa Blender space (x,-y,z) * scale."""
     x = float(pos[0]) * scale
@@ -730,6 +825,16 @@ def import_uemodel_file(
         scale = float(scale)
     except (TypeError, ValueError):
         scale = 0.01
+    if get_model_prefix(base_name) or get_model_prefix(
+            os.path.splitext(os.path.basename(filepath))[0]):
+        # Reference WuWa import settings, regardless of add-on prefs:
+        # UEFormat default scale, morph targets and sockets on,
+        # virtual bones and collision off (never imported here),
+        # reoriented bones with length 4.0.
+        scale = 0.01
+        reorient_bones = True
+        bone_length = 4.0
+        import_sockets = True
 
     created_objects = []
     created_meshes = []
@@ -857,6 +962,8 @@ def import_uemodel_file(
 
         if auto_setup_materials:
             _setup_materials(mesh_obj, filepath, options, search_dirs, custom_dir)
+
+        _apply_wuwa_import_layout(context, mesh_obj, arm_obj, base_name)
 
         return new_objs, mesh_objs, arm_obj
     except Exception:

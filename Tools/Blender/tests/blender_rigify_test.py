@@ -166,9 +166,9 @@ def main():
 
     rig = rig_builder.generate_rigify_rig(arm, bpy.context)
     assert rig is not None and rig.type == "ARMATURE"
-    assert rig.name == "RIG-R2T1TestMd10011_Armature", rig.name
+    assert rig.name == "RIG-Test", rig.name
     assert "ORG-Bone_Chest001" in rig.data.bones  # sanity check generated secondary bones
-    assert "ORG-Bip001LThighTwist.L" in rig.data.bones
+    assert "ORG-Bip001ThighTwist.L" in rig.data.bones
 
     # Original armature is removed by the WuWa workflow.
     assert "R2T1TestMd10011_Armature" not in bpy.data.objects
@@ -193,7 +193,7 @@ def main():
     eye_l = rig.data.bones.get("Eye.L")
     eye_r = rig.data.bones.get("Eye.R")
     assert eye_tracker and eye_l and eye_r
-    head_bone = rig.data.bones.get("Bip001Head") or rig.data.bones.get("ORG-head")
+    head_bone = rig.data.bones.get("ORG-head")
     assert head_bone is not None
     assert (eye_tracker.head_local - head_bone.head_local - Vector((0.0, -0.15, 0.03))).length < 1e-5
     assert (eye_l.head_local - eye_tracker.head_local - Vector((0.03, 0.0, 0.0))).length < 1e-5
@@ -248,20 +248,22 @@ def main():
             assert var.targets[0].bone_target == bone_name
             assert var.targets[0].transform_type == axis
 
-    # Mesh re-parenting, modifier target, vertex-group resolution, and weight transfer.
+    # Mesh re-parenting, modifier target, and weight transfer follow
+    # the reference workflow: every group is ORG- prefixed, twist
+    # weights move to DEF- groups, other groups stay ORG- (the ORG
+    # bones are the deform bones), and emptied source groups remain.
     assert mesh_obj.parent == rig
     arm_mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
     assert arm_mods and arm_mods[0].object == rig
-    assert abs(_group_weight(mesh_obj, "DEF-thigh.L", 0) - 0.75) < 1e-6
-    assert mesh_obj.vertex_groups.get("ORG-Bip001LThighTwist.L") is None
-    assert mesh_obj.vertex_groups.get("ORG-Bip001LThighTwist") is None
+    assert abs(_group_weight(mesh_obj, "DEF-thigh.L", 0) - 0.5) < 1e-6
+    assert mesh_obj.vertex_groups.get("ORG-Bip001ThighTwist.L") is not None
+    assert _group_weight(mesh_obj, "ORG-Bip001ThighTwist.L", 0) == 0.0
     assert _group_weight(mesh_obj, "DEF-upper_arm.L", 1) == 1.0
-    assert mesh_obj.vertex_groups.get("ORG-Bip001LUpArmTwist.L") is None
-    assert _group_weight(mesh_obj, "DEF-Pelvis", 0) == 1.0
-    assert _group_weight(mesh_obj, "DEF-head", 4) == 1.0
-    rig_bone_names = {b.name for b in rig.data.bones}
-    unresolved = [g.name for g in mesh_obj.vertex_groups if g.name not in rig_bone_names]
-    assert not unresolved, unresolved
+    assert mesh_obj.vertex_groups.get("ORG-Bip001UpArmTwist.L") is not None
+    assert _group_weight(mesh_obj, "ORG-Pelvis", 0) == 1.0
+    assert _group_weight(mesh_obj, "ORG-head", 4) == 1.0
+    assert mesh_obj.vertex_groups.get("DEF-Pelvis") is None
+    assert mesh_obj.vertex_groups.get("DEF-head") is None
 
     # Secondary collection groups.
     assert _membership(rig, "ORG-Bone_Chest001") == ["Breast / Tail"]
@@ -282,16 +284,13 @@ def main():
     assert any('ORG-toe_ik.L' in p and 'influence' in p for p in rig_driver_paths)
     assert any('ORG-toe_ik.R' in p and 'influence' in p for p in rig_driver_paths)
 
-    # Neck/head tweak helper bones.
-    assert "Bip001Neck._fk" in rig.data.bones and "Bip001Head._fk" in rig.data.bones
-    assert rig.data.bones["Bip001Neck"].parent.name == "Bip001Neck._fk"
-    assert rig.data.bones["Bip001Head"].parent.name == "Bip001Head._fk"
-    assert _membership(rig, "Bip001Neck._fk") == ["Torso (Tweak)"]
-    assert _membership(rig, "Bip001Head._fk") == ["Torso (Tweak)"]
-    assert _membership(rig, "Bip001Neck") == ["Torso"]
-    assert _membership(rig, "Bip001Head") == ["Torso"]
-    assert rig.pose.bones["Bip001Neck._fk"].custom_shape_transform == rig.pose.bones["Bip001Neck"]
-    assert rig.pose.bones["Bip001Head._fk"].custom_shape_transform == rig.pose.bones["Bip001Head"]
+    # No neck/head tweak helper bones: the reference workflow's tweak
+    # block looks for ORG-Bip001Neck/Head, which Rigify never creates,
+    # so ORG-neck/ORG-head keep their generated parents.
+    assert "Bip001Neck._fk" not in rig.data.bones
+    assert "Bip001Head._fk" not in rig.data.bones
+    assert "Bip001Head" not in rig.data.bones
+    assert "ORG-neck" in rig.data.bones and "ORG-head" in rig.data.bones
 
     # IK pole VIS bones moved to IK collections.
     for pole, col in (

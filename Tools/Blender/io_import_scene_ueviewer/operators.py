@@ -1327,7 +1327,15 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
         if arm_obj:
             arm_obj["ueviewer_folder"] = folder
 
-        if self.import_sibling_meshes:
+        # WuWa .uemodel imports follow the reference workflow: model
+        # only, no sibling parts and no auto-imported PSA animation
+        # pose on top of the fresh import.
+        is_wuwa_uemodel = (
+            filepath.lower().endswith(".uemodel")
+            and os.path.splitext(os.path.basename(filepath))[0].startswith(
+                ("R2T1", "NHT1", "NH_", "MB1", "ML1", "NA0", "NM0"))
+        )
+        if self.import_sibling_meshes and not is_wuwa_uemodel:
             cur_norm = os.path.normpath(filepath).lower()
             try:
                 for fname in sorted(os.listdir(folder)):
@@ -1353,7 +1361,7 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
                 print(f"[UEViewer] Failed to scan sibling models in {folder}: {ex}")
 
         total_actions = 0
-        if self.animation_mode != "NONE" and arm_obj:
+        if self.animation_mode != "NONE" and arm_obj and not is_wuwa_uemodel:
             psa_files = scan_folder_for_psa(folder, recursive=True)
             if psa_files:
                 try:

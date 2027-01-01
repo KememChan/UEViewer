@@ -99,6 +99,17 @@ def main():
     arm = _build_rig()
     mesh_obj = _build_mesh(arm)
 
+    # A second attached part (face/hair sibling) carrying its own
+    # combined shape keys must get the split + drivers too, not just
+    # the first mesh found.
+    face_obj = _build_mesh(arm)
+    face_obj.name = "Test_Face"
+    # Stale facial-bone constraint from an older UEViewer panel: the
+    # reference workflow drives expressions by shape keys only, so
+    # FP_* constraints must be removed, not stacked on top.
+    stale = arm.pose.bones["Eye.L"].constraints.new(type="TRANSFORM")
+    stale.name = "FP_stale_facial"
+
     assert rig_builder.create_face_panel(arm, bpy.context) is True
     bones = arm.data.bones
 
@@ -198,6 +209,14 @@ def main():
     assert "Eye.L" not in cols["FacePanel"].bones
     assert "FacePanelRoot" in cols["Others"].bones
     assert arm["face_panel_created"] is True
+
+    # Second mesh got its own split keys and drivers.
+    face_keys = face_obj.data.shape_keys.key_blocks
+    assert "E_Close.L" in face_keys and "E_Close.R" in face_keys
+    assert _driver(face_obj, "E_Smile_L").expression == "bone_var * 50"
+    assert not any(
+        con.name.startswith("FP_")
+        for pb in arm.pose.bones for con in pb.constraints)
 
     # Re-running is idempotent: no duplicate bones, drivers reset cleanly.
     bone_count = len(arm.data.bones)
