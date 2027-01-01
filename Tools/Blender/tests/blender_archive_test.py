@@ -49,12 +49,28 @@ def main():
             archive = Path(td) / "Anna.zip"
             with zipfile.ZipFile(archive, "w") as zf:
                 zf.writestr("Anna/R2T1AnnaMd10011.uemodel", model)
-                zf.writestr("Anna/R2T1AnnaMd10011_SMM.uemodel", b"tiny")
+                smm = tue.make_uemodel(
+                    name="R2T1AnnaMd10011_SMM",
+                    path="/Game/WuWa/R2T1AnnaMd10011_SMM", body=body)
+                zf.writestr("Anna/R2T1AnnaMd10011_SMM.uemodel", smm)
                 zf.writestr("Anna/Textures/T_R2T1AnnaMd10011_Skin.png", b"png")
                 zf.writestr("Anna/Materials/MI_AnnaBody.mat", "material")
+            # Script call: pick the main model (candidate 0) directly,
+            # the interactive path shows the selection dialog instead.
             result = bpy.ops.import_scene.ueviewer_archive(
-                filepath=str(archive))
+                filepath=str(archive), model_choice="0")
             assert result == {"FINISHED"}, result
+            meshes_before = len(
+                [o for o in bpy.data.objects if o.type == "MESH"])
+            # "ALL" imports every part, like the dialog's default.
+            result = bpy.ops.import_scene.ueviewer_archive(
+                filepath=str(archive), model_choice="ALL")
+            assert result == {"FINISHED"}, result
+            meshes_after = len(
+                [o for o in bpy.data.objects if o.type == "MESH"])
+            assert meshes_after >= meshes_before + 2, (
+                meshes_before, meshes_after,
+                [o.name for o in bpy.data.objects])
         # Main model identified (not the _SMM companion) and renamed
         # to the character by the WuWa import layout.
         assert "Anna" in bpy.data.objects, [o.name for o in bpy.data.objects]

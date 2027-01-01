@@ -1391,10 +1391,17 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class UEVIEWER_PG_archive_candidate(bpy.types.PropertyGroup):
+    """One model found inside an archive, for the selection dialog."""
+    name: StringProperty()
+    path: StringProperty()
+    selected: BoolProperty(name="Import", default=True)
+
+
 class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
     """Smart-import a character pack (.zip/.7z/.rar): extract it, identify
-    the main model automatically, and import it with materials/textures.
-    Also used for drag-and-drop onto the Blender window."""
+    the models inside, let the user pick when there are several, and
+    import with materials/textures. Also used for drag-and-drop."""
     bl_idname = "import_scene.ueviewer_archive"
     bl_label = "Import Character Archive (UEViewer Smart Import)"
     bl_options = {"REGISTER", "UNDO"}
@@ -1406,25 +1413,101 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
     files: CollectionProperty(
         type=bpy.types.OperatorFileListElement, options={"HIDDEN"})
 
+    # Script API: "ALL" or a candidate index (main model first).
+    # Interactive use goes through the candidates checklist below.
+    model_choice: StringProperty(default="ALL", options={"HIDDEN"})
+    candidates: CollectionProperty(
+        type=UEVIEWER_PG_archive_candidate, options={"HIDDEN"})
+
+    def _archive_paths(self):
+        try:
+            from . import archive_import
+        except ImportError:
+            import archive_import
+        paths = []
+        if self.files and self.directory:
+            for entry in self.files:
+                path = os.path.join(self.directory, entry.name)
+                if archive_import.is_archive(path):
+                    paths.append(path)
+        if not paths and self.filepath:
+            paths = [self.filepath]
+        return paths
+
+    def invoke(self, context, event):
+        archive_paths = self._archive_paths()
+        if not archive_paths:
+            # No file yet: open the file selector; execute() then
+            # re-invokes the selection dialog if needed.
+            self._from_file_selector = True
+            return super().invoke(context, event)
+        if len(archive_paths) == 1:
+            try:
+                from . import archive_import
+            except ImportError:
+                import archive_import
+            try:
+                prepared = archive_import.prepare_archive_import(
+                    archive_paths[0])
+            except Exception as exc:
+                self.report({"ERROR"}, f"Archive import failed: {exc}")
+                return {"CANCELLED"}
+            self._prepared = prepared
+            self._candidates = prepared["candidates"]
+            main_stem = os.path.splitext(
+                os.path.basename(prepared["model"]))[0]
+            try:
+                from . import ueformat_import
+                self._character = ueformat_import.extract_character_name(
+                    main_stem)
+            except Exception:
+                self._character = main_stem
+            if len(self._candidates) > 1:
+                self.candidates.clear()
+                for path in self._candidates:
+                    entry = self.candidates.add()
+                    stem = os.path.splitext(os.path.basename(path))[0]
+                    folder = os.path.basename(os.path.dirname(path))
+                    entry.name = (
+                        "%s - %s" % (stem, folder) if folder else stem)
+                    entry.path = path
+                    entry.selected = True
+                return context.window_manager.invoke_props_dialog(
+                    self, width=420, title="%s has several models"
+                    % os.path.basename(archive_paths[0]))
+        return self.execute(context)
+
+    def draw(self, context):
+        layout = self.layout
+        character = getattr(self, "_character", "") or "Character"
+        layout.label(
+            text="%s (all %d parts) — uncheck to skip"
+            % (character, len(self.candidates)), icon="MESH_DATA")
+        col = layout.column(align=True)
+        for entry in self.candidates:
+            row = col.row(align=True)
+            row.prop(entry, "selected", text="")
+            row.label(text=entry.name, icon="OUTLINER_OB_MESH")
+
     def execute(self, context):
         try:
             from . import archive_import
         except ImportError:
             import archive_import
 
-        # Drag-and-drop / multi-select pass directory + files; the file
-        # dialog and scripts pass a single filepath.
-        archive_paths = []
-        if self.files and self.directory:
-            for entry in self.files:
-                path = os.path.join(self.directory, entry.name)
-                if archive_import.is_archive(path):
-                    archive_paths.append(path)
-        if not archive_paths and self.filepath:
-            archive_paths = [self.filepath]
+        archive_paths = self._archive_paths()
         if not archive_paths:
             self.report({"ERROR"}, "No .zip/.7z/.rar archive selected.")
             return {"CANCELLED"}
+
+        # Coming from the file selector with a multi-model archive:
+        # show the selection dialog first (drag-and-drop already did).
+        # Direct script calls skip the dialog and use model_choice
+        # ("ALL" or a candidate index, main model first).
+        if (len(archive_paths) == 1
+                and getattr(self, "_from_file_selector", False)
+                and not getattr(self, "_prepared", None)):
+            return self.invoke(context, None)
 
         props = getattr(context.scene, "ueviewer_props", None)
         opts = material_builder.options_from_props(props)
@@ -1438,49 +1521,68 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
 
         imported_any = False
         for archive_path in archive_paths:
-            try:
-                prepared = archive_import.prepare_archive_import(archive_path)
-            except Exception as exc:
-                self.report({"ERROR"}, f"Archive import failed: {exc}")
-                continue
-            model_path = prepared["model"]
+            prepared = getattr(self, "_prepared", None)
+            if prepared is None or len(archive_paths) > 1:
+                try:
+                    prepared = archive_import.prepare_archive_import(
+                        archive_path)
+                except Exception as exc:
+                    self.report({"ERROR"}, f"Archive import failed: {exc}")
+                    continue
+            candidates = prepared["candidates"]
+            if len(archive_paths) == 1 and len(self.candidates) > 1:
+                model_paths = [
+                    entry.path for entry in self.candidates if entry.selected]
+                if not model_paths:
+                    self.report(
+                        {"ERROR"}, "No model selected from the archive.")
+                    continue
+            elif len(archive_paths) == 1 and len(candidates) > 1:
+                if self.model_choice == "ALL":
+                    model_paths = list(candidates)
+                else:
+                    model_paths = [candidates[int(self.model_choice)]]
+            else:
+                model_paths = [prepared["model"]]
             print(
-                "[UEViewer] Archive %s -> identified model %s "
+                "[UEViewer] Archive %s -> importing %s "
                 "(%d candidate(s), %d texture(s), %d material file(s))"
                 % (os.path.basename(archive_path),
-                   os.path.relpath(model_path, prepared["root"]),
-                   len(prepared["candidates"]), prepared["textures"],
+                   ", ".join(os.path.basename(m) for m in model_paths),
+                   len(candidates), prepared["textures"],
                    prepared["materials"]))
-            search_dirs = material_builder.collect_search_directories(model_path)
-            try:
-                material_builder.clear_caches()
-                imported_objs, _mesh_objs, arm_obj = import_model_file(
-                    model_path,
-                    context,
-                    scale=scale,
-                    auto_setup_materials=auto_materials,
-                    options=opts,
-                    search_dirs=search_dirs,
-                )
-            except Exception as exc:
+            for model_path in model_paths:
+                search_dirs = material_builder.collect_search_directories(
+                    model_path)
+                try:
+                    material_builder.clear_caches()
+                    imported_objs, _mesh_objs, arm_obj = import_model_file(
+                        model_path,
+                        context,
+                        scale=scale,
+                        auto_setup_materials=auto_materials,
+                        options=opts,
+                        search_dirs=search_dirs,
+                    )
+                except Exception as exc:
+                    self.report(
+                        {"ERROR"},
+                        f"Failed to import {os.path.basename(model_path)} "
+                        f"from {os.path.basename(archive_path)}: {exc}")
+                    continue
+                if props:
+                    props.last_imported_folder = os.path.dirname(model_path)
+                if arm_obj:
+                    arm_obj["ueviewer_folder"] = os.path.dirname(model_path)
+                    arm_obj["ueviewer_source_archive"] = archive_path
+                if auto_frame and imported_objs:
+                    frame_viewport_on_objects(context, imported_objs)
+                imported_any = True
                 self.report(
-                    {"ERROR"},
-                    f"Failed to import {os.path.basename(model_path)} "
-                    f"from {os.path.basename(archive_path)}: {exc}")
-                continue
-            if props:
-                props.last_imported_folder = os.path.dirname(model_path)
-            if arm_obj:
-                arm_obj["ueviewer_folder"] = os.path.dirname(model_path)
-                arm_obj["ueviewer_source_archive"] = archive_path
-            if auto_frame and imported_objs:
-                frame_viewport_on_objects(context, imported_objs)
-            imported_any = True
-            self.report(
-                {"INFO"},
-                "Smart-imported %s from %s (%d texture(s) found)."
-                % (os.path.basename(model_path),
-                   os.path.basename(archive_path), prepared["textures"]))
+                    {"INFO"},
+                    "Smart-imported %s from %s (%d texture(s) found)."
+                    % (os.path.basename(model_path),
+                       os.path.basename(archive_path), prepared["textures"]))
         material_builder.clear_caches()
         return {"FINISHED"} if imported_any else {"CANCELLED"}
 
