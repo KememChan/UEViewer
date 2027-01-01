@@ -75,6 +75,43 @@ def main():
         # to the character by the WuWa import layout.
         assert "Anna" in bpy.data.objects, [o.name for o in bpy.data.objects]
         assert bpy.data.objects["Anna"].type == "MESH"
+
+        # Nested-folder multi-part pack: Cordelia.zip > Cordelia/ >
+        # Body/Face/Hair/Hat parts, each with the same skeleton.
+        # All parts import, share one Cordelia_Skeleton armature and
+        # land in a Cordelia collection.
+        part_body = tue.attrset([
+            ("LODS", tue.i32(1) + tue.make_lod("LOD0", True)),
+            ("SKELETON", tue.make_skeleton(False)),
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "Cordelia.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                for part in ("Body01", "Face01", "Hair01", "Hat01"):
+                    name = "Cordelia_" + part
+                    zf.writestr(
+                        "Cordelia/%s.uemodel" % name,
+                        tue.make_uemodel(
+                            name=name, path="/Game/%s" % name,
+                            body=part_body))
+                zf.writestr("Cordelia/Textures/T_Cordelia.png", b"png")
+                zf.writestr("Cordelia/Materials/MI_Cordelia.mat", "mat")
+            result = bpy.ops.import_scene.ueviewer_archive(
+                filepath=str(archive), model_choice="ALL")
+            assert result == {"FINISHED"}, result
+        collection = bpy.data.collections.get("Cordelia")
+        assert collection is not None, [c.name for c in bpy.data.collections]
+        part_meshes = [
+            o for o in collection.objects
+            if o.type == "MESH" and o.name.startswith("Cordelia_")]
+        assert len(part_meshes) == 4, [o.name for o in collection.objects]
+        armatures = [
+            o for o in collection.objects if o.type == "ARMATURE"]
+        assert len(armatures) == 1, [o.name for o in armatures]
+        assert armatures[0].name == "Cordelia_Skeleton", armatures[0].name
+        for mesh_obj in part_meshes:
+            mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
+            assert mods and mods[0].object == armatures[0], mesh_obj.name
     finally:
         addon.unregister()
     print("ARCHIVE TEST OK")

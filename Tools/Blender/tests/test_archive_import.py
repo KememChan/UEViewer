@@ -48,6 +48,29 @@ class TestArchiveImport(unittest.TestCase):
             self.assertTrue(
                 (Path(prepared["model"]).parent / "Materials").is_dir())
 
+    def test_nested_folder_multi_part_pack(self):
+        # Cordelia.zip > Cordelia/ > Body/Face/Hair/Hat parts.
+        entries = {
+            "Cordelia/Materials/MI_Cordelia.mat": "material",
+            "Cordelia/Textures/T_Cordelia.png": b"png",
+            "Cordelia/Cordelia_Body01.uemodel": b"x" * 4096,
+            "Cordelia/Cordelia_Face01.uemodel": b"x" * 512,
+            "Cordelia/Cordelia_Hair01.uemodel": b"x" * 1024,
+            "Cordelia/Cordelia_Hat01.uemodel": b"x" * 128,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "Cordelia.zip"
+            _write_zip(archive, entries)
+            prepared = archive_import.prepare_archive_import(
+                str(archive), cache_root=str(Path(td) / "cache"))
+            self.assertEqual(prepared["character"], "Cordelia")
+            self.assertEqual(
+                Path(prepared["model"]).name, "Cordelia_Body01.uemodel")
+            self.assertEqual(len(prepared["candidates"]), 4)
+            self.assertEqual(
+                archive_import.character_name_for_candidates(
+                    prepared["candidates"]), "Cordelia")
+
     def test_extraction_is_cached(self):
         with tempfile.TemporaryDirectory() as td:
             archive = Path(td) / "Anna.zip"

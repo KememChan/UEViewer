@@ -1454,14 +1454,7 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
                 return {"CANCELLED"}
             self._prepared = prepared
             self._candidates = prepared["candidates"]
-            main_stem = os.path.splitext(
-                os.path.basename(prepared["model"]))[0]
-            try:
-                from . import ueformat_import
-                self._character = ueformat_import.extract_character_name(
-                    main_stem)
-            except Exception:
-                self._character = main_stem
+            self._character = prepared.get("character") or "Character"
             if len(self._candidates) > 1:
                 self.candidates.clear()
                 for path in self._candidates:
@@ -1551,6 +1544,7 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
                    ", ".join(os.path.basename(m) for m in model_paths),
                    len(candidates), prepared["textures"],
                    prepared["materials"]))
+            imported_groups = []
             for model_path in model_paths:
                 search_dirs = material_builder.collect_search_directories(
                     model_path)
@@ -1575,6 +1569,7 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
                 if arm_obj:
                     arm_obj["ueviewer_folder"] = os.path.dirname(model_path)
                     arm_obj["ueviewer_source_archive"] = archive_path
+                imported_groups.append((imported_objs, arm_obj))
                 if auto_frame and imported_objs:
                     frame_viewport_on_objects(context, imported_objs)
                 imported_any = True
@@ -1583,8 +1578,68 @@ class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
                     "Smart-imported %s from %s (%d texture(s) found)."
                     % (os.path.basename(model_path),
                        os.path.basename(archive_path), prepared["textures"]))
+            if len(imported_groups) > 1:
+                _group_archive_parts(
+                    context, imported_groups,
+                    prepared.get("character") or "Character")
         material_builder.clear_caches()
         return {"FINISHED"} if imported_any else {"CANCELLED"}
+
+
+def _group_archive_parts(context, imported_groups, character):
+    """Group multi-part archive imports (nested-folder packs).
+
+    Parts like Cordelia_Body01/Face01/Hair01/Hat01 each import with
+    their own copy of the same skeleton. Retarget every part mesh to
+    the first part's armature, drop the duplicate armatures, rename
+    the shared one ``<Character>_Skeleton`` and put everything in a
+    ``<Character>`` collection so Rigify works on the whole character.
+    """
+    armatures = [arm for _objs, arm in imported_groups if arm is not None]
+    shared = armatures[0] if armatures else None
+    if shared is not None:
+        shared_bones = {bone.name for bone in shared.data.bones}
+        for duplicate in armatures[1:]:
+            if {bone.name for bone in duplicate.data.bones} != shared_bones:
+                continue
+            for obj in list(bpy.data.objects):
+                if obj.type != "MESH":
+                    continue
+                retargeted = False
+                for mod in obj.modifiers:
+                    if mod.type == "ARMATURE" and mod.object == duplicate:
+                        mod.object = shared
+                        retargeted = True
+                if obj.parent == duplicate:
+                    world = obj.matrix_world.copy()
+                    obj.parent = shared
+                    obj.matrix_parent_inverse = (
+                        shared.matrix_world.inverted())
+                    obj.matrix_world = world
+                    retargeted = True
+                if retargeted:
+                    print("[UEViewer] Retargeted %s to shared skeleton %s"
+                          % (obj.name, shared.name))
+            bpy.data.objects.remove(duplicate, do_unlink=True)
+        if not shared.name.endswith("_Skeleton"):
+            shared.name = character + "_Skeleton"
+    collection = bpy.data.collections.get(character)
+    if collection is None:
+        collection = bpy.data.collections.new(character)
+        context.scene.collection.children.link(collection)
+    for imported_objs, _arm in imported_groups:
+        for obj in imported_objs:
+            try:
+                if obj.name not in bpy.data.objects:
+                    continue
+            except ReferenceError:
+                continue  # duplicate armature removed above
+            if obj.name not in collection.objects:
+                collection.objects.link(obj)
+            for coll in list(obj.users_collection):
+                if coll != collection:
+                    coll.objects.unlink(obj)
+    context.view_layer.update()
 
 
 class UEVIEWER_FH_archive(bpy.types.FileHandler):

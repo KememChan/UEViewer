@@ -261,6 +261,38 @@ def find_model_candidates(root):
     return candidates
 
 
+
+_PART_SUFFIX_RE = re.compile(
+    r"_(body|face|hair|hat|head|cloth|outfit|weapon|smm|lod\d+)"
+    r"\d*$", re.IGNORECASE)
+
+
+def character_name_for_candidates(candidates, root=None):
+    """Best character name for a set of model candidates.
+
+    Handles WuWa names (``R2T1AnnaMd10011`` -> ``Anna``) and nested
+    multi-part packs (``Cordelia/Cordelia_Body01.uemodel`` + Face/Hair/
+    Hat parts -> ``Cordelia``, from the shared folder/prefix).
+    """
+    if not candidates:
+        return "Character"
+    stems = [os.path.splitext(os.path.basename(c))[0] for c in candidates]
+    match = re.search(r"R2T1(.+?)Md\d+", stems[0])
+    if match:
+        return match.group(1).title()
+    folders = [os.path.basename(os.path.dirname(c)) for c in candidates]
+    if folders and len(set(folders)) == 1 and folders[0]:
+        folder = folders[0]
+        if all(s.lower().startswith(folder.lower()) for s in stems):
+            return folder
+    stripped = [_PART_SUFFIX_RE.sub("", s) for s in stems]
+    if len(set(stripped)) == 1 and stripped[0]:
+        return stripped[0]
+    common = os.path.commonprefix(stems).rstrip("_- ")
+    if common and len(candidates) > 1:
+        return common
+    return stripped[0] or stems[0]
+
 def prepare_archive_import(archive_path, cache_root=None, _depth=0):
     """Extract an archive and identify its main model.
 
@@ -298,6 +330,7 @@ def prepare_archive_import(archive_path, cache_root=None, _depth=0):
                 animations += 1
     return {
         "root": root,
+        "character": character_name_for_candidates(candidates, root),
         "model": candidates[0],
         "candidates": candidates,
         "textures": textures,
