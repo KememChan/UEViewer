@@ -1585,98 +1585,256 @@ def ensure_shape_keys(char_mesh):
             char_mesh.shape_key_add(name=sk_name)
 
 
-def setup_face_panel_drivers(rig_obj, char_mesh, scale=1.0):
-    """Sets up drivers for the on-face controller bones on shape keys."""
+PRESERVED_PUPIL_SHAPE_KEYS = {
+    "Pupil_Up", "Pupil_Down", "Pupil_R", "Pupil_L", "Pupil_Scale",
+    "Pupil_Up.L", "Pupil_Up.R", "Pupil_Down.L", "Pupil_Down.R",
+    "Pupil_R.L", "Pupil_R.R", "Pupil_L.L", "Pupil_L.R",
+}
+
+# Combined (both-eye / both-corner) shape keys that the face panel splits
+# into per-side keys before wiring the per-side controllers.
+FACE_PANEL_SPLIT_SHAPE_KEYS = [
+    "E_Close", "E_Anger", "E_Sad", "E_Focus", "E_Insipid", "P_M_Scale_Add",
+]
+
+
+def _shape_key_max_delta(key_block, basis):
+    return max(
+        ((key_block.data[i].co - basis.data[i].co).length
+         for i in range(len(basis.data))),
+        default=0.0,
+    )
+
+
+def split_face_panel_shape_keys(char_mesh):
+    """Split combined facial shape keys into .L/.R keys by vertex side.
+
+    WuWa space uses +X = character left, so vertices with x >= 0 feed the
+    .L key and the rest feed .R. Existing per-side keys with real deltas
+    are left alone; empty ones (e.g. created by ensure_shape_keys on an
+    earlier run) are refilled from the combined source key.
+    """
     if not char_mesh or not char_mesh.data.shape_keys:
         return
+    keys = char_mesh.data.shape_keys.key_blocks
+    basis = char_mesh.data.shape_keys.reference_key
+    for source_name in FACE_PANEL_SPLIT_SHAPE_KEYS:
+        source = keys.get(source_name)
+        if source is None or _shape_key_max_delta(source, basis) <= 1e-9:
+            continue
+        sides = {}
+        for suffix in (".L", ".R"):
+            key = keys.get(source_name + suffix)
+            if key is None:
+                key = char_mesh.shape_key_add(
+                    name=source_name + suffix, from_mix=False)
+            sides[suffix] = key
+        if all(_shape_key_max_delta(k, basis) > 1e-9
+               for k in sides.values()):
+            continue
+        for i in range(len(basis.data)):
+            base_co = basis.data[i].co
+            delta = source.data[i].co - base_co
+            if base_co.x >= 0.0:
+                sides[".L"].data[i].co = base_co + delta
+                sides[".R"].data[i].co = base_co
+            else:
+                sides[".R"].data[i].co = base_co + delta
+                sides[".L"].data[i].co = base_co
 
+
+def _delete_non_preserved_shape_key_drivers(char_mesh):
+    if not char_mesh or not char_mesh.data.shape_keys:
+        return
+    for key_block in char_mesh.data.shape_keys.key_blocks:
+        if key_block.name not in PRESERVED_PUPIL_SHAPE_KEYS:
+            key_block.driver_remove('value')
+
+
+def setup_face_panel_drivers(rig_obj, char_mesh, scale=1.0):
+    """Wire face panel controllers to shape keys.
+
+    Layout and driver ranges follow the Create Face Panel workflow from
+    fnoji/Blender-WuWa-Character-Setup (create_face_panel.py), scaled by
+    ``scale`` so centimetre-unit models keep the same relative ranges.
+    At scale 1.0 the expressions match that workflow exactly.
+    """
+    if not char_mesh or not char_mesh.data.shape_keys:
+        return
+    blocks = char_mesh.data.shape_keys.key_blocks
     pbones = rig_obj.pose.bones
+    s = scale if scale else 1.0
 
-    # 1. Eyebrow shapes
-    b_names = ["B_Anger", "B_Happy", "B_Cheerful", "B_Sad", "B_Flat", "B_Inside_Add"]
-    for bname in b_names:
-        if bname in pbones and bname in char_mesh.data.shape_keys.key_blocks:
-            sk = char_mesh.data.shape_keys.key_blocks[bname]
-            sk.driver_remove('value')
-            d = sk.driver_add('value').driver
-            d.type = 'SCRIPTED'
-            var = d.variables.new()
-            var.name = 'bone_y'
+    def num(value):
+        return f"{value:.6g}"
+
+    def add_driver(shape_key_name, bone_name, expression,
+                   data_path=None, transform_type=None, extra_vars=()):
+        if bone_name not in pbones or shape_key_name not in blocks:
+            return
+        shape_key = blocks[shape_key_name]
+        shape_key.driver_remove('value')
+        driver = shape_key.driver_add('value').driver
+        driver.type = 'SCRIPTED'
+        var = driver.variables.new()
+        if transform_type:
+            var.name = 'bone_' + transform_type[-1].lower()
+            var.type = 'TRANSFORMS'
             var.targets[0].id = rig_obj
-            var.targets[0].data_path = f'pose.bones["{bname}"].location.y'
-            d.expression = f"max(min(bone_y / {0.02 * scale:.4f}, 1), 0)"
+            var.targets[0].bone_target = bone_name
+            var.targets[0].transform_type = transform_type
+            var.targets[0].transform_space = 'LOCAL_SPACE'
+        else:
+            var.name = ('scale_val' if data_path.startswith('scale.')
+                        else 'z_val')
+            var.targets[0].id = rig_obj
+            var.targets[0].data_path = (
+                f'pose.bones["{bone_name}"].{data_path}')
+        for var_name, var_id, var_path in extra_vars:
+            extra = driver.variables.new()
+            extra.name = var_name
+            if var_id is not None:
+                extra.targets[0].id_type = 'KEY'
+                extra.targets[0].id = var_id
+            else:
+                extra.targets[0].id = rig_obj
+            extra.targets[0].data_path = var_path
+        driver.expression = expression
+        return var.name
 
-    # 2. Eye expression shapes
-    eye_shape_map = {
+    def loc_driver(shape_key_name, bone_name, axis, expression):
+        # Expression is written with the placeholder {v} for the variable.
+        if bone_name not in pbones or shape_key_name not in blocks:
+            return
+        shape_key = blocks[shape_key_name]
+        shape_key.driver_remove('value')
+        driver = shape_key.driver_add('value').driver
+        driver.type = 'SCRIPTED'
+        var = driver.variables.new()
+        var.name = 'bone_var'
+        var.targets[0].id = rig_obj
+        var.targets[0].data_path = f'pose.bones["{bone_name}"].location.{axis}'
+        driver.expression = expression.format(v='bone_var')
+
+    # 1. Eye-fan, eyebrow and EyeScale sliders: local Y * 50.
+    slider_map = {
         "Smile.L": "E_Smile_L", "Smile.R": "E_Smile_R",
         "Anger.L": "E_Anger.L", "Anger.R": "E_Anger.R",
         "Sad.L": "E_Sad.L", "Sad.R": "E_Sad.R",
         "Focus.L": "E_Focus.L", "Focus.R": "E_Focus.R",
         "Insipid.L": "E_Insipid.L", "Insipid.R": "E_Insipid.R",
+        "B_Anger": "B_Anger", "B_Happy": "B_Happy",
+        "B_Cheerful": "B_Cheerful", "B_Sad": "B_Sad",
+        "B_Flat": "B_Flat", "B_Inside_Add": "B_Inside_Add",
         "EyeScale": "E_Blephar",
     }
-    for bname, sk_name in eye_shape_map.items():
-        if bname in pbones and sk_name in char_mesh.data.shape_keys.key_blocks:
-            sk = char_mesh.data.shape_keys.key_blocks[sk_name]
-            sk.driver_remove('value')
-            d = sk.driver_add('value').driver
-            d.type = 'SCRIPTED'
-            var = d.variables.new()
-            var.name = 'bone_y'
+    for bone_name, shape_key_name in slider_map.items():
+        loc_driver(shape_key_name, bone_name, 'y',
+                   "{v} * " + num(50.0 / s))
+
+    # 2. Mouth corners: Y smiles/ennui, X scales/stretches.
+    for bone_name, smile, ennui, x_pos, x_neg in (
+        ("Mouth.L", "M_Smile_L", "M_Ennui_L", "P_M_L_Add", "P_M_Scale_Add.L"),
+        ("Mouth.R", "M_Smile_R", "M_Ennui_R", "P_M_Scale_Add.R", "P_M_R_Add"),
+    ):
+        loc_driver(smile, bone_name, 'y',
+                   "max({v} * " + num(50.0 / s) + ", 0)")
+        loc_driver(ennui, bone_name, 'y',
+                   "max(-{v} * " + num(50.0 / s) + ", 0)")
+        loc_driver(x_pos, bone_name, 'x',
+                   "max(min({v} / " + num(0.01 * s) + ", 1), 0)")
+        loc_driver(x_neg, bone_name, 'x',
+                   "max(min(-{v} / " + num(0.01 * s) + ", 1), 0)")
+
+    # 3. Eye close / pupil scale / stare from controller scale.
+    for bone_name, shape_key_name, axis in (
+        ("EyeTracker", "E_Close", 'y'),
+        ("Eye.L", "E_Close.L", 'y'),
+        ("Eye.R", "E_Close.R", 'y'),
+        ("EyeScale", "Pupil_Scale", 'x'),
+    ):
+        add_driver(shape_key_name, bone_name, "(1 - scale_val) * 2",
+                   data_path=f"scale.{axis}")
+    add_driver("E_Stare", "EyeTracker",
+               "max(min((scale_val - 1) * 2, 1), 0)", data_path="scale.y")
+
+    # 4. Mouth vowels from the Mouth controller, damped by the O shape,
+    #    plus O itself from Mouth scale.
+    if "Mouth" in pbones and "O" in blocks:
+        shape_keys_id = char_mesh.data.shape_keys
+        for shape_key_name, axis, direction in (
+            ("E", 'x', -1), ("I", 'x', 1), ("A", 'y', 1), ("U", 'y', -1),
+        ):
+            if shape_key_name not in blocks:
+                continue
+            shape_key = blocks[shape_key_name]
+            shape_key.driver_remove('value')
+            driver = shape_key.driver_add('value').driver
+            driver.type = 'SCRIPTED'
+            var = driver.variables.new()
+            var.name = 'coord'
             var.targets[0].id = rig_obj
-            var.targets[0].data_path = f'pose.bones["{bname}"].location.y'
-            d.expression = f"max(min(bone_y / {0.02 * scale:.4f}, 1), 0)"
-
-    # 3. Mouth expression shapes
-    mouth_vowels = ["Aa", "M_OpenSmall", "M_Laugh", "M_Scared", "M_ScaredTooth", "M_Anger", "M_Trapezoid", "M_Nutcracker", "M_O", "M_A"]
-    for bname in mouth_vowels:
-        if bname in pbones and bname in char_mesh.data.shape_keys.key_blocks:
-            sk = char_mesh.data.shape_keys.key_blocks[bname]
-            sk.driver_remove('value')
-            d = sk.driver_add('value').driver
-            d.type = 'SCRIPTED'
-            var = d.variables.new()
-            var.name = 'bone_y'
+            var.targets[0].data_path = f'pose.bones["Mouth"].location.{axis}'
+            var_o = driver.variables.new()
+            var_o.name = 'oval'
+            var_o.targets[0].id_type = 'KEY'
+            var_o.targets[0].id = shape_keys_id
+            var_o.targets[0].data_path = 'key_blocks["O"].value'
+            expr = ("(1 - oval * 0.6) * "
+                    f"max(min(({direction} * coord) / {num(0.02 * s)}, 1), 0)")
+            if shape_key_name in ("E", "I"):
+                var_y = driver.variables.new()
+                var_y.name = 'yval'
+                var_y.targets[0].id = rig_obj
+                var_y.targets[0].data_path = 'pose.bones["Mouth"].location.y'
+                expr = ("(1 - oval * 0.6) * "
+                        f"(1 - min(abs(yval) / {num(0.02 * s)}, 1)) * "
+                        f"max(min(({direction} * coord) / {num(0.02 * s)}, 1), 0)")
+            driver.expression = expr
+        o_key = blocks["O"]
+        o_key.driver_remove('value')
+        driver = o_key.driver_add('value').driver
+        driver.type = 'SCRIPTED'
+        for axis in ('x', 'y', 'z'):
+            var = driver.variables.new()
+            var.name = f"s_{axis}"
             var.targets[0].id = rig_obj
-            var.targets[0].data_path = f'pose.bones["{bname}"].location.y'
-            d.expression = f"max(min(bone_y / {0.02 * scale:.4f}, 1), 0)"
+            var.targets[0].data_path = f'pose.bones["Mouth"].scale.{axis}'
+        driver.expression = (
+            "max(min(((abs(s_x) + abs(s_y) + abs(s_z)) / 3 - 1) / 0.5, 1), 0)")
 
-    # 4. Eyebrows master bracket
-    if "Eyebrows" in pbones:
-        for sk_name, dir_mult in [("B_Up_Add", 1.0), ("B_Down_Add", -1.0)]:
-            if sk_name in char_mesh.data.shape_keys.key_blocks:
-                sk = char_mesh.data.shape_keys.key_blocks[sk_name]
-                sk.driver_remove('value')
-                d = sk.driver_add('value').driver
-                d.type = 'SCRIPTED'
-                var = d.variables.new()
-                var.name = 'yval'
-                var.targets[0].id = rig_obj
-                var.targets[0].data_path = 'pose.bones["Eyebrows"].location.y'
-                d.expression = f"max(min(({dir_mult} * yval) / {0.01 * scale:.4f}, 1), 0)"
+    # 5. Mouth expression sliders.
+    for bone_name in ("Aa", "M_OpenSmall", "M_Laugh", "M_Scared",
+                      "M_ScaredTooth", "M_Anger", "M_Trapezoid",
+                      "M_Nutcracker", "M_O", "M_A"):
+        loc_driver(bone_name, bone_name, 'y',
+                   "max(min({v} / " + num(0.02 * s) + ", 1), 0)")
 
-    # 5. Pupil tracking
-    for side in [".L", ".R"]:
-        eye_bname = f"Eye{side}"
-        if eye_bname in pbones:
-            limit_val = 0.05 * scale
-            for prefix, axis, expr in [
-                ("Pupil_L", "x", f"max(min(val / {limit_val:.4f}, 1), 0) if val > 0 else 0"),
-                ("Pupil_R", "x", f"max(min(-val / {limit_val:.4f}, 1), 0) if val < 0 else 0"),
-                ("Pupil_Up", "y", f"max(min(val / {limit_val:.4f}, 1), 0) if val > 0 else 0"),
-                ("Pupil_Down", "y", f"max(min(-val / {limit_val:.4f}, 1), 0) if val < 0 else 0"),
-            ]:
-                sk_name = f"{prefix}{side}"
-                if sk_name in char_mesh.data.shape_keys.key_blocks:
-                    sk = char_mesh.data.shape_keys.key_blocks[sk_name]
-                    sk.driver_remove('value')
-                    d = sk.driver_add('value').driver
-                    d.type = 'SCRIPTED'
-                    var = d.variables.new()
-                    var.name = 'val'
-                    var.targets[0].id = rig_obj
-                    var.targets[0].data_path = f'pose.bones["{eye_bname}"].location.{axis}'
-                    d.expression = expr
+    # 6. Eyebrows bracket: Y raises/lowers, Z rotation tilts.
+    loc_driver("B_Up_Add", "Eyebrows", 'y',
+               "max(min({v} / " + num(0.01 * s) + ", 1), 0)")
+    loc_driver("B_Down_Add", "Eyebrows", 'y',
+               "max(min(-{v} / " + num(0.01 * s) + ", 1), 0)")
+    max_radians = math.radians(10)
+    for shape_key_name, direction in (("B_AH_L", -1), ("B_AH_R", 1)):
+        add_driver(shape_key_name, "Eyebrows",
+                   f"max(min(({direction} * z_val) / {max_radians:.5f}, 1), 0)",
+                   data_path="rotation_euler.z")
+
+    # 7. Pupil movement: master EyeTracker plus per-eye controllers.
+    pupil_map = {
+        "Pupil_L": ("LOC_X", "max(min((bone_x * {k}), 1), 0) if bone_x > 0 else 0"),
+        "Pupil_R": ("LOC_X", "max(min((-bone_x * {k}), 1), 0) if bone_x < 0 else 0"),
+        "Pupil_Up": ("LOC_Y", "max(min((bone_y * {k}), 1), 0) if bone_y > 0 else 0"),
+        "Pupil_Down": ("LOC_Y", "max(min((-bone_y * {k}), 1), 0) if bone_y < 0 else 0"),
+    }
+    for prefix, (axis, expr) in pupil_map.items():
+        expression = expr.format(k=num(10.0 / s))
+        add_driver(prefix, "EyeTracker", expression, transform_type=axis)
+        for suffix in (".L", ".R"):
+            add_driver(prefix + suffix, "Eye" + suffix, expression,
+                       transform_type=axis)
+
 
 
 def setup_facial_bone_constraints(rig_obj, scale=1.0):
@@ -1718,7 +1876,7 @@ def setup_facial_bone_constraints(rig_obj, scale=1.0):
             con.to_min_y, con.to_max_y = to_range
         elif to_axis == 'Z':
             con.to_min_z, con.to_max_z = to_range
-        con.use_motion_extrapolate = True
+        con.use_motion_extrapolate = False
 
     # 1. Eyebrows master bracket (local Y is vertical UP/DOWN)
     # Left: UP is +Y. Right: UP is -Y.
@@ -1857,14 +2015,26 @@ def setup_facial_bone_constraints(rig_obj, scale=1.0):
 
 
 def create_face_panel(rig_obj, context):
-    """
-    Constructs the exact interactive on-face Face Panel (matching reference screenshot)
-    with eye fans, eyebrows bracket, mouth panel, custom bone shapes, and drivers.
+    """Create the interactive face panel on a Rigify rig.
+
+    Bone layout, custom shapes, transform limits and drivers follow the
+    Create Face Panel workflow from fnoji/Blender-WuWa-Character-Setup
+    (wutheringwaves_setup/create_face_panel.py): the panel is built at
+    the EyeTracker position created by the Rigify step, with eye fans,
+    an eyebrows bracket with sliders, and a mouth panel. Offsets are
+    multiplied by a scale factor derived from head height so
+    centimetre-unit models get the same relative panel; at scale 1.0
+    the geometry matches that workflow exactly.
+
+    UEViewer additionally constrains the ORG-Facial_* bones to the
+    panel controllers (setup_facial_bone_constraints) so skinned
+    facial bones deform in real time.
     """
     if not rig_obj or rig_obj.type != "ARMATURE":
         raise ValueError(f"Target must be an Armature, got: {rig_obj}")
 
-    # 1. Identify Character Mesh
+    # 1. Identify character mesh, split combined shape keys, make sure
+    #    every driven shape key exists.
     char_mesh = None
     for o in context.scene.objects:
         if o.type == "MESH":
@@ -1874,9 +2044,8 @@ def create_face_panel(rig_obj, context):
                     break
             if char_mesh:
                 break
-
-    # Ensure shape keys exist to prevent 'NoneType' crashes
     if char_mesh:
+        split_face_panel_shape_keys(char_mesh)
         ensure_shape_keys(char_mesh)
 
     context.view_layer.objects.active = rig_obj
@@ -1884,305 +2053,316 @@ def create_face_panel(rig_obj, context):
     bpy.ops.object.mode_set(mode='EDIT')
     ebones = rig_obj.data.edit_bones
 
-    # Determine head reference position and scale factor (cm vs m models)
     head_eb = ebones.get("ORG-head") or ebones.get("head") or ebones.get("Bip001Head")
     if not head_eb:
         head_eb = ebones[0]
     head_pos = head_eb.head.copy()
     scale = (head_pos.z / 1.45) if abs(head_pos.z) > 0.1 else 1.0
+    s = scale
 
-    # Detect eye position from facial bones if available
-    eye_eb_l = ebones.get("ORG-Facial_EyeLine_A_01_L") or ebones.get("Facial_EyeLine_A_01_L")
-    eye_eb_r = ebones.get("ORG-Facial_EyeLine_A_01_R") or ebones.get("Facial_EyeLine_A_01_R")
-    if eye_eb_l and eye_eb_r:
-        eye_center = (eye_eb_l.head + eye_eb_r.head) / 2.0
-        eye_half_spacing = abs(eye_eb_l.head.x - eye_eb_r.head.x) / 2.0
-        panel_y = min(eye_eb_l.head.y, eye_eb_r.head.y) - (0.035 * scale)
-        panel_z = eye_center.z
-        panel_x = eye_center.x
-    else:
-        eye_half_spacing = 0.0305 * scale
-        panel_y = head_pos.y - (0.05 * scale)
-        panel_z = head_eb.tail.z if hasattr(head_eb, "tail") else (head_pos.z + 0.08 * scale)
-        panel_x = head_pos.x
+    def get_or_new(name, head, tail, parent):
+        bone = ebones.get(name) or ebones.new(name)
+        bone.head = head
+        bone.tail = tail
+        bone.use_connect = False
+        bone.parent = parent
+        return bone
 
-    eye_tracker_pos = Vector((panel_x, panel_y, panel_z))
+    # 2. Panel root at the EyeTracker position (head + (0, -0.15, 0.03)),
+    #    as created by the Rigify eye-tracker step. Keep the existing
+    #    EyeTracker position when it is already near that spot so the
+    #    panel and tracker coincide exactly.
+    panel_pos = head_pos + Vector((0.0, -0.15 * s, 0.03 * s))
+    existing_tracker = ebones.get("EyeTracker")
+    if existing_tracker and \
+            (existing_tracker.head - panel_pos).length < 0.05 * s:
+        panel_pos = existing_tracker.head.copy()
+    fp_root = get_or_new(
+        "FacePanelRoot", panel_pos,
+        panel_pos + Vector((0.0, 0.0, 0.02 * s)), head_eb)
+    face_panel = get_or_new(
+        "FacePanel", panel_pos,
+        panel_pos + Vector((0.0, 0.0, 0.01 * s)), fp_root)
+    eye_tracker = get_or_new(
+        "EyeTracker", panel_pos,
+        panel_pos + Vector((0.0, 0.0, 0.03 * s)), fp_root)
+    get_or_new(
+        "EyeScale",
+        panel_pos - Vector((0.0, 0.0, 0.01 * s)),
+        panel_pos, face_panel)
+    # Eye.L / Eye.R (+X is character left in WuWa space), reparented
+    # from the EyeTracker to the FacePanel.
+    for side_name, x_off in (("Eye.L", 0.03 * s), ("Eye.R", -0.03 * s)):
+        eye_head = panel_pos + Vector((x_off, 0.0, 0.0))
+        get_or_new(side_name, eye_head,
+                   eye_head + Vector((0.0, 0.0, 0.03 * s)), face_panel)
 
-    # EyeTracker bone
-    eye_tracker = ebones.get("EyeTracker") or ebones.new("EyeTracker")
-    eye_tracker.head = eye_tracker_pos
-    eye_tracker.tail = eye_tracker_pos + Vector((0.0, 0.0, 0.01 * scale))
-    eye_tracker.use_connect = False
-    eye_tracker.parent = head_eb
+    # 3. Radial fan bones around each eye.
+    fan_names = ["Insipid", "Focus", "Sad", "Anger", "Smile"]
+    fan_rolls = {"Smile": 30, "Anger": 60, "Sad": 90,
+                 "Focus": 120, "Insipid": 150}
+    for suffix, side_mult in ((".L", 1.0), (".R", -1.0)):
+        center = ebones["Eye" + suffix].head.copy()
+        radius = 0.035 * s
+        bone_length = 0.02 * s
+        arc_angle = math.radians(120)
+        for i, base_name in enumerate(fan_names):
+            angle = -arc_angle / 2 + i * (arc_angle / (len(fan_names) - 1))
+            head = center + Vector((
+                math.cos(angle) * radius * side_mult, 0.0,
+                math.sin(angle) * radius))
+            tail = head + (head - center).normalized() * bone_length
+            bone = get_or_new(base_name + suffix, head, tail, face_panel)
+            bone.roll = math.radians(fan_rolls[base_name]) * side_mult
 
-    # FacePanelRoot & FacePanel
-    fp_root = ebones.get("FacePanelRoot") or ebones.new("FacePanelRoot")
-    fp_root.head = eye_tracker.head.copy()
-    fp_root.tail = fp_root.head + Vector((0.0, 0.0, 0.01 * scale))
-    fp_root.use_connect = False
-    fp_root.parent = head_eb
-
-    face_panel = ebones.get("FacePanel") or ebones.new("FacePanel")
-    face_panel.head = eye_tracker.head.copy()
-    face_panel.tail = face_panel.head + Vector((0.0, 0.0, 0.01 * scale))
-    face_panel.use_connect = False
-    face_panel.parent = fp_root
-
-    # EyeScale
-    eye_scale = ebones.get("EyeScale") or ebones.new("EyeScale")
-    eye_scale.head = face_panel.head - Vector((0.0, 0.0, 0.006 * scale))
-    eye_scale.tail = eye_scale.head + Vector((0.0, 0.0, 0.006 * scale))
-    eye_scale.use_connect = False
-    eye_scale.parent = face_panel
-
-    # Eye.L & Eye.R (+X is Left, -X is Right)
-    for side_name, x_off in [("Eye.L", eye_half_spacing), ("Eye.R", -eye_half_spacing)]:
-        eye_b = ebones.get(side_name) or ebones.new(side_name)
-        eye_b.head = face_panel.head + Vector((x_off, 0.0, 0.0))
-        eye_b.tail = eye_b.head + Vector((0.0, 0.0, 0.01 * scale))
-        eye_b.use_connect = False
-        eye_b.parent = face_panel
-
-    # 4. Radial Fan Bones around Eyes
-    fan_names_L = ["Insipid.L", "Focus.L", "Sad.L", "Anger.L", "Smile.L"]
-    fan_names_R = ["Insipid.R", "Focus.R", "Sad.R", "Anger.R", "Smile.R"]
-
-    for center_name, names, side_mult in [
-        ("Eye.L", fan_names_L, 1.0),
-        ("Eye.R", fan_names_R, -1.0)
-    ]:
-        c_bone = ebones.get(center_name)
-        if c_bone:
-            c_pos = c_bone.head.copy()
-            radius = 0.026 * scale
-            bone_len = 0.008 * scale
-            num_b = len(names)
-            arc_angle = math.radians(110)
-            angle_start = -arc_angle / 2
-
-            for i, bname in enumerate(names):
-                angle = angle_start + i * (arc_angle / (num_b - 1))
-                head_x = math.cos(angle) * radius * side_mult
-                head_z = math.sin(angle) * radius
-                b_head = c_pos + Vector((head_x, 0.0, head_z))
-                b_tail = b_head + (b_head - c_pos).normalized() * bone_len
-
-                fb = ebones.get(bname) or ebones.new(bname)
-                fb.head = b_head
-                fb.tail = b_tail
-                fb.parent = face_panel
-                fb.use_connect = False
-
-    # 5. Eyebrows Bracket & Top 6 Sliders
-    eyebrows_head = face_panel.head + Vector((0.0, 0.0, 0.022 * scale))
-    eyebrows_bone = ebones.get("Eyebrows") or ebones.new("Eyebrows")
-    eyebrows_bone.head = eyebrows_head
-    eyebrows_bone.tail = eyebrows_head + Vector((0.0, 0.0, 0.008 * scale))
-    eyebrows_bone.parent = face_panel
-    eyebrows_bone.use_connect = False
-
-    b_names = ["B_Anger", "B_Happy", "B_Cheerful", "B_Sad", "B_Flat", "B_Inside_Add"]
-    spacing = 0.009 * scale
-    start_x = -spacing * (len(b_names) - 1) / 2
+    # 4. Eyebrows bracket and its six sliders.
+    eyebrows_head = panel_pos + Vector((0.0, 0.0, 0.06 * s))
+    eyebrows = get_or_new(
+        "Eyebrows", eyebrows_head,
+        eyebrows_head + Vector((0.0, 0.0, 0.01 * s)), face_panel)
+    b_names = ["B_Anger", "B_Happy", "B_Cheerful",
+               "B_Sad", "B_Flat", "B_Inside_Add"]
+    b_spacing = 0.015 * s
+    b_start_x = panel_pos.x - b_spacing * (len(b_names) - 1) / 2
     for i, name in enumerate(b_names):
-        b = ebones.get(name) or ebones.new(name)
-        head = Vector((start_x + i * spacing, eyebrows_head.y, eyebrows_bone.tail.z))
-        b.head = head
-        b.tail = head + Vector((0.0, 0.0, 0.008 * scale))
-        b.parent = eyebrows_bone
-        b.use_connect = False
+        head = Vector((b_start_x + i * b_spacing,
+                       eyebrows_head.y, eyebrows.tail.z))
+        get_or_new(name, head, head + Vector((0.0, 0.0, 0.02 * s)),
+                   eyebrows)
 
-    # 6. Mouth Panel, Controller & Expression Sliders
-    mouth_head = face_panel.head - Vector((0.0, 0.0, 0.040 * scale))
-    mp_bone = ebones.get("MouthPanel") or ebones.new("MouthPanel")
-    mp_bone.head = mouth_head
-    mp_bone.tail = mouth_head + Vector((0.0, 0.0, 0.008 * scale))
-    mp_bone.parent = face_panel
-    mp_bone.use_connect = False
-
-    m_bone = ebones.get("Mouth") or ebones.new("Mouth")
-    m_bone.head = mouth_head
-    m_bone.tail = mouth_head + Vector((0.0, 0.0, 0.010 * scale))
-    m_bone.parent = mp_bone
-    m_bone.use_connect = False
-
-    for side_name, x_off in [("Mouth.L", 0.026 * scale), ("Mouth.R", -0.026 * scale)]:
-        b = ebones.get(side_name) or ebones.new(side_name)
-        b.head = mouth_head + Vector((x_off, 0.0, 0.0))
-        b.tail = b.head + Vector((0.0, 0.0, 0.008 * scale))
-        b.parent = mp_bone
-        b.use_connect = False
-
-    mouth_expressions = ["Aa", "M_OpenSmall", "M_Laugh", "M_Scared", "M_ScaredTooth", "M_Anger", "M_Trapezoid", "M_Nutcracker", "M_O", "M_A"]
-    m_spacing = 0.0055 * scale
-    m_start_x = mouth_head.x - (len(mouth_expressions) - 1) * m_spacing / 2
+    # 5. Mouth panel, Mouth controller, corners and expression sliders.
+    mouth_panel_head = panel_pos - Vector((0.0, 0.0, 0.055 * s))
+    mouth_panel = get_or_new(
+        "MouthPanel", mouth_panel_head,
+        mouth_panel_head + Vector((0.0, 0.0, 0.01 * s)), face_panel)
+    get_or_new("Mouth", mouth_panel_head,
+               mouth_panel_head + Vector((0.0, 0.0, 0.02 * s)),
+               mouth_panel)
+    for side_name, x_off in (("Mouth.L", 0.045 * s),
+                             ("Mouth.R", -0.045 * s)):
+        head = mouth_panel_head + Vector((x_off, 0.0, 0.0))
+        get_or_new(side_name, head, head + Vector((0.0, 0.0, 0.02 * s)),
+                   mouth_panel)
+    mouth_expressions = ["Aa", "M_OpenSmall", "M_Laugh", "M_Scared",
+                         "M_ScaredTooth", "M_Anger", "M_Trapezoid",
+                         "M_Nutcracker", "M_O", "M_A"]
+    m_spacing = 0.01 * s
+    m_start_x = mouth_panel_head.x - (len(mouth_expressions) - 1) * m_spacing / 2
     for i, name in enumerate(mouth_expressions):
-        b = ebones.get(name) or ebones.new(name)
-        head = Vector((m_start_x + i * m_spacing, mouth_head.y, mouth_head.z - 0.018 * scale))
-        b.head = head
-        b.tail = head - Vector((0.0, 0.0, 0.007 * scale))
-        b.parent = mp_bone
-        b.use_connect = False
+        head = Vector((m_start_x + i * m_spacing, mouth_panel_head.y,
+                       mouth_panel_head.z - 0.035 * s))
+        get_or_new(name, head, head - Vector((0.0, 0.0, 0.02 * s)),
+                   mouth_panel)
 
-    # 7. Apply Constraints and Custom Shapes in Pose Mode
+    # 6. Custom shapes.
     custom_coll = get_or_create_collection("CustomShapes")
-
-    triangle_pts = [(0, 1), (-1, -1), (1, -1)]
-    diamond_pts = [(0, 1), (-1, 0), (0, -1), (1, 0)]
-    square_pts = [(-1, 1), (1, 1), (1, -1), (-1, -1)]
-    plus_lines = [[(-1, 0), (1, 0)], [(0, -1), (0, 1)]]
-
-    w_tri = create_outline_widget("Triangle", triangle_pts, custom_coll)
-    w_sqr = create_outline_widget("Square", square_pts, custom_coll)
-    w_dia = create_outline_widget("Diamond", diamond_pts, custom_coll)
-    w_cross = create_lines_widget("Cross", plus_lines, custom_coll)
-    w_circ = create_circle_widget("WGT-FacePanel_circle", radius=0.018 * scale, coll=custom_coll)
-    w_mouth = create_double_capsule_widget("WGT-FacePanel_mouth", inner_radius=0.007 * scale, outer_radius=0.010 * scale, spacing=0.026 * scale, coll=custom_coll)
+    create_outline_widget("Triangle", [(0, 1), (-1, -1), (1, -1)], custom_coll)
+    create_outline_widget("Diamond", [(0, 1), (-1, 0), (0, -1), (1, 0)], custom_coll)
+    create_outline_widget("Square", [(-1, 1), (1, 1), (1, -1), (-1, -1)], custom_coll)
+    create_lines_widget("Cross", [[(-1, 0), (1, 0)], [(0, -1), (0, 1)]], custom_coll)
 
     bpy.ops.object.mode_set(mode='POSE')
     pbones = rig_obj.pose.bones
 
-    shape_map = {
-        "Eyebrows": ("CustomSquare", (3.0, 0.12, 1.0)),
-        "EyeScale": ("CustomSquare", (0.5, 0.08, 1.0)),
-        "Eye.L": ("WGT-FacePanel_circle", (1.0, 1.0, 1.0)),
-        "Eye.R": ("WGT-FacePanel_circle", (1.0, 1.0, 1.0)),
-        "EyeTracker": ("CustomDiamond", (0.03 * scale, 0.03 * scale, 1.0)),
-        "MouthPanel": ("CustomCross", (3.5, 2.0, 1.0)),
-        "Mouth": ("WGT-FacePanel_mouth", (1.0, 1.0, 1.0)),
-        "Mouth.L": ("CustomDiamond", (0.14, 0.14, 1.0)),
-        "Mouth.R": ("CustomDiamond", (0.14, 0.14, 1.0)),
-    }
-    all_triangles = fan_names_L + fan_names_R + b_names + mouth_expressions
-    for t_name in all_triangles:
-        shape_map[t_name] = ("CustomTriangle", (0.10, 0.10, 1.0))
+    # FacePanel follows the EyeTracker.
+    face_panel_pb = pbones.get("FacePanel")
+    if face_panel_pb:
+        for con in list(face_panel_pb.constraints):
+            if con.type == 'COPY_LOCATION' and con.name == "FollowEyeTracker":
+                face_panel_pb.constraints.remove(con)
+        con = face_panel_pb.constraints.new(type='COPY_LOCATION')
+        con.name = "FollowEyeTracker"
+        con.target = rig_obj
+        con.subtarget = "EyeTracker"
 
-    for bname, (sname, sscale) in shape_map.items():
-        pb = pbones.get(bname)
-        shape_obj = bpy.data.objects.get(sname)
+    all_triangles = (
+        [name + suffix for suffix in (".L", ".R") for name in fan_names]
+        + b_names + mouth_expressions)
+    shape_map = {
+        "Eyebrows": ("CustomSquare", (4.5, 0.2, 1.0)),
+        "EyeScale": ("CustomSquare", (1.0, 0.1, 1.0)),
+        "MouthPanel": ("CustomCross", (4.0, 2.5, 1.0)),
+        "Mouth.L": ("CustomDiamond", (0.2, 0.2, 1.0)),
+        "Mouth.R": ("CustomDiamond", (0.2, 0.2, 1.0)),
+    }
+    if bpy.data.objects.get("WGT-rig_eyes"):
+        shape_map["Mouth"] = ("WGT-rig_eyes", (2.0, 2.0, 1.0))
+    else:
+        shape_map["Mouth"] = ("CustomDiamond", (0.5, 0.5, 1.0))
+    for name in all_triangles:
+        shape_map[name] = ("CustomTriangle", (0.2, 0.2, 1.0))
+
+    for bone_name, (shape_name, shape_scale) in shape_map.items():
+        pb = pbones.get(bone_name)
+        shape_obj = bpy.data.objects.get(shape_name)
         if pb and shape_obj:
             pb.custom_shape = shape_obj
-            pb.custom_shape_scale_xyz = sscale
-
-    # Eye, EyeTracker, and Mouth custom shapes use absolute scale (not bone length)
-    for direct_bname in ["Eye.L", "Eye.R", "EyeTracker", "Mouth"]:
-        pb = pbones.get(direct_bname)
+            pb.custom_shape_scale_xyz = shape_scale
+    # Drop the previous compact panel's eye widgets; Eye/EyeTracker keep
+    # the Rigify eye widgets (WGT-rig_eye.* / WGT-rig_eyes).
+    for bone_name in ("Eye.L", "Eye.R", "EyeTracker"):
+        pb = pbones.get(bone_name)
+        if pb and pb.custom_shape and \
+                pb.custom_shape.name.startswith("WGT-FacePanel"):
+            pb.custom_shape = None
+    for bone_name in list(shape_map) + ["Eye.L", "Eye.R", "EyeTracker"]:
+        pb = pbones.get(bone_name)
         if pb and hasattr(pb, "use_custom_shape_bone_size"):
-            pb.use_custom_shape_bone_size = False
+            pb.use_custom_shape_bone_size = True
 
-    # 8. Transform limits for interactive posing
-    for t_name in all_triangles:
-        pb = pbones.get(t_name)
-        if pb:
-            pb.lock_location = (True, False, True)
-            pb.lock_rotation = (True, True, True)
-            pb.lock_scale = (True, True, True)
-            for c in list(pb.constraints):
-                if c.type in {'LIMIT_LOCATION', 'LIMIT_ROTATION', 'LIMIT_SCALE'}:
-                    pb.constraints.remove(c)
-            con = pb.constraints.new(type='LIMIT_LOCATION')
-            con.use_min_y = True; con.use_max_y = True
-            con.min_y = 0.0; con.max_y = 0.02 * scale
-            con.owner_space = 'LOCAL'
-            con.use_transform_limit = True
+    # 7. Transform locks and limits for the panel controllers.
+    def reset_limits(pb):
+        for con in list(pb.constraints):
+            if con.type in {'LIMIT_LOCATION', 'LIMIT_ROTATION', 'LIMIT_SCALE'}:
+                pb.constraints.remove(con)
 
-    # Eye controls transform limits
-    for eye_name in ["Eye.L", "Eye.R"]:
-        pb_eye = pbones.get(eye_name)
-        if pb_eye:
-            pb_eye.lock_location = (False, False, True)
-            pb_eye.lock_rotation = (True, True, True)
-            pb_eye.lock_scale = (True, True, True)
-            for c in list(pb_eye.constraints):
-                if c.type in {'LIMIT_LOCATION', 'LIMIT_ROTATION', 'LIMIT_SCALE'}:
-                    pb_eye.constraints.remove(c)
-            con = pb_eye.constraints.new(type='LIMIT_LOCATION')
-            con.use_min_x = True; con.use_max_x = True
-            con.use_min_y = True; con.use_max_y = True
-            con.min_x = -0.015 * scale; con.max_x = 0.015 * scale
-            con.min_y = -0.015 * scale; con.max_y = 0.015 * scale
-            con.owner_space = 'LOCAL'
-            con.use_transform_limit = True
+    def limit_location(pb, x=None, y=None, z=None):
+        con = pb.constraints.new(type='LIMIT_LOCATION')
+        for axis, bounds in (('x', x), ('y', y), ('z', z)):
+            if bounds is None:
+                continue
+            setattr(con, f"use_min_{axis}", True)
+            setattr(con, f"use_max_{axis}", True)
+            setattr(con, f"min_{axis}", bounds[0])
+            setattr(con, f"max_{axis}", bounds[1])
+        con.owner_space = 'LOCAL'
+        con.use_transform_limit = True
+        return con
 
-    pb_tracker = pbones.get("EyeTracker")
-    if pb_tracker:
-        pb_tracker.lock_location = (False, False, True)
-        pb_tracker.lock_rotation = (True, True, True)
-        pb_tracker.lock_scale = (True, True, True)
-        for c in list(pb_tracker.constraints):
-            if c.type in {'LIMIT_LOCATION', 'LIMIT_ROTATION', 'LIMIT_SCALE'}:
-                pb_tracker.constraints.remove(c)
-        con = pb_tracker.constraints.new(type='LIMIT_LOCATION')
-        con.use_min_x = True; con.use_max_x = True
-        con.use_min_y = True; con.use_max_y = True
-        con.min_x = -0.020 * scale; con.max_x = 0.020 * scale
-        con.min_y = -0.015 * scale; con.max_y = 0.015 * scale
+    def limit_scale(pb, x=None, y=None, z=None):
+        con = pb.constraints.new(type='LIMIT_SCALE')
+        for axis, bounds in (('x', x), ('y', y), ('z', z)):
+            if bounds is None:
+                continue
+            setattr(con, f"use_min_{axis}", True)
+            setattr(con, f"use_max_{axis}", True)
+            setattr(con, f"min_{axis}", bounds[0])
+            setattr(con, f"max_{axis}", bounds[1])
+        con.owner_space = 'LOCAL'
+        con.use_transform_limit = True
+        return con
+
+    for name in all_triangles:
+        pb = pbones.get(name)
+        if not pb:
+            continue
+        reset_limits(pb)
+        pb.lock_location = (True, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (True, True, True)
+        limit_location(pb, y=(0.0, 0.02 * s))
+
+    pb = pbones.get("EyeScale")
+    if pb:
+        reset_limits(pb)
+        pb.lock_location = (True, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (False, True, True)
+        limit_location(pb, y=(0.0, 0.01 * s))
+        limit_scale(pb, x=(0.5, 1.0))
+
+    pb = pbones.get("Eyebrows")
+    if pb:
+        reset_limits(pb)
+        pb.lock_location = (True, False, True)
+        pb.lock_rotation = (True, True, False)
+        pb.lock_scale = (True, True, True)
+        pb.rotation_mode = 'XYZ'
+        limit_location(pb, y=(-0.01 * s, 0.01 * s))
+        con = pb.constraints.new(type='LIMIT_ROTATION')
+        con.use_limit_z = True
+        con.min_z = -math.radians(10)
+        con.max_z = math.radians(10)
         con.owner_space = 'LOCAL'
         con.use_transform_limit = True
 
-    # Mouth limits
-    pb_mouth = pbones.get("Mouth")
-    if pb_mouth:
-        pb_mouth.lock_location = (False, False, True)
-        pb_mouth.lock_rotation = (True, True, True)
-        for c in list(pb_mouth.constraints):
-            if c.type in {'LIMIT_LOCATION', 'LIMIT_SCALE'}:
-                pb_mouth.constraints.remove(c)
-        con = pb_mouth.constraints.new(type='LIMIT_LOCATION')
-        con.use_min_x = True; con.use_max_x = True
-        con.use_min_y = True; con.use_max_y = True
-        con.min_x = -0.015 * scale; con.max_x = 0.015 * scale
-        con.min_y = -0.020 * scale; con.max_y = 0.010 * scale
-        con.owner_space = 'LOCAL'
-        con.use_transform_limit = True
+    pb = pbones.get("Mouth")
+    if pb:
+        reset_limits(pb)
+        pb.lock_location = (False, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (False, False, False)
+        limit_location(pb, x=(-0.02 * s, 0.02 * s), y=(-0.02 * s, 0.02 * s))
+        limit_scale(pb, x=(1.0, 1.5), y=(1.0, 1.5), z=(1.0, 1.5))
 
-    # Eyebrows bracket limits
-    pb_brows = pbones.get("Eyebrows")
-    if pb_brows:
-        pb_brows.lock_location = (True, False, True)
-        pb_brows.lock_rotation = (True, True, False)
-        pb_brows.lock_scale = (True, True, True)
-        pb_brows.rotation_mode = 'XYZ'
-        for c in list(pb_brows.constraints):
-            if c.type in {'LIMIT_LOCATION', 'LIMIT_ROTATION'}:
-                pb_brows.constraints.remove(c)
-        con_l = pb_brows.constraints.new(type='LIMIT_LOCATION')
-        con_l.use_min_y = True; con_l.use_max_y = True
-        con_l.min_y = -0.010 * scale; con_l.max_y = 0.010 * scale
-        con_l.owner_space = 'LOCAL'; con_l.use_transform_limit = True
-        con_r = pb_brows.constraints.new(type='LIMIT_ROTATION')
-        con_r.use_limit_z = True
-        con_r.min_z = -math.radians(10); con_r.max_z = math.radians(10)
-        con_r.owner_space = 'LOCAL'; con_r.use_transform_limit = True
+    for name in ("Mouth.L", "Mouth.R"):
+        pb = pbones.get(name)
+        if not pb:
+            continue
+        reset_limits(pb)
+        pb.lock_location = (False, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (True, True, True)
+        limit_location(pb, x=(-0.01 * s, 0.01 * s), y=(-0.01 * s, 0.01 * s))
 
-    # 9. Setup Drivers and Bone Constraints
-    setup_face_panel_drivers(rig_obj, char_mesh, scale=scale)
-    setup_facial_bone_constraints(rig_obj, scale=scale)
+    pb = pbones.get("EyeTracker")
+    if pb:
+        reset_limits(pb)
+        pb.lock_location = (False, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (True, False, True)
+        limit_scale(pb, y=(0.5, 1.5))
 
-    # 10. Theme Colors & Bone Collection
+    for name in ("Eye.L", "Eye.R"):
+        pb = pbones.get(name)
+        if not pb:
+            continue
+        reset_limits(pb)
+        pb.lock_location = (False, False, True)
+        pb.lock_rotation = (True, True, True)
+        pb.lock_scale = (True, False, True)
+        limit_scale(pb, y=(0.5, 1.0))
+
+    # 8. Drivers and facial bone constraints.
+    _delete_non_preserved_shape_key_drivers(char_mesh)
+    setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
+    setup_facial_bone_constraints(rig_obj, scale=s)
+
+    # 9. Theme colours and bone collections.
     theme_bones = {
         "THEME01": ["MouthPanel", "Mouth", "Eyebrows"] + b_names,
-        "THEME09": ["EyeScale", "Eye.L", "Eye.R"] + fan_names_L + fan_names_R,
+        "THEME09": ["EyeScale", "Eye.L", "Eye.R"]
+                   + [name + suffix for suffix in (".L", ".R")
+                      for name in fan_names],
         "THEME03": ["Mouth.L", "Mouth.R"] + mouth_expressions,
     }
-    for theme_name, b_list in theme_bones.items():
-        for bn in b_list:
-            pb = pbones.get(bn)
+    for theme_name, bone_list in theme_bones.items():
+        for bone_name in bone_list:
+            pb = pbones.get(bone_name)
             if pb and hasattr(pb, "color"):
                 pb.color.palette = theme_name
 
-    # Add to FacePanel bone collection and make visible
     if hasattr(rig_obj.data, "collections"):
-        fp_col = rig_obj.data.collections.get("FacePanel") or rig_obj.data.collections.new("FacePanel")
-        all_fp_bones = list(shape_map.keys()) + all_triangles + ["FacePanelRoot", "FacePanel"]
-        for bn in all_fp_bones:
-            b = rig_obj.data.bones.get(bn)
-            if b:
-                fp_col.assign(b)
+        fp_col = (rig_obj.data.collections.get("FacePanel")
+                  or rig_obj.data.collections.new("FacePanel"))
+        panel_bones = (
+            ["MouthPanel", "Mouth", "Mouth.L", "Mouth.R", "Eyebrows",
+             "EyeScale"] + all_triangles)
+        for bone_name in panel_bones:
+            bone = rig_obj.data.bones.get(bone_name)
+            if bone:
+                fp_col.assign(bone)
+        # Eye.L/R stay with the eye controls; the panel root bones go
+        # to Others, matching the reference workflow.
+        others_col = (rig_obj.data.collections.get("Others")
+                      or rig_obj.data.collections.new("Others"))
+        for bone_name in ("FacePanel", "FacePanelRoot"):
+            bone = rig_obj.data.bones.get(bone_name)
+            if bone:
+                if hasattr(fp_col, "unassign"):
+                    fp_col.unassign(bone)
+                others_col.assign(bone)
+        for bone_name in ("Eye.L", "Eye.R"):
+            bone = rig_obj.data.bones.get(bone_name)
+            if bone and hasattr(fp_col, "unassign"):
+                fp_col.unassign(bone)
         fp_col.is_visible = True
+
+    mouth_panel_bone = rig_obj.data.bones.get("MouthPanel")
+    if mouth_panel_bone:
+        mouth_panel_bone.hide_select = True
 
     rig_obj.show_in_front = True
     rig_obj["face_panel_created"] = True
     bpy.ops.object.mode_set(mode='OBJECT')
-
     return True
