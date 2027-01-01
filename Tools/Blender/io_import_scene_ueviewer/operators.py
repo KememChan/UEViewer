@@ -1391,6 +1391,112 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
+    """Smart-import a character pack (.zip/.7z/.rar): extract it, identify
+    the main model automatically, and import it with materials/textures.
+    Also used for drag-and-drop onto the Blender window."""
+    bl_idname = "import_scene.ueviewer_archive"
+    bl_label = "Import Character Archive (UEViewer Smart Import)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".zip;.7z;.rar"
+    filter_glob: StringProperty(
+        default="*.zip;*.7z;*.rar", options={"HIDDEN"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
+    files: CollectionProperty(
+        type=bpy.types.OperatorFileListElement, options={"HIDDEN"})
+
+    def execute(self, context):
+        try:
+            from . import archive_import
+        except ImportError:
+            import archive_import
+
+        # Drag-and-drop / multi-select pass directory + files; the file
+        # dialog and scripts pass a single filepath.
+        archive_paths = []
+        if self.files and self.directory:
+            for entry in self.files:
+                path = os.path.join(self.directory, entry.name)
+                if archive_import.is_archive(path):
+                    archive_paths.append(path)
+        if not archive_paths and self.filepath:
+            archive_paths = [self.filepath]
+        if not archive_paths:
+            self.report({"ERROR"}, "No .zip/.7z/.rar archive selected.")
+            return {"CANCELLED"}
+
+        props = getattr(context.scene, "ueviewer_props", None)
+        opts = material_builder.options_from_props(props)
+        if props:
+            opts.invert_normal_y = props.invert_normal_y
+            opts.reconstruct_normal_z = props.reconstruct_normal_z
+            opts.workflow = getattr(props, "workflow", "AUTO")
+        scale = getattr(props, "mesh_scale", 0.01) or 0.01
+        auto_materials = getattr(props, "auto_setup_materials", True)
+        auto_frame = getattr(props, "auto_frame_view", True)
+
+        imported_any = False
+        for archive_path in archive_paths:
+            try:
+                prepared = archive_import.prepare_archive_import(archive_path)
+            except Exception as exc:
+                self.report({"ERROR"}, f"Archive import failed: {exc}")
+                continue
+            model_path = prepared["model"]
+            print(
+                "[UEViewer] Archive %s -> identified model %s "
+                "(%d candidate(s), %d texture(s), %d material file(s))"
+                % (os.path.basename(archive_path),
+                   os.path.relpath(model_path, prepared["root"]),
+                   len(prepared["candidates"]), prepared["textures"],
+                   prepared["materials"]))
+            search_dirs = material_builder.collect_search_directories(model_path)
+            try:
+                material_builder.clear_caches()
+                imported_objs, _mesh_objs, arm_obj = import_model_file(
+                    model_path,
+                    context,
+                    scale=scale,
+                    auto_setup_materials=auto_materials,
+                    options=opts,
+                    search_dirs=search_dirs,
+                )
+            except Exception as exc:
+                self.report(
+                    {"ERROR"},
+                    f"Failed to import {os.path.basename(model_path)} "
+                    f"from {os.path.basename(archive_path)}: {exc}")
+                continue
+            if props:
+                props.last_imported_folder = os.path.dirname(model_path)
+            if arm_obj:
+                arm_obj["ueviewer_folder"] = os.path.dirname(model_path)
+                arm_obj["ueviewer_source_archive"] = archive_path
+            if auto_frame and imported_objs:
+                frame_viewport_on_objects(context, imported_objs)
+            imported_any = True
+            self.report(
+                {"INFO"},
+                "Smart-imported %s from %s (%d texture(s) found)."
+                % (os.path.basename(model_path),
+                   os.path.basename(archive_path), prepared["textures"]))
+        material_builder.clear_caches()
+        return {"FINISHED"} if imported_any else {"CANCELLED"}
+
+
+class UEVIEWER_FH_archive(bpy.types.FileHandler):
+    """Drag-and-drop .zip/.7z/.rar character packs onto Blender."""
+    bl_idname = "UEVIEWER_FH_archive"
+    bl_label = "UEViewer Character Archive"
+    bl_import_operator = "import_scene.ueviewer_archive"
+    bl_file_extensions = ".zip;.7z;.rar"
+
+    @classmethod
+    def poll_drop(cls, context):
+        return context.area is not None and context.area.type == "VIEW_3D"
+
+
 class UEVIEWER_OT_import_psa(bpy.types.Operator, ImportHelper):
     """Import Unreal PSA animation sequences onto selected or active Armature via io_scene_psk_psa"""
     bl_idname = "import_scene.ueviewer_psa"

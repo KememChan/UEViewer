@@ -250,6 +250,8 @@ classes = (
     operators.UEVIEWER_OT_enable_psk_addon,
     operators.UEVIEWER_OT_missing_psk_dialog,
     operators.UEVIEWER_OT_import_silverpalace,
+    operators.UEVIEWER_OT_import_archive,
+    operators.UEVIEWER_FH_archive,
     operators.UEVIEWER_OT_import_psk,
     operators.UEVIEWER_OT_import_psa,
     operators.UEVIEWER_OT_auto_detect_anims,
