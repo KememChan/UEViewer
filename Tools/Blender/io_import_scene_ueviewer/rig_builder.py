@@ -1112,6 +1112,18 @@ def generate_rigify_rig(armature_obj, context):
                 bone[key] = renames[val]
 
     # 6. Generate Rigify Rig
+    # Rigify creates the generated rig at the world origin with bones in
+    # metarig-local space. Remember where the character actually is so
+    # the rig can inherit it: imported/moved characters that are not at
+    # the origin otherwise get a rig teleported to the middle while the
+    # mesh stays where it was.
+    context.view_layer.update()
+    source_matrix_world = armature_obj.matrix_world.copy()
+    source_parent = armature_obj.parent
+    source_parent_type = armature_obj.parent_type
+    source_parent_bone = armature_obj.parent_bone
+    source_parent_inverse = armature_obj.matrix_parent_inverse.copy()
+    source_collections = list(armature_obj.users_collection)
     expected_rig_name = "RIG-" + extract_character_name(orig_armature_name)
     bpy.ops.pose.rigify_generate()
 
@@ -1128,6 +1140,30 @@ def generate_rigify_rig(armature_obj, context):
         raise RuntimeError("Rigify generation failed to produce a valid rig armature.")
 
     rig_obj.name = expected_rig_name
+    # Place the rig exactly where the source armature was (same parent,
+    # collections and world transform) so it lines up with the mesh
+    # even when the character was imported away from the origin.
+    try:
+        rig_obj.parent = source_parent
+        rig_obj.parent_type = source_parent_type
+        rig_obj.parent_bone = source_parent_bone
+        rig_obj.matrix_parent_inverse = source_parent_inverse
+    except Exception:
+        pass
+    rig_obj.matrix_world = source_matrix_world
+    for collection in source_collections:
+        if rig_obj.name not in collection.objects:
+            try:
+                collection.objects.link(rig_obj)
+            except Exception:
+                pass
+    for collection in list(rig_obj.users_collection):
+        if collection not in source_collections:
+            try:
+                collection.objects.unlink(rig_obj)
+            except Exception:
+                pass
+    context.view_layer.update()
     context.view_layer.objects.active = rig_obj
     rig_obj.select_set(True)
 
