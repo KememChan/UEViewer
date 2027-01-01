@@ -62,7 +62,7 @@ UEViewer writes Unreal-space coordinates. The UEFormat Blender importer applies 
 
 ## Blender import
 
-The add-on's native `.uemodel` importer builds armatures with the same rest-bone layout as the official UEFormat importer, transformed from UEFormat's `(x, -y, z)` space into UEViewer's `(y, -x, z)` mesh space. It preserves reference-skeleton bone order and parenting, applies `reorient_bones=True` by default (bone length `4.0 * scale`), imports sockets into a case-insensitive-parent `Sockets` collection, stores UEFormat's `orig_loc`/`orig_quat`/`post_quat`/`reorient_direction`/`is_socket` bone properties, and colors pose bones by weighting/leaf/socket state. `import_uemodel_file(..., reorient_bones=False, bone_length=..., import_sockets=False)` exposes the corresponding UEFormat options.
+The add-on's native `.uemodel` importer builds armatures with the same rest-bone layout as the official UEFormat importer, in UEFormat's `(x, -y, z)` Blender space. The mesh, morph targets, normals, sockets, and Rigify workflow all use that same space (`+X` character left, `-Y` forward, `+Z` up), matching the io_scene_ueformat / WuWa importer. It preserves reference-skeleton bone order and parenting, applies `reorient_bones=True` by default (bone length `4.0 * scale`), imports sockets into a case-insensitive-parent `Sockets` collection, stores UEFormat's `orig_loc`/`orig_quat`/`post_quat`/`reorient_direction`/`is_socket` bone properties, and colors pose bones by weighting/leaf/socket state. `import_uemodel_file(..., reorient_bones=False, bone_length=..., import_sockets=False)` exposes the corresponding UEFormat options.
 
 ## Current limitations
 

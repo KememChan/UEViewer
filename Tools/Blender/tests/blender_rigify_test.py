@@ -49,36 +49,37 @@ def _build_skeleton():
     _add_bone(eb, "Bip001Neck", (0, 0, 1.5), (0, 0, 1.58), "Bip001Spine2")
     _add_bone(eb, "Bip001Head", (0, 0, 1.58), (0, 0, 1.72), "Bip001Neck")
 
-    for side, sy in (("L", -1.0), ("R", 1.0)):
-        _add_bone(eb, f"Bip001{side}Clavicle", (0.02, 0.04 * sy, 1.47), (0.06, 0.16 * sy, 1.47), "Bip001Spine2")
-        _add_bone(eb, f"Bip001{side}UpperArm", (0.06, 0.16 * sy, 1.47), (0.06, 0.42 * sy, 1.46), f"Bip001{side}Clavicle", True)
-        _add_bone(eb, f"Bip001{side}Forearm", (0.06, 0.42 * sy, 1.46), (0.08, 0.67 * sy, 1.45), f"Bip001{side}UpperArm", True)
-        _add_bone(eb, f"Bip001{side}Hand", (0.08, 0.67 * sy, 1.45), (0.08, 0.77 * sy, 1.45), f"Bip001{side}Forearm", True)
+    # WuWa / UEFormat space: +X is character left, -Y is forward, +Z is up.
+    for side, sx in (("L", 1.0), ("R", -1.0)):
+        _add_bone(eb, f"Bip001{side}Clavicle", (0.04 * sx, -0.02, 1.47), (0.16 * sx, -0.06, 1.47), "Bip001Spine2")
+        _add_bone(eb, f"Bip001{side}UpperArm", (0.16 * sx, -0.06, 1.47), (0.42 * sx, -0.06, 1.46), f"Bip001{side}Clavicle", True)
+        _add_bone(eb, f"Bip001{side}Forearm", (0.42 * sx, -0.06, 1.46), (0.67 * sx, -0.08, 1.45), f"Bip001{side}UpperArm", True)
+        _add_bone(eb, f"Bip001{side}Hand", (0.67 * sx, -0.08, 1.45), (0.77 * sx, -0.08, 1.45), f"Bip001{side}Forearm", True)
 
         # Thumb (0 -> 01 -> 02) and four three-joint fingers (no Finger13).
-        _add_bone(eb, f"Bip001{side}Finger0", (0.09, 0.73 * sy, 1.47), (0.11, 0.77 * sy, 1.47), f"Bip001{side}Hand")
-        _add_bone(eb, f"Bip001{side}Finger01", (0.11, 0.77 * sy, 1.47), (0.12, 0.81 * sy, 1.47), f"Bip001{side}Finger0", True)
-        _add_bone(eb, f"Bip001{side}Finger02", (0.12, 0.81 * sy, 1.47), (0.13, 0.85 * sy, 1.47), f"Bip001{side}Finger01", True)
-        for fi, ox in ((1, -0.02), (2, 0.0), (3, 0.02), (4, 0.04)):
+        _add_bone(eb, f"Bip001{side}Finger0", (0.73 * sx, -0.09, 1.47), (0.77 * sx, -0.11, 1.47), f"Bip001{side}Hand")
+        _add_bone(eb, f"Bip001{side}Finger01", (0.77 * sx, -0.11, 1.47), (0.81 * sx, -0.12, 1.47), f"Bip001{side}Finger0", True)
+        _add_bone(eb, f"Bip001{side}Finger02", (0.81 * sx, -0.12, 1.47), (0.85 * sx, -0.13, 1.47), f"Bip001{side}Finger01", True)
+        for fi, oy in ((1, 0.02), (2, 0.0), (3, -0.02), (4, -0.04)):
             base = f"Bip001{side}Finger{fi}"
-            _add_bone(eb, base, (ox, 0.75 * sy, 1.47), (ox, 0.80 * sy, 1.47), f"Bip001{side}Hand")
-            _add_bone(eb, base + "1", (ox, 0.80 * sy, 1.47), (ox, 0.85 * sy, 1.47), base, True)
-            _add_bone(eb, base + "2", (ox, 0.85 * sy, 1.47), (ox, 0.90 * sy, 1.47), base + "1", True)
+            _add_bone(eb, base, (0.75 * sx, oy, 1.47), (0.80 * sx, oy, 1.47), f"Bip001{side}Hand")
+            _add_bone(eb, base + "1", (0.80 * sx, oy, 1.47), (0.85 * sx, oy, 1.47), base, True)
+            _add_bone(eb, base + "2", (0.85 * sx, oy, 1.47), (0.90 * sx, oy, 1.47), base + "1", True)
 
-        _add_bone(eb, f"Bip001{side}Thigh", (-0.01, 0.09 * sy, 1.0), (-0.01, 0.09 * sy, 0.55), "Bip001Pelvis")
-        _add_bone(eb, f"Bip001{side}Calf", (-0.01, 0.09 * sy, 0.55), (-0.03, 0.09 * sy, 0.12), f"Bip001{side}Thigh", True)
-        _add_bone(eb, f"Bip001{side}Foot", (-0.03, 0.09 * sy, 0.12), (0.07, 0.09 * sy, 0.02), f"Bip001{side}Calf", True)
-        _add_bone(eb, f"Bip001{side}Toe0", (0.07, 0.09 * sy, 0.02), (0.07, 0.09 * sy, 0.06), f"Bip001{side}Foot", True)
+        _add_bone(eb, f"Bip001{side}Thigh", (0.09 * sx, 0.01, 1.0), (0.09 * sx, 0.01, 0.55), "Bip001Pelvis")
+        _add_bone(eb, f"Bip001{side}Calf", (0.09 * sx, 0.01, 0.55), (0.09 * sx, 0.03, 0.12), f"Bip001{side}Thigh", True)
+        _add_bone(eb, f"Bip001{side}Foot", (0.09 * sx, 0.03, 0.12), (0.09 * sx, -0.07, 0.02), f"Bip001{side}Calf", True)
+        _add_bone(eb, f"Bip001{side}Toe0", (0.09 * sx, -0.07, 0.02), (0.09 * sx, -0.07, 0.06), f"Bip001{side}Foot", True)
 
     # Extra helper/secondary bones used by WuWa's post-Rigify grouping.
-    _add_bone(eb, "Bip001LThighTwist", (-0.03, -0.13, 0.95), (-0.03, -0.13, 0.75), "Bip001LThigh")
-    _add_bone(eb, "Bip001LUpArmTwist", (0.06, -0.20, 1.49), (0.06, -0.38, 1.49), "Bip001LUpperArm")
-    _add_bone(eb, "Bone_Chest001", (0.02, -0.04, 1.38), (0.02, -0.04, 1.46), "Bip001Spine2")
-    _add_bone(eb, "Bip001Piao001", (0.02, -0.06, 1.06), (0.02, -0.06, 0.98), "Bip001Pelvis")
+    _add_bone(eb, "Bip001LThighTwist", (0.13, 0.03, 0.95), (0.13, 0.03, 0.75), "Bip001LThigh")
+    _add_bone(eb, "Bip001LUpArmTwist", (0.20, -0.06, 1.49), (0.38, -0.06, 1.49), "Bip001LUpperArm")
+    _add_bone(eb, "Bone_Chest001", (0.04, -0.02, 1.38), (0.04, -0.02, 1.46), "Bip001Spine2")
+    _add_bone(eb, "Bip001Piao001", (0.06, -0.02, 1.06), (0.06, -0.02, 0.98), "Bip001Pelvis")
     hair_parent = "Bip001Head"
     for i in range(1, 5):
-        head = (0.0, 0.04, 1.62 + 0.04 * (i - 1))
-        tail = (0.0, 0.04, 1.66 + 0.04 * (i - 1))
+        head = (-0.04, 0.0, 1.62 + 0.04 * (i - 1))
+        tail = (-0.04, 0.0, 1.66 + 0.04 * (i - 1))
         name = f"Bone_Hair{i:03d}_M"
         _add_bone(eb, name, head, tail, hair_parent)
         hair_parent = name
@@ -89,12 +90,12 @@ def _build_skeleton():
 
 def _build_mesh(arm):
     vertices = [
-        (-0.1, -0.1, 0.0), (0.1, -0.1, 0.0), (0.1, 0.1, 0.0), (-0.1, 0.1, 0.0),
-        (-0.1, -0.1, 1.7), (0.1, -0.1, 1.7), (0.1, 0.1, 1.7), (-0.1, 0.1, 1.7),
+        (0.1, 0.1, 0.0), (0.1, -0.1, 0.0), (-0.1, -0.1, 0.0), (-0.1, 0.1, 0.0),
+        (0.1, 0.1, 1.7), (0.1, -0.1, 1.7), (-0.1, -0.1, 1.7), (-0.1, 0.1, 1.7),
     ]
     faces = [
-        (0, 1, 2), (0, 2, 3), (4, 7, 6), (4, 6, 5), (0, 4, 5), (0, 5, 1),
-        (1, 5, 6), (1, 6, 2), (2, 6, 7), (2, 7, 3), (3, 7, 4), (3, 4, 0),
+        (2, 1, 0), (3, 2, 0), (6, 7, 4), (5, 6, 4), (5, 4, 0), (1, 5, 0),
+        (6, 5, 1), (2, 6, 1), (7, 6, 2), (3, 7, 2), (4, 7, 3), (0, 4, 3),
     ]
     mesh = bpy.data.meshes.new("R2T1TestMd10011_Mesh")
     mesh.from_pydata(vertices, [], faces)
@@ -116,7 +117,7 @@ def _build_mesh(arm):
     for key_name in ("Pupil_L", "Pupil_R", "Pupil_Up", "Pupil_Down"):
         key = obj.shape_key_add(name=key_name, from_mix=False)
         for i in range(len(mesh.vertices)):
-            key.data[i].co = mesh.vertices[i].co + Vector((0.01, 0.002, 0.0))
+            key.data[i].co = mesh.vertices[i].co + Vector((-0.002, -0.01, 0.0))
 
     def add_group(name, weights):
         group = obj.vertex_groups.new(name=name)
@@ -156,6 +157,12 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     arm = _build_skeleton()
     mesh_obj = _build_mesh(arm)
+
+    # Guard the fixture itself: left is +X and forward is -Y in WuWa space.
+    assert arm.data.bones["Bip001LUpperArm"].head_local.x > 0
+    assert arm.data.bones["Bip001RUpperArm"].head_local.x < 0
+    foot = arm.data.bones["Bip001LFoot"]
+    assert foot.tail_local.y < foot.head_local.y
 
     rig = rig_builder.generate_rigify_rig(arm, bpy.context)
     assert rig is not None and rig.type == "ARMATURE"
@@ -221,7 +228,7 @@ def main():
             target = key_l.data[i].co
         else:
             target = key_r.data[i].co
-        expected = base + Vector((0.02, 0.004 + 0.001, 0.0))
+        expected = base + Vector((-0.004, -0.02 + 0.001, 0.0))
         assert (target - expected).length < 1e-5, (i, target, expected)
     animation = mesh_obj.data.shape_keys.animation_data
     assert animation is not None
