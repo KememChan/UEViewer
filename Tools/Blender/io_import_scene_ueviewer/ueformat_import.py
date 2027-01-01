@@ -5,10 +5,10 @@ Builds Blender mesh objects (LOD0), UV sets, vertex colors, materials, shape
 keys/morph targets, and optional armature/vertex-group skinning using the pure
 Python ueformat_reader module.
 
-Coordinate handling: Unreal (X forward, Y right, Z up) is mapped to Blender
-(X right, -Y forward, Z up) with scale applied, and triangle winding is
-reversed for Blender's counter-clockwise front faces. UV V is flipped for
-Blender image coordinates by default (flip_v=True).
+Coordinate handling matches the io_scene_ueformat / WuWa add-on importer:
+Unreal (X forward, Y right, Z up) is mirrored to (X, -Y, Z) with scale
+applied. UV V is flipped for Blender image coordinates by default
+(flip_v=True).
 """
 
 import os
@@ -24,18 +24,18 @@ except ImportError:
 
 
 def _convert_position(pos, scale):
-    """UE (x,y,z) -> Blender (y,-x,z) * scale (rotation, det +1)."""
+    """UE (x,y,z) -> UEFormat/WuWa Blender space (x,-y,z) * scale."""
     x = float(pos[0]) * scale
     y = float(pos[1]) * scale
     z = float(pos[2]) * scale
-    return (y, -x, z)
+    return (x, -y, z)
 
 
 def _convert_vector(vec, scale=1.0):
     x = float(vec[0]) * scale
     y = float(vec[1]) * scale
     z = float(vec[2]) * scale
-    return (y, -x, z)
+    return (x, -y, z)
 
 
 def _link_object(context, obj):
@@ -228,11 +228,8 @@ def _as_int(value, default=-1):
 
 
 def _ue_position_to_ueformat(pos, scale):
-    """UE (x, y, z) -> UEFormat Blender space (x, -y, z) * scale."""
-    x = float(pos[0]) * scale
-    y = float(pos[1]) * scale
-    z = float(pos[2]) * scale
-    return (x, -y, z)
+    """UE (x, y, z) -> UEFormat/WuWa Blender space (x, -y, z) * scale."""
+    return _convert_position(pos, scale)
 
 
 def _ue_quaternion_to_ueformat(rot):
@@ -329,126 +326,6 @@ def _reorient_bones(armature_data, bone_length, allowed_reorient_children=None):
         bone["post_quat"] = post_quat
 
 
-def _map_armature_bones_to_viewer_space(armature_data):
-    """Re-map UEFormat-space rest bones onto this add-on's mesh coordinate space.
-
-    The mesh importer maps UE positions with (x, y, z) -> (y, -x, z), while
-    UEFormat mirrors Y with (x, y, z) -> (x, -y, z).  The two spaces are related
-    by the reflection M = [[0, -1, 0], [-1, 0, 0], [0, 0, 1]].  A reflection
-    cannot be stored as a Blender bone's local rotation, so after letting
-    Blender resolve UEFormat's exact skeleton, sockets and reorientation, each
-    bone matrix is transformed as M @ matrix @ D where D flips local X.  D has
-    determinant -1, restoring a right-handed bone frame while keeping the
-    mapped head, tail (local Y) and length exact.
-    """
-    from mathutils import Matrix, Quaternion, Vector
-
-    try:
-        if getattr(armature_data, "bones", None) is None:
-            return
-    except Exception:
-        return
-
-    world_map = Matrix(
-        (
-            (0.0, -1.0, 0.0, 0.0),
-            (-1.0, 0.0, 0.0, 0.0),
-            (0.0, 0.0, 1.0, 0.0),
-            (0.0, 0.0, 0.0, 1.0),
-        )
-    )
-    local_mirror_x = Matrix(
-        (
-            (-1.0, 0.0, 0.0, 0.0),
-            (0.0, 1.0, 0.0, 0.0),
-            (0.0, 0.0, 1.0, 0.0),
-            (0.0, 0.0, 0.0, 1.0),
-        )
-    )
-
-    snapshots = {}
-    for bone in armature_data.bones:
-        props = {}
-        try:
-            keys = list(bone.keys())
-        except Exception:
-            keys = []
-        for key in ("orig_loc", "orig_quat", "post_quat", "reorient_direction", "is_socket"):
-            if key not in keys:
-                continue
-            try:
-                value = bone[key]
-            except Exception:
-                continue
-            if key in ("orig_loc", "reorient_direction"):
-                try:
-                    props[key] = Vector((-float(value[0]), float(value[1]), float(value[2])))
-                except Exception:
-                    pass
-            elif key in ("orig_quat", "post_quat"):
-                try:
-                    props[key] = Quaternion(
-                        (
-                            float(value[0]),
-                            float(value[1]),
-                            -float(value[2]),
-                            -float(value[3]),
-                        )
-                    )
-                except Exception:
-                    pass
-            else:
-                props[key] = value
-        try:
-            matrix = world_map @ bone.matrix_local @ local_mirror_x
-        except Exception:
-            continue
-        snapshots[bone.name] = {
-            "matrix": matrix,
-            "length": bone.length,
-            "props": props,
-        }
-
-    try:
-        bpy.ops.object.mode_set(mode="EDIT")
-    except Exception:
-        pass
-
-    edit_bones = armature_data.edit_bones
-
-    def _depth(edit_bone):
-        depth = 0
-        parent = edit_bone.parent
-        while parent is not None and depth < 4096:
-            depth += 1
-            parent = parent.parent
-        return depth
-
-    ordered = sorted(list(edit_bones), key=_depth)
-    for edit_bone in ordered:
-        snapshot = snapshots.get(edit_bone.name)
-        if snapshot is None:
-            continue
-        try:
-            edit_bone.matrix = snapshot["matrix"]
-        except Exception:
-            pass
-        try:
-            edit_bone.length = snapshot["length"]
-        except Exception:
-            pass
-        for key, value in snapshot["props"].items():
-            try:
-                edit_bone[key] = value
-            except Exception:
-                pass
-
-    try:
-        bpy.ops.object.mode_set(mode="OBJECT")
-    except Exception:
-        pass
-
-
 def _build_armature(
     context,
     skeleton,
@@ -458,12 +335,11 @@ def _build_armature(
     bone_length=4.0,
     import_sockets=True,
 ):
-    """Build the skeleton with io_scene_ueformat's rules, aligned to our mesh.
+    """Build the skeleton exactly like io_scene_ueformat / the WuWa add-on.
 
-    UEFormat's create_skeleton / reorient_bones algorithm is reproduced in its
-    own Blender space (Y mirrored) so negative-scale bones, parent/child edit
-    propagation and sockets behave identically to the reference add-on, then
-    the final rest bones are mapped onto this add-on's (y, -x, z) mesh space.
+    The mesh, bones, sockets and reorientation all use UEFormat's (x, -y, z)
+    Blender space so negative-scale bones, parent/child edit propagation and
+    Rigify's rest-bone assumptions match the reference importer.
     """
     bones = (skeleton or {}).get("bones") or []
     sockets = (skeleton or {}).get("sockets") or []
@@ -731,11 +607,6 @@ def _build_armature(
             pass
 
     try:
-        _map_armature_bones_to_viewer_space(arm_data)
-    except Exception:
-        pass
-
-    try:
         context.view_layer.objects.active = previous_active
     except Exception:
         pass
@@ -795,7 +666,7 @@ def _bind_weights(mesh_obj, arm_obj, skeleton, weights, bone_names):
         if vg is None:
             continue
         try:
-            vg.add([vi], w, "REPLACE")
+            vg.add([vi], w, "ADD")
         except Exception:
             continue
     try:
@@ -896,8 +767,8 @@ def import_uemodel_file(
                 raise ValueError("UEModel contains an out-of-range triangle index")
             if a == b or b == c or a == c:
                 continue
-            # Reverse Unreal's clockwise front-face order for Blender.
-            faces.append((a, c, b))
+            # Keep the source index order, matching io_scene_ueformat/WuWa.
+            faces.append((a, b, c))
             face_material_indices.append(slot_by_triangle.get(tri_index, 0))
 
         mesh = bpy.data.meshes.new(base_name + "_Mesh")

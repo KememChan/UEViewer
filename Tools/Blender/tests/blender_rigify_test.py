@@ -3,9 +3,9 @@
 Run with:
     blender -b --factory-startup --python-exit-code 1 --python blender_rigify_test.py
 
-The skeleton uses this add-on's coordinate space: +X forward, -Y character
-left, +Z up.  Toe bones point up along +Z like the real WuWa skeleton so the
-heel helper bones are non-degenerate.
+The skeleton uses WuWa / io_scene_ueformat Blender space: +X character left,
+-Y forward, +Z up.  Toe bones point up along +Z like the real WuWa skeleton
+so the heel helper bones are non-degenerate.
 """
 
 import sys
@@ -188,9 +188,9 @@ def main():
     assert eye_tracker and eye_l and eye_r
     head_bone = rig.data.bones.get("Bip001Head") or rig.data.bones.get("ORG-head")
     assert head_bone is not None
-    assert (eye_tracker.head_local - head_bone.head_local - Vector((0.15, 0.0, 0.03))).length < 1e-5
-    assert (eye_l.head_local - eye_tracker.head_local - Vector((0.0, -0.03, 0.0))).length < 1e-5
-    assert (eye_r.head_local - eye_tracker.head_local - Vector((0.0, 0.03, 0.0))).length < 1e-5
+    assert (eye_tracker.head_local - head_bone.head_local - Vector((0.0, -0.15, 0.03))).length < 1e-5
+    assert (eye_l.head_local - eye_tracker.head_local - Vector((0.03, 0.0, 0.0))).length < 1e-5
+    assert (eye_r.head_local - eye_tracker.head_local - Vector((-0.03, 0.0, 0.0))).length < 1e-5
     assert eye_l.parent == eye_tracker and eye_r.parent == eye_tracker
     assert _membership(rig, "EyeTracker") == ["Torso"]
     for widget_name in ("WGT-rig_eyes", "WGT-rig_eye.L", "WGT-rig_eye.R"):
@@ -199,8 +199,8 @@ def main():
         assert any(c.name.startswith("WGTS") for c in widget.users_collection), widget_name
         assert all(c.name.startswith("WGTS") for c in widget.users_collection), widget_name
         expected_loc = (
-            Vector((0.0, 0.3, 0.0)) if widget_name.endswith("eye.L") else
-            Vector((0.0, -0.3, 0.0)) if widget_name.endswith("eye.R") else
+            Vector((-0.3, 0.0, 0.0)) if widget_name.endswith("eye.L") else
+            Vector((0.3, 0.0, 0.0)) if widget_name.endswith("eye.R") else
             Vector((0.0, 0.0, 0.0))
         )
         assert (widget.location - expected_loc).length < 1e-5, (widget_name, widget.location[:])
@@ -217,10 +217,12 @@ def main():
     key_r = keys["Pupil_L.R"]
     for i, vertex in enumerate(mesh_obj.data.vertices):
         base = basis.data[i].co
-        if base.y <= 0:
-            assert abs(key_l.data[i].co.x - (base.x + 0.02 - 0.001)) < 1e-5, (i, key_l.data[i].co)
+        if base.x >= 0:
+            target = key_l.data[i].co
         else:
-            assert abs(key_r.data[i].co.x - (base.x + 0.02 - 0.001)) < 1e-5, (i, key_r.data[i].co)
+            target = key_r.data[i].co
+        expected = base + Vector((0.02, 0.004 + 0.001, 0.0))
+        assert (target - expected).length < 1e-5, (i, target, expected)
     animation = mesh_obj.data.shape_keys.animation_data
     assert animation is not None
     drivers = {d.data_path: d.driver for d in animation.drivers}

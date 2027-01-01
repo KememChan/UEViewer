@@ -393,20 +393,6 @@ def create_circle_widget(name, radius=0.1, coll=None, location=(0.0, 0.0, 0.0)):
 # 2. Rigify Rig Generator
 # -----------------------------------------------------------------------------
 
-def _wuwa_to_addon(vec):
-    """Convert a WuWa/UEFormat-space vector (x, y, z) into add-on space.
-
-    WuWa coordinates use +X = character left, -Y = forward, +Z = up.  The
-    add-on importer maps UE data to (left=-Y, forward=+X, up=+Z).  The
-    mapping is an involution, so it also converts add-on vectors back to
-    WuWa space when needed.
-    """
-    return Vector((-vec[1], -vec[0], vec[2]))
-
-
-_addon_to_wuwa = _wuwa_to_addon
-
-
 # Twist/helper vertex groups merged into Rigify DEF- deform groups, matching
 # the WuWa Rigify workflow.
 WUWA_WEIGHT_MAPPINGS = {
@@ -703,9 +689,8 @@ def _split_pupil_shape_keys(mesh_obj):
             border_vertices.update(edge)
     movable_unconnected = unconnected_vertices - border_vertices
 
-    # WuWa offsets (Y is forward/back in WuWa space) mapped into add-on space.
-    offset_connected = _wuwa_to_addon(Vector((0.0, -0.001, 0.0)))
-    offset_unconnected = _wuwa_to_addon(Vector((0.0, 0.001, 0.0)))
+    offset_connected = Vector((0.0, -0.001, 0.0))
+    offset_unconnected = Vector((0.0, 0.001, 0.0))
 
     shape_keys = mesh_obj.data.shape_keys
     keys = shape_keys.key_blocks
@@ -730,8 +715,8 @@ def _split_pupil_shape_keys(mesh_obj):
                 offset = offset_unconnected
             else:
                 offset = Vector((0.0, 0.0, 0.0))
-            # WuWa +X is character left; add-on left is -Y.
-            if base_co.y <= 0.0:
+            # WuWa space uses +X = character left.
+            if base_co.x >= 0.0:
                 key_l.data[i].co = base_co + delta * 2.0 + offset
             else:
                 key_r.data[i].co = base_co + delta * 2.0 + offset
@@ -814,7 +799,7 @@ def _setup_eye_tracker(rig_obj, meshes):
     eb = rig_obj.data.edit_bones
     head_eb = eb.get("ORG-head") or eb.get("head")
     if head_eb:
-        et_head = head_eb.head + _wuwa_to_addon(Vector((0.0, -0.15, 0.03)))
+        et_head = head_eb.head + Vector((0.0, -0.15, 0.03))
         eye_tracker = eb.get("EyeTracker") or eb.new("EyeTracker")
         eye_tracker.head = et_head
         eye_tracker.tail = et_head + Vector((0.0, 0.0, 0.03))
@@ -823,7 +808,7 @@ def _setup_eye_tracker(rig_obj, meshes):
         tail_offset = eye_tracker.tail - eye_tracker.head
         for side, x_off in (("L", 0.03), ("R", -0.03)):
             eye_bone = eb.get("Eye." + side) or eb.new("Eye." + side)
-            eye_bone.head = et_head + _wuwa_to_addon(Vector((x_off, 0.0, 0.0)))
+            eye_bone.head = et_head + Vector((x_off, 0.0, 0.0))
             eye_bone.tail = eye_bone.head + tail_offset
             eye_bone.parent = eye_tracker
             eye_bone.use_connect = False
@@ -833,11 +818,11 @@ def _setup_eye_tracker(rig_obj, meshes):
     wgts_collection.hide_viewport = True
     eye_widget_l = create_circle_widget(
         "WGT-rig_eye.L", radius=0.1, coll=wgts_collection,
-        location=_wuwa_to_addon(Vector((-0.3, 0.0, 0.0))),
+        location=Vector((-0.3, 0.0, 0.0)),
     )
     eye_widget_r = create_circle_widget(
         "WGT-rig_eye.R", radius=0.1, coll=wgts_collection,
-        location=_wuwa_to_addon(Vector((0.3, 0.0, 0.0))),
+        location=Vector((0.3, 0.0, 0.0)),
     )
     eyes_widget = create_double_capsule_widget(
         "WGT-rig_eyes", inner_radius=0.14, outer_radius=0.17,
@@ -885,15 +870,14 @@ def _create_horizontal_tweak_bone(ebones, source_name, new_name):
         tweak.roll = src.roll
     tweak.head = src.head.copy()
     direction = src.tail - src.head
-    direction_w = _addon_to_wuwa(direction)
-    rotated = Matrix.Rotation(-pi / 2.0, 3, 'X') @ direction_w
+    rotated = Matrix.Rotation(-pi / 2.0, 3, 'X') @ direction
     rotated.z = 0.0
     if rotated.length < 1e-8:
-        rotated = Vector((direction_w.x, direction_w.y, 0.0))
+        rotated = Vector((direction.x, direction.y, 0.0))
     if rotated.length < 1e-8:
         rotated = Vector((1.0, 0.0, 0.0))
     rotated.normalize()
-    tweak.tail = tweak.head + _wuwa_to_addon(rotated) * 0.05
+    tweak.tail = tweak.head + rotated * 0.05
     tweak.roll = src.roll
     tweak.parent = src.parent
     src.use_connect = False
@@ -946,9 +930,8 @@ def generate_rigify_rig(armature_obj, context):
         if bone_length < 0.06:
             direction = (spine_bone.tail - spine_bone.head).normalized()
             spine_bone.tail = spine_bone.head + direction * 0.15
-            # WuWa sets world Y (forward/back) to the spine head's Y, which is
-            # add-on X after coordinate conversion.
-            spine_bone.tail.x = spine_bone.head.x
+            # WuWa sets world Y (forward/back) to the spine head's Y.
+            spine_bone.tail.y = spine_bone.head.y
             spine_bone.head.z += 0.03
             spine_bone.tail.z += 0.03
 

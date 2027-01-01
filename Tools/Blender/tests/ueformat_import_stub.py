@@ -308,10 +308,10 @@ with tempfile.TemporaryDirectory() as td:
     mesh = mesh_obj.data
     assert len(mesh.vertices) == 4, len(mesh.vertices)
     assert len(mesh.polygons) == 2, len(mesh.polygons)
-    # Coordinate conversion + winding reversal check on first triangle.
+    # Coordinate mirroring and source winding match io_scene_ueformat.
     v0 = mesh.vertices[0].co
-    assert abs(v0[0] - 0.02) < 1e-5 and abs(v0[1] - (-0.01)) < 1e-5 and abs(v0[2] - 0.03) < 1e-5, v0
-    assert mesh.polygons[0].vertices == (0, 2, 1), mesh.polygons[0].vertices
+    assert abs(v0[0] - 0.01) < 1e-5 and abs(v0[1] - (-0.02)) < 1e-5 and abs(v0[2] - 0.03) < 1e-5, v0
+    assert mesh.polygons[0].vertices == (0, 1, 2), mesh.polygons[0].vertices
     assert len(mesh.uv_layers) == 2, len(mesh.uv_layers)
     assert abs(mesh.uv_layers[0].data[0].uv[1] - 0.0) < 1e-5  # V flipped: 1-1
     assert len(mesh.color_attributes) == 1

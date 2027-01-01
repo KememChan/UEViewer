@@ -4,8 +4,7 @@ Run with:
     blender -b --factory-startup --python-exit-code 1 --python blender_ueformat_armature_test.py
 
 The expected transforms below were generated with the reference UEFormat
-importer and mapped from its (x, -y, z) space into this add-on's (y, -x, z)
-mesh space.
+importer in its (x, -y, z) Blender space.
 """
 
 import sys
@@ -56,25 +55,25 @@ def _skeleton_bytes():
 
 
 EXPECTED_REORIENT = {
-    "Root": (None, (0.0, 0.0, 0.0), (0.0, -0.065, 0.0), 0.065),
-    "Spine": ("Root", (0.0, -0.1, 0.0), (0.0, -0.1, 0.05), 0.05),
-    "ArmL": ("Spine", (0.05, -0.1, 0.0), (0.05, -0.1, 0.07), 0.07),
-    "ZeroScale": ("ArmL", (0.05, -0.1, 0.07), (0.05, -0.1, 0.11), 0.04),
-    "HandSocket": ("ArmL", (0.06, -0.08, 0.03), (0.06, -0.12, 0.03), 0.04),
-    "ArmR": ("Spine", (-0.05, -0.1, 0.0), (-0.03, -0.1, 0.034641), 0.04),
-    "LowerSocket": ("ArmR", (-0.055, -0.08, -0.00866), (-0.035, -0.08, 0.025981), 0.04),
-    "Leaf": ("Root", (0.0, 0.0, -0.03), (0.0, -0.04, -0.03), 0.04),
+    "Root": (None, (0.0, 0.0, 0.0), (0.065, 0.0, 0.0), 0.065),
+    "Spine": ("Root", (0.1, 0.0, 0.0), (0.1, 0.0, 0.05), 0.05),
+    "ArmL": ("Spine", (0.1, -0.05, 0.0), (0.1, -0.05, 0.07), 0.07),
+    "ZeroScale": ("ArmL", (0.1, -0.05, 0.07), (0.1, -0.05, 0.11), 0.04),
+    "HandSocket": ("ArmL", (0.08, -0.06, 0.03), (0.12, -0.06, 0.03), 0.04),
+    "ArmR": ("Spine", (0.1, 0.05, 0.0), (0.1, 0.03, 0.034641), 0.04),
+    "LowerSocket": ("ArmR", (0.08, 0.055, -0.00866), (0.08, 0.035, 0.025981), 0.04),
+    "Leaf": ("Root", (0.0, 0.0, -0.03), (0.04, 0.0, -0.03), 0.04),
 }
 
 EXPECTED_NO_REORIENT = {
-    "Root": (None, (0.0, 0.0, 0.0), (-0.04, 0.0, 0.0), 0.04),
-    "Spine": ("Root", (0.0, -0.1, 0.0), (-0.04, -0.1, 0.0), 0.04),
-    "ArmL": ("Spine", (0.05, -0.1, 0.0), (0.05, -0.14, 0.0), 0.04),
-    "ZeroScale": ("ArmL", (0.05, -0.1, 0.07), (0.05, -0.14, 0.07), 0.04),
-    "HandSocket": ("ArmL", (0.06, -0.08, 0.03), (0.06, -0.12, 0.03), 0.04),
-    "ArmR": ("Spine", (-0.05, -0.1, 0.0), (-0.03, -0.1, 0.034641), 0.04),
-    "LowerSocket": ("ArmR", (-0.055, -0.08, -0.00866), (-0.035, -0.08, 0.025981), 0.04),
-    "Leaf": ("Root", (0.0, 0.0, -0.03), (-0.04, 0.0, -0.03), 0.04),
+    "Root": (None, (0.0, 0.0, 0.0), (0.0, 0.04, 0.0), 0.04),
+    "Spine": ("Root", (0.1, 0.0, 0.0), (0.1, 0.04, 0.0), 0.04),
+    "ArmL": ("Spine", (0.1, -0.05, 0.0), (0.14, -0.05, 0.0), 0.04),
+    "ZeroScale": ("ArmL", (0.1, -0.05, 0.07), (0.14, -0.05, 0.07), 0.04),
+    "HandSocket": ("ArmL", (0.08, -0.06, 0.03), (0.12, -0.06, 0.03), 0.04),
+    "ArmR": ("Spine", (0.1, 0.05, 0.0), (0.1, 0.03, 0.034641), 0.04),
+    "LowerSocket": ("ArmR", (0.08, 0.055, -0.00866), (0.08, 0.035, 0.025981), 0.04),
+    "Leaf": ("Root", (0.0, 0.0, -0.03), (0.0, 0.04, -0.03), 0.04),
 }
 
 
@@ -153,14 +152,14 @@ def main():
 
             bones = arm.data.bones
             root = bones["Root"]
-            assert_close(root["reorient_direction"], (-1.0, 0.0, 0.0), label="Root direction")
+            assert_close(root["reorient_direction"], (1.0, 0.0, 0.0), label="Root direction")
             assert_close(bones["Spine"]["reorient_direction"], (0.0, 0.0, 1.0), label="Spine direction")
             assert_close(bones["ArmL"]["reorient_direction"], (0.0, 0.0, 1.0), label="ArmL direction")
             assert_close(bones["ArmL"]["orig_loc"], (0.0, -0.05, 0.0), label="ArmL orig_loc")
-            assert_close(bones["Spine"]["orig_loc"], (-0.1, 0.0, 0.0), label="Spine orig_loc")
+            assert_close(bones["Spine"]["orig_loc"], (0.1, 0.0, 0.0), label="Spine orig_loc")
             # Blender quaternion iteration order is (w, x, y, z).
-            assert_close(bones["ArmL"]["orig_quat"], (-0.70710678, 0.0, 0.0, 0.70710678), label="ArmL orig_quat")
-            assert_close(bones["ArmL"]["post_quat"], (0.5, 0.5, 0.5, 0.5), label="ArmL post_quat")
+            assert_close(bones["ArmL"]["orig_quat"], (-0.70710678, 0.0, 0.0, -0.70710678), label="ArmL orig_quat")
+            assert_close(bones["ArmL"]["post_quat"], (0.5, 0.5, -0.5, -0.5), label="ArmL post_quat")
             assert bones["HandSocket"]["is_socket"] is True
             assert bones["LowerSocket"]["is_socket"] is True
             assert "orig_loc" not in bones["HandSocket"].keys()
@@ -173,12 +172,12 @@ def main():
             check_layout(arm, EXPECTED_NO_REORIENT)
             bones = arm.data.bones
             assert_close(bones["Root"]["orig_loc"], (0.0, 0.0, 0.0), label="Root orig_loc")
-            assert_close(bones["Spine"]["orig_loc"], (-0.1, 0.0, 0.0), label="Spine orig_loc")
+            assert_close(bones["Spine"]["orig_loc"], (0.1, 0.0, 0.0), label="Spine orig_loc")
             assert_close(bones["ArmL"]["orig_loc"], (0.0, -0.05, 0.0), label="ArmL orig_loc")
             assert_close(bones["ArmR"]["orig_loc"], (0.0, 0.05, 0.0), label="ArmR orig_loc")
             assert_close(bones["Leaf"]["orig_loc"], (0.0, 0.0, -0.03), label="Leaf orig_loc")
-            assert_close(bones["ArmL"]["orig_quat"], (-0.70710678, 0.0, 0.0, 0.70710678), label="ArmL orig_quat")
-            assert_close(bones["ArmL"]["post_quat"], (-0.70710678, 0.0, 0.0, -0.70710678), label="ArmL post_quat")
+            assert_close(bones["ArmL"]["orig_quat"], (-0.70710678, 0.0, 0.0, -0.70710678), label="ArmL orig_quat")
+            assert_close(bones["ArmL"]["post_quat"], (-0.70710678, 0.0, 0.0, 0.70710678), label="ArmL post_quat")
             assert_close(bones["ArmR"]["orig_quat"], (-0.8660254, -0.5, 0.0, 0.0), label="ArmR orig_quat")
             assert_close(bones["ArmR"]["post_quat"], (-0.8660254, 0.5, 0.0, 0.0), label="ArmR post_quat")
         finally:
