@@ -1899,7 +1899,13 @@ def setup_silver_palace_face_panel(rig_obj, scale=1.0):
         con.map_from = map_from
         con.map_to = map_to
         con.target_space = "LOCAL"
-        con.owner_space = "POSE"
+        # Armature ("pose") space: POSE was the pre-4.1 enum name and
+        # is gone in Blender 5.x, where setting it raises and aborted
+        # face panel creation before any SP driver was added.
+        try:
+            con.owner_space = "LOCAL_WITH_PARENT"
+        except TypeError:
+            con.owner_space = "POSE"
         con.use_motion_extrapolate = False
         if from_min > from_max:
             # Transform constraints need min < max (eye-close scale
@@ -1995,6 +2001,12 @@ def setup_silver_palace_face_panel(rig_obj, scale=1.0):
         drive(target, "M_O", "y", 0.0, slider,
               "y", 0.0, -mouth_open * 0.5)
     slider_z("M_Anger", inner_brows, -brow_eye * 0.6)
+    for name in ("ORG-eyebrow01_l", "ORG-upeyelid_l", "ORG-lipdown_m",
+                 "ORG-angulusoris_l", "ORG-eyeBall_l"):
+        bone = bones.get(name)
+        if bone is not None:
+            bone.use_deform = True
+    rig_obj["sp_face_panel_drivers"] = count
     print(f"[UEViewer] Silver Palace face panel: {count} bone drivers")
     return count
 
@@ -2311,11 +2323,21 @@ def create_face_panel(rig_obj, context):
         for con in list(pb.constraints):
             if con.name.startswith("FP_"):
                 pb.constraints.remove(con)
+    # Silver Palace expressions are bone-based, not shape keys; wire
+    # them first so a shape-key driver failure cannot block them.
+    try:
+        setup_silver_palace_face_panel(rig_obj, scale=s)
+    except Exception as exc:
+        print(f"[UEViewer] Silver Palace face panel failed: {exc}")
+        import traceback
+        traceback.print_exc()
     for char_mesh in char_meshes:
-        _delete_non_preserved_shape_key_drivers(char_mesh)
-        setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
-    # Silver Palace expressions are bone-based, not shape keys.
-    setup_silver_palace_face_panel(rig_obj, scale=s)
+        try:
+            _delete_non_preserved_shape_key_drivers(char_mesh)
+            setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
+        except Exception as exc:
+            print(f"[UEViewer] Face panel shape-key drivers failed "
+                  f"for {char_mesh.name}: {exc}")
 
     # 9. Theme colours and bone collections.
     theme_bones = {
