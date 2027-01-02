@@ -466,12 +466,31 @@ def apply_material_features_live(context=None, props=None):
 
 
 def frame_viewport_on_objects(context, objects):
-    """Centers and frames the 3D viewport on the specified objects."""
+    """Centers and frames the 3D viewport on the specified objects.
+
+    Meshes win over armatures: a skeleton can contain far-away socket
+    or helper bones, and framing those too zooms the viewport so far
+    out that the character is an invisible speck in an empty grid
+    (Silver Palace imports looked like "nothing imported").
+    """
     if not objects:
         return
     valid_objs = [o for o in objects if o and o.name in context.scene.objects]
+    meshes = [o for o in valid_objs if getattr(o, "type", None) == "MESH"]
+    if meshes:
+        valid_objs = meshes
     if not valid_objs:
         return
+    for obj in valid_objs:
+        try:
+            obj.hide_viewport = False
+            obj.hide_set(False)
+        except Exception:
+            pass
+        print(
+            "[UEViewer] Framing %s at %s, dimensions %s"
+            % (obj.name, tuple(round(c, 3) for c in obj.location),
+               tuple(round(c, 3) for c in obj.dimensions)))
 
     try:
         bpy.ops.object.select_all(action="DESELECT")
