@@ -70,6 +70,10 @@ def _build():
     _add(eb, "lipup_m", (0, -0.11, 1.915), (0, -0.14, 1.915), "face_main")
     _add(eb, "lipdown_m", (0, -0.11, 1.895), (0, -0.14, 1.895), "face_main")
     _add(eb, "jaw_02", (0, -0.08, 1.88), (0, -0.11, 1.86), "face_main")
+    # Duplicate Part1 hierarchy carrying the hair, like the real export.
+    _add(eb, "Part1_head", (0, -0.05, 1.95), (0, -0.05, 2.20), "neck_01")
+    _add(eb, "Part1_dyn_hair_main", (0, 0.05, 2.25), (0, 0.05, 2.35),
+         "Part1_head")
 
     for side, sx in (("l", 1.0), ("r", -1.0)):
         _add(eb, f"clavicle_{side}", (0.02 * sx, 0.01, 1.73),
