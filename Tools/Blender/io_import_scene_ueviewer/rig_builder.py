@@ -1827,6 +1827,155 @@ def setup_face_panel_drivers(rig_obj, char_mesh, scale=1.0):
 
 
 
+def setup_silver_palace_face_panel(rig_obj, scale=1.0):
+    """Drive Silver Palace face bones from the face panel controllers.
+
+    SP expressions are bone-based (no morphs in the body part):
+    eyebrow01..03, upeyelid/loweyelid, inside/outsideeye, lipup/
+    lipdown, angulusoris (mouth corners), jaw and eyeBall bones under
+    face_main/head, ORG-prefixed by Rigify.  Transformation constraints
+    map panel slider travel to armature-space offsets on those bones,
+    so bone roll/local axes do not matter.  Returns constraint count.
+    """
+    pbones = rig_obj.pose.bones
+    if "ORG-face_main" not in pbones:
+        return 0
+    s = scale if scale else 1.0
+    bones = rig_obj.data.bones
+
+    def head_z(name, fallback):
+        bone = bones.get(name)
+        return bone.head_local.z if bone else fallback
+
+    # Feature-sized offsets measured from the actual face layout.
+    brow_eye = abs(head_z("ORG-eyebrow02_l", 0.03) -
+                   head_z("ORG-upeyelid_l", 0.0)) or 0.03 * s
+    eye_h = abs(head_z("ORG-upeyelid_l", 0.02) -
+                head_z("ORG-loweyelid_l", 0.0)) or 0.02 * s
+    mouth_open = max(eye_h * 1.2, 0.02 * s)
+    slider = 0.02 * s
+
+    for pb in pbones:
+        for con in list(pb.constraints):
+            if con.name.startswith("SPFP_"):
+                pb.constraints.remove(con)
+
+    count = 0
+
+    def drive(target, controller, from_axis, from_min, from_max,
+              to_axis, to_min, to_max, map_from="LOCATION",
+              map_to="LOCATION"):
+        nonlocal count
+        pb = pbones.get(target)
+        if pb is None or controller not in pbones:
+            return
+        con = pb.constraints.new(type="TRANSFORM")
+        con.name = f"SPFP_{controller}_{target}"[:63]
+        con.target = rig_obj
+        con.subtarget = controller
+        con.map_from = map_from
+        con.map_to = map_to
+        con.target_space = "LOCAL"
+        con.owner_space = "POSE"
+        con.use_motion_extrapolate = False
+        if from_min > from_max:
+            # Transform constraints need min < max (eye-close scale
+            # runs 1.0 -> 0.5); swap both ends to keep the mapping.
+            from_min, from_max = from_max, from_min
+            to_min, to_max = to_max, to_min
+        suffix = {"LOCATION": "", "ROTATION": "_rot",
+                  "SCALE": "_scale"}[map_from]
+        setattr(con, f"from_min_{from_axis}{suffix}", from_min)
+        setattr(con, f"from_max_{from_axis}{suffix}", from_max)
+        to_suffix = {"LOCATION": "", "ROTATION": "_rot",
+                     "SCALE": "_scale"}[map_to]
+        setattr(con, f"to_min_{to_axis}{to_suffix}", to_min)
+        setattr(con, f"to_max_{to_axis}{to_suffix}", to_max)
+        setattr(con, f"map_to_{to_axis}_from", from_axis.upper())
+        count += 1
+
+    def slider_z(controller, targets, amount):
+        for target in targets:
+            drive(target, controller, "y", 0.0, slider, "z", 0.0, amount)
+
+    brows = [f"ORG-eyebrow0{i}_{side}" for side in ("l", "r")
+             for i in (1, 2, 3)]
+    inner_brows = ["ORG-eyebrow01_l", "ORG-eyebrow01_r"]
+    outer_brows = ["ORG-eyebrow03_l", "ORG-eyebrow03_r"]
+
+    # Eyebrow sliders + bracket.
+    slider_z("B_Happy", brows, brow_eye * 0.6)
+    slider_z("B_Cheerful", brows, brow_eye)
+    slider_z("B_Sad", inner_brows, brow_eye * 0.8)
+    slider_z("B_Sad", outer_brows, -brow_eye * 0.4)
+    slider_z("B_Anger", inner_brows, -brow_eye * 0.8)
+    slider_z("B_Flat", brows, -brow_eye * 0.4)
+    for side, sign in (("l", -1.0), ("r", 1.0)):
+        drive(f"ORG-eyebrow01_{side}", "B_Inside_Add", "y", 0.0, slider,
+              "x", 0.0, sign * brow_eye * 0.5)
+        drive(f"ORG-eyebrow01_{side}", "B_Anger", "y", 0.0, slider,
+              "x", 0.0, sign * brow_eye * 0.4)
+    for target in brows:
+        drive(target, "Eyebrows", "y", -0.01 * s, 0.01 * s,
+              "z", -brow_eye * 0.6, brow_eye * 0.6)
+
+    # Eye fans + close (Eye/EyeTracker scale) per side.
+    for side, suffix in (("l", ".L"), ("r", ".R")):
+        slider_z("Smile" + suffix, [f"ORG-loweyelid_{side}"], eye_h * 0.5)
+        slider_z("Smile" + suffix, [f"ORG-angulusoris_{side}"],
+                 mouth_open * 0.4)
+        slider_z("Anger" + suffix, [f"ORG-upeyelid_{side}"], -eye_h * 0.4)
+        slider_z("Anger" + suffix, [f"ORG-eyebrow01_{side}"],
+                 -brow_eye * 0.6)
+        slider_z("Sad" + suffix, [f"ORG-eyebrow01_{side}"], brow_eye * 0.6)
+        slider_z("Focus" + suffix, [f"ORG-upeyelid_{side}"], -eye_h * 0.3)
+        slider_z("Insipid" + suffix, [f"ORG-upeyelid_{side}"], -eye_h * 0.7)
+        for controller in ("Eye" + suffix, "EyeTracker"):
+            drive(f"ORG-upeyelid_{side}", controller, "y", 1.0, 0.5,
+                  "z", 0.0, -eye_h, map_from="SCALE")
+            drive(f"ORG-loweyelid_{side}", controller, "y", 1.0, 0.5,
+                  "z", 0.0, eye_h * 0.3, map_from="SCALE")
+        # Gaze: Eye controller location -> eyeBall yaw/pitch.
+        drive(f"ORG-eyeBall_{side}", "Eye" + suffix, "x",
+              -0.03 * s, 0.03 * s, "z", -0.5, 0.5, map_to="ROTATION")
+        drive(f"ORG-eyeBall_{side}", "Eye" + suffix, "y",
+              -0.03 * s, 0.03 * s, "x", 0.4, -0.4, map_to="ROTATION")
+
+    # Mouth: open (Mouth controller + vowel/expression sliders),
+    # corners, and lip shapes.
+    jaw_targets = ["ORG-lipdown_m", "ORG-lipdown_l", "ORG-lipdown_r",
+                   "ORG-jaw_01", "ORG-jaw_02", "ORG-lowerteeth"]
+    lipup_targets = ["ORG-lipup_m", "ORG-lipup_l", "ORG-lipup_r"]
+    for controller, amount in (("Mouth", 1.0), ("Aa", 1.0), ("M_A", 0.8),
+                               ("M_Laugh", 0.9), ("M_OpenSmall", 0.4),
+                               ("M_ScaredTooth", 0.5)):
+        from_max = slider if controller != "Mouth" else slider
+        for target in jaw_targets:
+            drive(target, controller, "y", 0.0, from_max,
+                  "z", 0.0, -mouth_open * amount)
+        for target in lipup_targets:
+            drive(target, controller, "y", 0.0, from_max,
+                  "z", 0.0, mouth_open * 0.25 * amount)
+    for side, suffix, sign in (("l", ".L", 1.0), ("r", ".R", -1.0)):
+        corner = f"ORG-angulusoris_{side}"
+        drive(corner, "Mouth" + suffix, "y", -0.01 * s, 0.01 * s,
+              "z", -mouth_open * 0.4, mouth_open * 0.4)
+        drive(corner, "Mouth" + suffix, "x", -0.01 * s, 0.01 * s,
+              "x", -sign * mouth_open * 0.3, sign * mouth_open * 0.3)
+        drive(corner, "M_O", "y", 0.0, slider,
+              "x", 0.0, -sign * mouth_open * 0.4)
+        drive(corner, "M_Scared", "y", 0.0, slider,
+              "z", 0.0, -mouth_open * 0.3)
+        drive(corner, "M_Anger", "y", 0.0, slider,
+              "z", 0.0, -mouth_open * 0.4)
+    for target in lipup_targets + jaw_targets[:3]:
+        drive(target, "M_O", "y", 0.0, slider,
+              "y", 0.0, -mouth_open * 0.5)
+    slider_z("M_Anger", inner_brows, -brow_eye * 0.6)
+    print(f"[UEViewer] Silver Palace face panel: {count} bone drivers")
+    return count
+
+
 def create_face_panel(rig_obj, context):
     """Create the interactive face panel on a Rigify rig.
 
@@ -2142,6 +2291,8 @@ def create_face_panel(rig_obj, context):
     for char_mesh in char_meshes:
         _delete_non_preserved_shape_key_drivers(char_mesh)
         setup_face_panel_drivers(rig_obj, char_mesh, scale=s)
+    # Silver Palace expressions are bone-based, not shape keys.
+    setup_silver_palace_face_panel(rig_obj, scale=s)
 
     # 9. Theme colours and bone collections.
     theme_bones = {

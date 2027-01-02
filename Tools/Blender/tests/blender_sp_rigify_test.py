@@ -48,8 +48,28 @@ def _build():
     _add(eb, "spine_03", (0, -0.03, 1.53), (0, 0.01, 1.77), "spine_02", True)
     _add(eb, "neck_01", (0, 0.01, 1.77), (0, 0.01, 1.87), "spine_03", True)
     _add(eb, "head", (0, 0.01, 1.87), (0, 0.01, 2.27), "neck_01", True)
-    _add(eb, "eyeBall_l", (0.05, -0.09, 2.0), (0.05, -0.13, 2.0), "head")
     _add(eb, "face_main", (0, -0.05, 1.95), (0, -0.09, 1.95), "head")
+    _add(eb, "jaw_01", (0, -0.05, 1.90), (0, -0.09, 1.88), "head")
+    _add(eb, "lowerteeth", (0, -0.10, 1.92), (0, -0.13, 1.92), "head")
+    for side, sx in (("l", 1.0), ("r", -1.0)):
+        _add(eb, f"eyeBall_{side}", (0.05 * sx, -0.09, 2.0),
+             (0.05 * sx, -0.13, 2.0), "head")
+        for i, x in enumerate((0.02, 0.05, 0.08), start=1):
+            _add(eb, f"eyebrow0{i}_{side}", (x * sx, -0.10, 2.08),
+                 (x * sx, -0.13, 2.08), "face_main")
+        _add(eb, f"upeyelid_{side}", (0.05 * sx, -0.11, 2.03),
+             (0.05 * sx, -0.14, 2.03), "face_main")
+        _add(eb, f"loweyelid_{side}", (0.05 * sx, -0.11, 1.97),
+             (0.05 * sx, -0.14, 1.97), "face_main")
+        _add(eb, f"angulusoris_{side}", (0.03 * sx, -0.11, 1.90),
+             (0.03 * sx, -0.14, 1.90), "face_main")
+        _add(eb, f"lipup_{side}", (0.015 * sx, -0.11, 1.915),
+             (0.015 * sx, -0.14, 1.915), "face_main")
+        _add(eb, f"lipdown_{side}", (0.015 * sx, -0.11, 1.895),
+             (0.015 * sx, -0.14, 1.895), "face_main")
+    _add(eb, "lipup_m", (0, -0.11, 1.915), (0, -0.14, 1.915), "face_main")
+    _add(eb, "lipdown_m", (0, -0.11, 1.895), (0, -0.14, 1.895), "face_main")
+    _add(eb, "jaw_02", (0, -0.08, 1.88), (0, -0.11, 1.86), "face_main")
 
     for side, sx in (("l", 1.0), ("r", -1.0)):
         _add(eb, f"clavicle_{side}", (0.02 * sx, 0.01, 1.73),
@@ -136,6 +156,30 @@ def main():
     assert "ORG-eyeBall_l" in groups, groups
     assert "DEF-upper_arm.L" in groups, groups
     assert "DEF-thigh.L" in groups, groups
+    # Face panel drives SP face bones (no shape keys on the mesh).
+    assert rig_builder.create_face_panel(rig, bpy.context)
+    pb = rig.pose.bones
+    assert any(c.name.startswith("SPFP_")
+               for c in pb["ORG-eyebrow02_l"].constraints)
+
+    def head_z(name):
+        bpy.context.view_layer.update()
+        return (rig.matrix_world @ pb[name].head).z
+
+    brow0 = head_z("ORG-eyebrow02_l")
+    pb["B_Happy"].location.y = 0.02
+    assert head_z("ORG-eyebrow02_l") > brow0 + 0.005, brow0
+    pb["B_Happy"].location.y = 0.0
+
+    lip0 = head_z("ORG-lipdown_m")
+    pb["Mouth"].location.y = 0.02
+    assert head_z("ORG-lipdown_m") < lip0 - 0.01, lip0
+    pb["Mouth"].location.y = 0.0
+
+    lid0 = head_z("ORG-upeyelid_l")
+    pb["Eye.L"].scale.y = 0.5
+    assert head_z("ORG-upeyelid_l") < lid0 - 0.01, lid0
+    pb["Eye.L"].scale.y = 1.0
     print("SP RIGIFY TEST OK")
 
 
