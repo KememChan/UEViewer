@@ -159,7 +159,7 @@ def main():
     # Finger masters sit at each finger base, not collapsed onto the
     # hand tail.
     master_heads = {
-        rig.data.bones[f"f_{finger}.01_master.L"].head_local.copy()
+        tuple(rig.data.bones[f"f_{finger}.01_master.L"].head_local)
         for finger in ("index", "middle", "ring", "pinky")}
     assert len(master_heads) == 4, master_heads
     index_master = rig.data.bones["f_index.01_master.L"].head_local
