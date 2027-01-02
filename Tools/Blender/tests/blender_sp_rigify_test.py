@@ -156,6 +156,16 @@ def main():
     assert "ORG-eyeBall_l" in groups, groups
     assert "DEF-upper_arm.L" in groups, groups
     assert "DEF-thigh.L" in groups, groups
+    # Finger masters sit at each finger base, not collapsed onto the
+    # hand tail.
+    master_heads = {
+        rig.data.bones[f"f_{finger}.01_master.L"].head_local.copy()
+        for finger in ("index", "middle", "ring", "pinky")}
+    assert len(master_heads) == 4, master_heads
+    index_master = rig.data.bones["f_index.01_master.L"].head_local
+    assert abs(index_master.y - 0.03) < 0.01, index_master
+    assert abs(index_master.z - 1.19) < 0.01, index_master
+
     # Face panel drives SP face bones (no shape keys on the mesh).
     assert rig_builder.create_face_panel(rig, bpy.context)
     pb = rig.pose.bones

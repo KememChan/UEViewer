@@ -996,8 +996,31 @@ def generate_rigify_rig(armature_obj, context):
         'Bip001RCalf', 'Bip001RFoot', 'Bip001RToe0',
         'Bip001Head',
     ]
+    # Finger chains: each joint's tail meets the next joint's head,
+    # but the first joint must NOT connect to the hand -- use_connect
+    # snaps its head to the hand tail, collapsing all four finger
+    # masters to one point in the palm (Silver Palace screenshot).
+    for side in ("L", "R"):
+        chains = [[f"Bip001{side}Finger0", f"Bip001{side}Finger01",
+                   f"Bip001{side}Finger02"]]
+        if finger13_left or finger13_right:
+            chains += [[f"Bip001{side}Finger{d}{j}" for j in (1, 2, 3)]
+                       for d in (1, 2, 3, 4)]
+        else:
+            chains += [[f"Bip001{side}Finger{d}",
+                        f"Bip001{side}Finger{d}1",
+                        f"Bip001{side}Finger{d}2"] for d in (1, 2, 3, 4)]
+        for chain in chains:
+            for name, next_name in zip(chain, chain[1:]):
+                if name in ebones and next_name in ebones:
+                    ebones[name].tail = ebones[next_name].head
+            if chain and chain[0] in ebones:
+                ebones[chain[0]].use_connect = False
+    first_finger_joints = {
+        f"Bip001{side}Finger{d}1" for side in ("L", "R")
+        for d in (1, 2, 3, 4)} if (finger13_left or finger13_right) else set()
     for bn in spine_chain:
-        if bn in ebones:
+        if bn in ebones and bn not in first_finger_joints:
             ebones[bn].use_connect = True
     # Neck must stay unconnected or basic_spine claims neck/head as
     # part of the spine chain and conflicts with their super_copy rigs
