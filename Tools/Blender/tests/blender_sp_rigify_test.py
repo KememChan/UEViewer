@@ -166,6 +166,17 @@ def main():
     assert abs(index_master.y - 0.03) < 0.01, index_master
     assert abs(index_master.z - 1.19) < 0.01, index_master
 
+    # Hair on the duplicate Part1 hierarchy follows the head control.
+    hair = rig.pose.bones["ORG-Part1_dyn_hair_main"]
+    bpy.context.view_layer.update()
+    hair_before = hair.head.copy()
+    rig.pose.bones["head"].rotation_mode = "XYZ"
+    rig.pose.bones["head"].rotation_euler.z = 0.8
+    bpy.context.view_layer.update()
+    assert (hair.head - hair_before).length > 0.02, (hair_before, hair.head)
+    rig.pose.bones["head"].rotation_euler.z = 0.0
+    bpy.context.view_layer.update()
+
     # Face panel drives SP face bones (no shape keys on the mesh).
     assert rig_builder.create_face_panel(rig, bpy.context)
     pb = rig.pose.bones

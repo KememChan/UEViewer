@@ -1578,7 +1578,65 @@ def generate_rigify_rig(armature_obj, context):
         except Exception as e:
             print(f"[UEViewer] Could not remove original armature '{orig_armature_name}': {e}")
 
+    _follow_duplicate_hierarchies(rig_obj)
     return rig_obj
+
+
+def _follow_duplicate_hierarchies(rig_obj):
+    """Make Part1_/Part3_ duplicate skeletons follow the main rig.
+
+    Silver Palace exports carry duplicate core hierarchies
+    (Part1_pelvis > ... > Part1_head > Part1_dyn_hair_*) and the
+    hair/cloth weights live on those duplicates, so rotating the
+    Rigify head left the hair behind. Copy-transform each duplicate
+    core bone from its main ORG- counterpart; the duplicate subtrees
+    (hair, cloth) then follow.
+    """
+    targets = {
+        "pelvis": "ORG-Pelvis", "spine_01": "ORG-Spine",
+        "spine_02": "ORG-Spine1", "spine_03": "ORG-Spine2",
+        "neck_01": "ORG-neck", "head": "ORG-head",
+    }
+    for side, suffix in (("l", ".L"), ("r", ".R")):
+        targets.update({
+            f"clavicle_{side}": f"ORG-shoulder{suffix}",
+            f"upperarm_{side}": f"ORG-upper_arm{suffix}",
+            f"lowerarm_{side}": f"ORG-forearm{suffix}",
+            f"hand_{side}": f"ORG-hand{suffix}",
+            f"thigh_{side}": f"ORG-thigh{suffix}",
+            f"calf_{side}": f"ORG-shin{suffix}",
+            f"foot_{side}": f"ORG-foot{suffix}",
+            f"ball_{side}": f"ORG-toe_ik{suffix}",
+        })
+    count = 0
+    for pbone in rig_obj.pose.bones:
+        name = pbone.name
+        if not name.startswith("ORG-Part"):
+            continue
+        rest = name[len("ORG-"):]
+        _part, sep, suffix = rest.partition("_")
+        if not sep or not _part[4:].isdigit():
+            continue
+        target_name = targets.get(suffix)
+        if not target_name or target_name not in rig_obj.pose.bones:
+            continue
+        for con in list(pbone.constraints):
+            if con.name.startswith("UEV_FOLLOW_"):
+                pbone.constraints.remove(con)
+        con = pbone.constraints.new("COPY_TRANSFORMS")
+        con.name = f"UEV_FOLLOW_{suffix}"
+        con.target = rig_obj
+        con.subtarget = target_name
+        for attr in ("owner_space", "target_space"):
+            try:
+                setattr(con, attr, "LOCAL_WITH_PARENT")
+            except TypeError:
+                setattr(con, attr, "POSE")
+        count += 1
+    if count:
+        print(f"[UEViewer] Duplicate Part hierarchies following rig: "
+              f"{count} core bones")
+    return count
 
 
 # -----------------------------------------------------------------------------
