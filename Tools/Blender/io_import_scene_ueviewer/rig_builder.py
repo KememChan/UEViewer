@@ -29,6 +29,94 @@ REQUIRED_BIPED_BONES = [
     "Bip001LFinger0", "Bip001RFinger0",
 ]
 
+# Silver Palace / UE5-mannequin bone names (SK_CynthiaDefault_C_Body01:
+# root > pelvis > spine_01..03 > neck_01 > head, clavicle/upperarm/
+# lowerarm/hand, thigh/calf/foot/ball, thumb/index/middle/ring/pinky
+# _01..03, plus *_twist_01 helpers and ~1100 face/hair/cloth bones).
+# Rigify generation normalizes these to the WuWa Bip001 names below so
+# the whole existing pipeline (metarig types, renames, weight transfer)
+# works unchanged.
+SILVER_PALACE_BONE_MAP = {
+    "pelvis": "Bip001Pelvis",
+    "spine_01": "Bip001Spine",
+    "spine_02": "Bip001Spine1",
+    "spine_03": "Bip001Spine2",
+    "neck_01": "Bip001Neck",
+    "head": "Bip001Head",
+}
+for _side, _s in (("l", "L"), ("r", "R")):
+    SILVER_PALACE_BONE_MAP.update({
+        f"clavicle_{_side}": f"Bip001{_s}Clavicle",
+        f"upperarm_{_side}": f"Bip001{_s}UpperArm",
+        f"lowerarm_{_side}": f"Bip001{_s}Forearm",
+        f"hand_{_side}": f"Bip001{_s}Hand",
+        f"thigh_{_side}": f"Bip001{_s}Thigh",
+        f"calf_{_side}": f"Bip001{_s}Calf",
+        f"foot_{_side}": f"Bip001{_s}Foot",
+        f"ball_{_side}": f"Bip001{_s}Toe0",
+        f"thumb_01_{_side}": f"Bip001{_s}Finger0",
+        f"thumb_02_{_side}": f"Bip001{_s}Finger01",
+        f"thumb_03_{_side}": f"Bip001{_s}Finger02",
+        f"upperarm_twist_01_{_side}": f"Bip001{_s}UpArmTwist",
+        f"lowerarm_twist_01_{_side}": f"Bip001{_s}ForeTwist",
+        f"thigh_twist_01_{_side}": f"Bip001{_s}ThighTwist",
+        f"calf_twist_01_{_side}": f"Bip001_{_s}_CalfTwist",
+    })
+    for _finger, _digit in (("index", "1"), ("middle", "2"),
+                            ("ring", "3"), ("pinky", "4")):
+        for _joint in (1, 2, 3):
+            SILVER_PALACE_BONE_MAP[f"{_finger}_0{_joint}_{_side}"] = (
+                f"Bip001{_s}Finger{_digit}{_joint}")
+
+REQUIRED_SILVER_PALACE_BONES = [
+    name for name, target in SILVER_PALACE_BONE_MAP.items()
+    if target in REQUIRED_BIPED_BONES
+]
+
+
+def is_silver_palace_armature(armature):
+    """Check for the Silver Palace / UE5-mannequin core bone set."""
+    if not armature or armature.type != "ARMATURE":
+        return False
+    bone_names = {b.name for b in armature.data.bones}
+    return all(name in bone_names for name in REQUIRED_SILVER_PALACE_BONES)
+
+
+def normalize_silver_palace_bones(armature_obj, meshes=()):
+    """Rename SP core bones (and matching vertex groups) to Bip001.
+
+    Returns the number of bones renamed.  Face/hair/cloth secondary
+    bones keep their names and become ORG- deform bones like WuWa's.
+    """
+    if not is_silver_palace_armature(armature_obj):
+        return 0
+    context = bpy.context
+    previous_active = context.view_layer.objects.active
+    for obj in list(context.selected_objects):
+        obj.select_set(False)
+    armature_obj.select_set(True)
+    context.view_layer.objects.active = armature_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    ebones = armature_obj.data.edit_bones
+    renames = {}
+    for old_name, new_name in SILVER_PALACE_BONE_MAP.items():
+        bone = ebones.get(old_name)
+        if bone is not None and new_name not in ebones:
+            bone.name = new_name
+            renames[old_name] = new_name
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for mesh_obj in meshes or ():
+        for old_name, new_name in renames.items():
+            group = mesh_obj.vertex_groups.get(old_name)
+            if group is not None and mesh_obj.vertex_groups.get(new_name) is None:
+                group.name = new_name
+    if previous_active is not None:
+        context.view_layer.objects.active = previous_active
+    print(f"[UEViewer] Silver Palace skeleton: normalized "
+          f"{len(renames)} core bones to Bip001 names for Rigify")
+    return len(renames)
+
+
 # Shape keys managed by the Face Panel drivers
 ALL_FACE_PANEL_SHAPE_KEYS = [
     "E_Smile_L", "E_Smile_R", "E_Anger.L", "E_Anger.R", "E_Sad.L", "E_Sad.R",
@@ -130,7 +218,9 @@ def is_biped_armature(armature):
     if not armature or armature.type != "ARMATURE":
         return False
     bone_names = {b.name for b in armature.data.bones}
-    return all(name in bone_names for name in REQUIRED_BIPED_BONES)
+    if all(name in bone_names for name in REQUIRED_BIPED_BONES):
+        return True
+    return is_silver_palace_armature(armature)
 
 
 def select_bone(bone, state=True):
@@ -808,6 +898,11 @@ def generate_rigify_rig(armature_obj, context):
     if not armature_obj or armature_obj.type != "ARMATURE":
         raise ValueError(f"Target object must be an Armature, got: {armature_obj}")
 
+    # Silver Palace skeletons use UE5-mannequin names; normalize the
+    # core bones to Bip001 so the WuWa Rigify pipeline applies as-is.
+    normalize_silver_palace_bones(
+        armature_obj, _find_meshes_for_armature(context, armature_obj))
+
     if not is_biped_armature(armature_obj):
         missing = [n for n in REQUIRED_BIPED_BONES if n not in armature_obj.data.bones]
         raise ValueError(f"Armature is missing required Biped bones: {', '.join(missing)}")
@@ -904,6 +999,11 @@ def generate_rigify_rig(armature_obj, context):
     for bn in spine_chain:
         if bn in ebones:
             ebones[bn].use_connect = True
+    # Neck must stay unconnected or basic_spine claims neck/head as
+    # part of the spine chain and conflicts with their super_copy rigs
+    # (Silver Palace neck_01 imports connected to spine_03).
+    if "Bip001Neck" in ebones:
+        ebones["Bip001Neck"].use_connect = False
 
     # Adjust rolls
     for bn in ['Bip001Pelvis', 'Bip001Spine', 'Bip001Spine1', 'Bip001Spine2', 'Bip001LClavicle', 'Bip001RClavicle']:
@@ -927,6 +1027,18 @@ def generate_rigify_rig(armature_obj, context):
             heel_eb.tail = heel_eb.head + rot_mat @ (heel_eb.tail - heel_eb.head)
             heel_eb.head[1] = foot_eb.head[1]
             heel_eb.tail[1] = foot_eb.head[1]
+            # WuWa toe bones point up (+Z); Silver Palace ball/toe
+            # bones point forward (-Y).  For a horizontal toe, build
+            # the heel explicitly: at the ball junction, pointing
+            # backward (+Y) along the ground, or Rigify's leg rig
+            # rejects the metarig ("Heel bone not found").
+            toe_dir = toe_eb.tail - toe_eb.head
+            if abs(toe_dir.z) < abs(toe_dir.y):
+                heel_eb.head = Vector(
+                    (toe_eb.head.x, foot_eb.head.y, toe_eb.head.z))
+                heel_eb.tail = heel_eb.head + Vector(
+                    (0.0, max(toe_dir.length, 0.05), 0.0))
+                heel_eb.roll = 0.0
             heel_eb.parent = foot_eb
 
     # 3. Setup Bone Collections and UI Rows (Blender 4.0+ / 4.2 / 5.x)

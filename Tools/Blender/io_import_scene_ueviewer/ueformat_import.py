@@ -13,6 +13,8 @@ applied. UV V is flipped for Blender image coordinates by default
 
 import os
 
+import math as _math
+
 import bpy
 
 try:
@@ -653,6 +655,20 @@ def _build_armature(
             socket_collection = None
         for socket_index, socket in enumerate(sockets):
             raw_name = socket.get("name") or ("Socket_%d" % socket_index)
+            # Some exports (Silver Palace) carry uninitialized socket
+            # transforms with astronomical offsets; a socket bone out
+            # there blows up armature bounds and viewport framing.
+            _pos = socket.get("position") or (0.0, 0.0, 0.0)
+            try:
+                _bad = any(
+                    (not _math.isfinite(float(c))) or abs(float(c)) > 300.0
+                    for c in _pos)
+            except Exception:
+                _bad = True
+            if _bad:
+                print(f"[UEViewer] Skipping socket {raw_name} with "
+                      f"implausible offset {_pos}")
+                continue
             try:
                 socket_bone = edit_bones.new(raw_name)
             except Exception:
