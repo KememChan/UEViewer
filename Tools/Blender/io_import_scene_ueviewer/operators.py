@@ -466,12 +466,31 @@ def apply_material_features_live(context=None, props=None):
 
 
 def frame_viewport_on_objects(context, objects):
-    """Centers and frames the 3D viewport on the specified objects."""
+    """Centers and frames the 3D viewport on the specified objects.
+
+    Meshes win over armatures: a skeleton can contain far-away socket
+    or helper bones, and framing those too zooms the viewport so far
+    out that the character is an invisible speck in an empty grid
+    (Silver Palace imports looked like "nothing imported").
+    """
     if not objects:
         return
     valid_objs = [o for o in objects if o and o.name in context.scene.objects]
+    meshes = [o for o in valid_objs if getattr(o, "type", None) == "MESH"]
+    if meshes:
+        valid_objs = meshes
     if not valid_objs:
         return
+    for obj in valid_objs:
+        try:
+            obj.hide_viewport = False
+            obj.hide_set(False)
+        except Exception:
+            pass
+        print(
+            "[UEViewer] Framing %s at %s, dimensions %s"
+            % (obj.name, tuple(round(c, 3) for c in obj.location),
+               tuple(round(c, 3) for c in obj.dimensions)))
 
     try:
         bpy.ops.object.select_all(action="DESELECT")
@@ -1327,7 +1346,15 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
         if arm_obj:
             arm_obj["ueviewer_folder"] = folder
 
-        if self.import_sibling_meshes:
+        # WuWa .uemodel imports follow the reference workflow: model
+        # only, no sibling parts and no auto-imported PSA animation
+        # pose on top of the fresh import.
+        is_wuwa_uemodel = (
+            filepath.lower().endswith(".uemodel")
+            and os.path.splitext(os.path.basename(filepath))[0].startswith(
+                ("R2T1", "NHT1", "NH_", "MB1", "ML1", "NA0", "NM0"))
+        )
+        if self.import_sibling_meshes and not is_wuwa_uemodel:
             cur_norm = os.path.normpath(filepath).lower()
             try:
                 for fname in sorted(os.listdir(folder)):
@@ -1353,7 +1380,7 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
                 print(f"[UEViewer] Failed to scan sibling models in {folder}: {ex}")
 
         total_actions = 0
-        if self.animation_mode != "NONE" and arm_obj:
+        if self.animation_mode != "NONE" and arm_obj and not is_wuwa_uemodel:
             psa_files = scan_folder_for_psa(folder, recursive=True)
             if psa_files:
                 try:
@@ -1381,6 +1408,277 @@ class UEVIEWER_OT_import_silverpalace(bpy.types.Operator, ImportHelper):
         msg += "."
         self.report({"INFO"}, msg)
         return {"FINISHED"}
+
+
+class UEVIEWER_PG_archive_candidate(bpy.types.PropertyGroup):
+    """One model found inside an archive, for the selection dialog."""
+    name: StringProperty()
+    path: StringProperty()
+    selected: BoolProperty(name="Import", default=True)
+
+
+class UEVIEWER_OT_import_archive(bpy.types.Operator, ImportHelper):
+    """Smart-import a character pack (.zip/.7z/.rar): extract it, identify
+    the models inside, let the user pick when there are several, and
+    import with materials/textures. Also used for drag-and-drop."""
+    bl_idname = "import_scene.ueviewer_archive"
+    bl_label = "Import Character Archive (UEViewer Smart Import)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".zip;.7z;.rar"
+    filter_glob: StringProperty(
+        default="*.zip;*.7z;*.rar", options={"HIDDEN"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
+    files: CollectionProperty(
+        type=bpy.types.OperatorFileListElement, options={"HIDDEN"})
+
+    # Script API: "ALL" or a candidate index (main model first).
+    # Interactive use goes through the candidates checklist below.
+    model_choice: StringProperty(default="ALL", options={"HIDDEN"})
+    candidates: CollectionProperty(
+        type=UEVIEWER_PG_archive_candidate, options={"HIDDEN"})
+
+    def _archive_paths(self):
+        try:
+            from . import archive_import
+        except ImportError:
+            import archive_import
+        paths = []
+        if self.files and self.directory:
+            for entry in self.files:
+                path = os.path.join(self.directory, entry.name)
+                if archive_import.is_archive(path):
+                    paths.append(path)
+        if not paths and self.filepath:
+            paths = [self.filepath]
+        return paths
+
+    def invoke(self, context, event):
+        archive_paths = self._archive_paths()
+        if not archive_paths:
+            # No file yet: open the file selector; execute() then
+            # re-invokes the selection dialog if needed.
+            self._from_file_selector = True
+            return super().invoke(context, event)
+        if len(archive_paths) == 1:
+            try:
+                from . import archive_import
+            except ImportError:
+                import archive_import
+            try:
+                prepared = archive_import.prepare_archive_import(
+                    archive_paths[0])
+            except Exception as exc:
+                self.report({"ERROR"}, f"Archive import failed: {exc}")
+                return {"CANCELLED"}
+            self._prepared = prepared
+            self._candidates = prepared["candidates"]
+            self._character = prepared.get("character") or "Character"
+            if len(self._candidates) > 1:
+                self.candidates.clear()
+                for path in self._candidates:
+                    entry = self.candidates.add()
+                    stem = os.path.splitext(os.path.basename(path))[0]
+                    folder = os.path.basename(os.path.dirname(path))
+                    entry.name = (
+                        "%s - %s" % (stem, folder) if folder else stem)
+                    entry.path = path
+                    entry.selected = True
+                return context.window_manager.invoke_props_dialog(
+                    self, width=420, title="%s has several models"
+                    % os.path.basename(archive_paths[0]))
+        return self.execute(context)
+
+    def draw(self, context):
+        layout = self.layout
+        character = getattr(self, "_character", "") or "Character"
+        layout.label(
+            text="%s (all %d parts) — uncheck to skip"
+            % (character, len(self.candidates)), icon="MESH_DATA")
+        col = layout.column(align=True)
+        for entry in self.candidates:
+            row = col.row(align=True)
+            row.prop(entry, "selected", text="")
+            row.label(text=entry.name, icon="OUTLINER_OB_MESH")
+
+    def execute(self, context):
+        try:
+            from . import archive_import
+        except ImportError:
+            import archive_import
+
+        archive_paths = self._archive_paths()
+        if not archive_paths:
+            self.report({"ERROR"}, "No .zip/.7z/.rar archive selected.")
+            return {"CANCELLED"}
+
+        # Coming from the file selector with a multi-model archive:
+        # show the selection dialog first (drag-and-drop already did).
+        # Direct script calls skip the dialog and use model_choice
+        # ("ALL" or a candidate index, main model first).
+        if (len(archive_paths) == 1
+                and getattr(self, "_from_file_selector", False)
+                and not getattr(self, "_prepared", None)):
+            return self.invoke(context, None)
+
+        props = getattr(context.scene, "ueviewer_props", None)
+        opts = material_builder.options_from_props(props)
+        if props:
+            opts.invert_normal_y = props.invert_normal_y
+            opts.reconstruct_normal_z = props.reconstruct_normal_z
+            opts.workflow = getattr(props, "workflow", "AUTO")
+        scale = getattr(props, "mesh_scale", 0.01) or 0.01
+        auto_materials = getattr(props, "auto_setup_materials", True)
+        auto_frame = getattr(props, "auto_frame_view", True)
+
+        imported_any = False
+        for archive_path in archive_paths:
+            prepared = getattr(self, "_prepared", None)
+            if prepared is None or len(archive_paths) > 1:
+                try:
+                    prepared = archive_import.prepare_archive_import(
+                        archive_path)
+                except Exception as exc:
+                    self.report({"ERROR"}, f"Archive import failed: {exc}")
+                    continue
+            candidates = prepared["candidates"]
+            if len(archive_paths) == 1 and len(self.candidates) > 1:
+                model_paths = [
+                    entry.path for entry in self.candidates if entry.selected]
+                if not model_paths:
+                    self.report(
+                        {"ERROR"}, "No model selected from the archive.")
+                    continue
+            elif len(archive_paths) == 1 and len(candidates) > 1:
+                if self.model_choice == "ALL":
+                    model_paths = list(candidates)
+                else:
+                    model_paths = [candidates[int(self.model_choice)]]
+            else:
+                model_paths = [prepared["model"]]
+            print(
+                "[UEViewer] Archive %s -> importing %s "
+                "(%d candidate(s), %d texture(s), %d material file(s))"
+                % (os.path.basename(archive_path),
+                   ", ".join(os.path.basename(m) for m in model_paths),
+                   len(candidates), prepared["textures"],
+                   prepared["materials"]))
+            imported_groups = []
+            for model_path in model_paths:
+                search_dirs = material_builder.collect_search_directories(
+                    model_path)
+                try:
+                    material_builder.clear_caches()
+                    imported_objs, _mesh_objs, arm_obj = import_model_file(
+                        model_path,
+                        context,
+                        scale=scale,
+                        auto_setup_materials=auto_materials,
+                        options=opts,
+                        search_dirs=search_dirs,
+                    )
+                except Exception as exc:
+                    self.report(
+                        {"ERROR"},
+                        f"Failed to import {os.path.basename(model_path)} "
+                        f"from {os.path.basename(archive_path)}: {exc}")
+                    continue
+                if props:
+                    props.last_imported_folder = os.path.dirname(model_path)
+                if arm_obj:
+                    arm_obj["ueviewer_folder"] = os.path.dirname(model_path)
+                    arm_obj["ueviewer_source_archive"] = archive_path
+                imported_groups.append((imported_objs, arm_obj))
+                if auto_frame and imported_objs:
+                    frame_viewport_on_objects(context, imported_objs)
+                imported_any = True
+                self.report(
+                    {"INFO"},
+                    "Smart-imported %s from %s (%d texture(s) found)."
+                    % (os.path.basename(model_path),
+                       os.path.basename(archive_path), prepared["textures"]))
+            if len(imported_groups) > 1:
+                _group_archive_parts(
+                    context, imported_groups,
+                    prepared.get("character") or "Character")
+        material_builder.clear_caches()
+        return {"FINISHED"} if imported_any else {"CANCELLED"}
+
+
+def _group_archive_parts(context, imported_groups, character):
+    """Group multi-part archive imports (nested-folder packs).
+
+    Parts like Cordelia_Body01/Face01/Hair01/Hat01 each import with
+    their own copy of the same skeleton. Retarget every part mesh to
+    the first part's armature, drop the duplicate armatures, rename
+    the shared one ``<Character>_Skeleton`` and put everything in a
+    ``<Character>`` collection so Rigify works on the whole character.
+    """
+    armatures = [arm for _objs, arm in imported_groups if arm is not None]
+    shared = armatures[0] if armatures else None
+    if shared is not None:
+        shared_bones = {bone.name for bone in shared.data.bones}
+        for duplicate in armatures[1:]:
+            if {bone.name for bone in duplicate.data.bones} != shared_bones:
+                continue
+            for obj in list(bpy.data.objects):
+                if obj.type != "MESH":
+                    continue
+                retargeted = False
+                for mod in obj.modifiers:
+                    if mod.type == "ARMATURE" and mod.object == duplicate:
+                        mod.object = shared
+                        retargeted = True
+                if obj.parent == duplicate:
+                    world = obj.matrix_world.copy()
+                    obj.parent = shared
+                    obj.matrix_parent_inverse = (
+                        shared.matrix_world.inverted())
+                    obj.matrix_world = world
+                    retargeted = True
+                if retargeted:
+                    print("[UEViewer] Retargeted %s to shared skeleton %s"
+                          % (obj.name, shared.name))
+            bpy.data.objects.remove(duplicate, do_unlink=True)
+        if not shared.name.endswith("_Skeleton"):
+            shared.name = character + "_Skeleton"
+    collection = bpy.data.collections.get(character)
+    if collection is None:
+        collection = bpy.data.collections.new(character)
+        context.scene.collection.children.link(collection)
+    for imported_objs, _arm in imported_groups:
+        for obj in imported_objs:
+            try:
+                if obj.name not in bpy.data.objects:
+                    continue
+            except ReferenceError:
+                continue  # duplicate armature removed above
+            if obj.name not in collection.objects:
+                collection.objects.link(obj)
+            for coll in list(obj.users_collection):
+                if coll != collection:
+                    coll.objects.unlink(obj)
+    context.view_layer.update()
+
+
+class UEVIEWER_FH_archive(bpy.types.FileHandler):
+    """Drag-and-drop .zip/.7z/.rar character packs onto Blender."""
+    bl_idname = "UEVIEWER_FH_archive"
+    bl_label = "UEViewer Character Archive"
+    bl_import_operator = "import_scene.ueviewer_archive"
+    bl_file_extensions = ".zip;.7z;.rar"
+
+    @classmethod
+    def poll_drop(cls, context):
+        # During a drop, context.space_data is set but context.area may
+        # be None; checking area made Blender fall back to its built-in
+        # extension installer for .zip files ("Archive has no
+        # manifest") instead of this handler.
+        space = getattr(context, "space_data", None)
+        if space is not None:
+            return space.type == "VIEW_3D"
+        area = getattr(context, "area", None)
+        return area is not None and area.type == "VIEW_3D"
 
 
 class UEVIEWER_OT_import_psa(bpy.types.Operator, ImportHelper):

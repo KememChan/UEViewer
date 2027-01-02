@@ -912,18 +912,20 @@ def setup_material_for_object(obj, search_dirs, options):
                 family = None
             if family in ("body", "hair", "face"):
                 has_wuwa_character_family = True
-    if has_wuwa_character_family:
+    try:
         try:
-            try:
-                from . import wuwa_material_nodes
-            except ImportError:
-                import wuwa_material_nodes
-            if bool(getattr(options, "enable_wuwa_outline", True)):
+            from . import wuwa_material_nodes
+        except ImportError:
+            import wuwa_material_nodes
+        if bool(getattr(options, "enable_wuwa_outline", True)):
+            if has_wuwa_character_family:
                 wuwa_material_nodes.ensure_wuwa_outline_shell(obj, options)
-            else:
-                wuwa_material_nodes.remove_wuwa_outline_shells_for_source(obj)
-        except Exception as exc:
-            print(f"[UEViewer] WuWa outline shell failed for {getattr(obj, 'name', '?')}: {exc}")
+        else:
+            # Removal is unconditional so the toggle also cleans up
+            # shells whose source materials lost the family property.
+            wuwa_material_nodes.remove_wuwa_outline_shells_for_source(obj)
+    except Exception as exc:
+        print(f"[UEViewer] WuWa outline shell failed for {getattr(obj, 'name', '?')}: {exc}")
     return count
 
 

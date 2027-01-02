@@ -224,6 +224,37 @@ def main():
         finally:
             cleanup(new_objs)
 
+        # 6. WuWa model names follow the reference import layout:
+        #    forced scale 0.01/reorient/sockets, mesh renamed to the
+        #    character, armature to <Character>_Skeleton with the
+        #    ww_model_prefix property, both in a character collection,
+        #    armature active.
+        wuwa_body = tue.attrset([
+            ("LODS", tue.i32(1) + tue.make_lod("LOD0", True)),
+            ("SKELETON", _skeleton_bytes()),
+        ])
+        wuwa_data = tue.make_uemodel(
+            name="R2T1ChangLiMd10011_LOD0",
+            path="/Game/WuWa/R2T1ChangLiMd10011_LOD0", body=wuwa_body)
+        wuwa_path = Path(td) / "R2T1ChangLiMd10011_LOD0.uemodel"
+        wuwa_path.write_bytes(wuwa_data)
+        new_objs, mesh_obj, arm = import_model(
+            ctx, wuwa_path, scale=0.5, reorient_bones=False,
+            bone_length=8.0, import_sockets=False)
+        try:
+            check_layout(arm, EXPECTED_REORIENT)
+            assert mesh_obj.name == "Changli", mesh_obj.name
+            assert arm.name == "Changli_Skeleton", arm.name
+            assert arm.get("ww_model_prefix") == "R2T1"
+            assert [c.name for c in mesh_obj.users_collection] == ["Changli"]
+            assert [c.name for c in arm.users_collection] == ["Changli"]
+            assert ctx.view_layer.objects.active == arm
+        finally:
+            cleanup(new_objs)
+            coll = bpy.data.collections.get("Changli")
+            if coll:
+                bpy.data.collections.remove(coll)
+
     print("ARMATURE TEST OK")
 
 

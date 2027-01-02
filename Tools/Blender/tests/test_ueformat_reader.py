@@ -178,6 +178,44 @@ def make_uemodel_v9(name="SK_V9"):
     return b"UEFORMAT" + pstr("UEMODEL") + u8(9) + pstr(name) + u8(0) + body
 
 
+
+def zstd_compress(data):
+    """Compress with whatever zstd route is available, or return None."""
+    try:
+        import zstandard
+        return zstandard.ZstdCompressor().compress(data)
+    except ImportError:
+        pass
+    try:
+        from compression import zstd
+        return zstd.compress(data)
+    except ImportError:
+        pass
+    try:
+        import ctypes
+        import ctypes.util
+        lib_name = ctypes.util.find_library("zstd")
+        if not lib_name:
+            return None
+        lib = ctypes.CDLL(lib_name)
+        lib.ZSTD_compressBound.restype = ctypes.c_size_t
+        lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_compress.restype = ctypes.c_size_t
+        lib.ZSTD_compress.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        bound = lib.ZSTD_compressBound(len(data))
+        dst = ctypes.create_string_buffer(bound)
+        src_buf = ctypes.create_string_buffer(data, len(data))
+        result = lib.ZSTD_compress(dst, bound, src_buf, len(data), 3)
+        if lib.ZSTD_isError(result):
+            return None
+        return dst.raw[:result]
+    except Exception:
+        return None
+
 def make_uemodel(name="SK_Test", path="/Game/Char/SK_Test.SK_Test", version=10, compress=False, body=None, lods=None, skeleton=None):
     if body is None:
         if lods is None:
@@ -312,6 +350,36 @@ class TestUEModelReader(unittest.TestCase):
         self.assertFalse(plain["compressed"])
         self.assertEqual(comp["lods"], plain["lods"])
         self.assertEqual(comp["skeleton"], plain["skeleton"])
+
+    def test_zstd_compressed_variant(self):
+        body = attrset([("LODS", i32(1) + make_lod("LOD0", True)), ("SKELETON", make_skeleton(False))])
+        comp = zstd_compress(body)
+        if comp is None:
+            self.skipTest("no zstd compressor available")
+        data = (
+            b"UEFORMAT" + pstr("UEMODEL") + u8(10)
+            + pstr("R2T1AnnaMd10011") + pstr("/Game/WuWa/R2T1AnnaMd10011")
+            + u8(1) + pstr("ZSTD") + i32(len(body)) + i32(len(comp)) + comp
+        )
+        model = ue.parse_uemodel_bytes(data)
+        plain = ue.parse_uemodel_bytes(make_uemodel(body=body, compress=False))
+        self.assertTrue(model["compressed"])
+        self.assertEqual(model["name"], "R2T1AnnaMd10011")
+        self.assertEqual(model["lods"], plain["lods"])
+        self.assertEqual(model["skeleton"], plain["skeleton"])
+        # Corrupt ZSTD and size mismatch raise clean errors.
+        comp_prefix = b"UEFORMAT" + pstr("UEMODEL") + u8(10) + pstr("N") + pstr("P")
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(
+                comp_prefix + u8(1) + pstr("ZSTD") + i32(100) + i32(4) + b"abcd")
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(
+                comp_prefix + u8(1) + pstr("ZSTD")
+                + i32(len(body) + 5) + i32(len(comp)) + comp)
+        with self.assertRaises(ue.UEModelFormatError):
+            ue.parse_uemodel_bytes(
+                comp_prefix + u8(1) + pstr("ZSTD")
+                + i32(16) + i32(len(comp)) + comp)
 
     def test_read_file(self):
         data = make_uemodel(lods=[make_lod("LOD0", False)])

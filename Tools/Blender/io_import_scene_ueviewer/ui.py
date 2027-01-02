@@ -49,6 +49,7 @@ class VIEW3D_PT_ueviewer_panel(bpy.types.Panel):
         col = box.column(align=True)
         col.scale_y = 1.3
         col.operator("import_scene.ueviewer_silverpalace", text="Import Silver Palace Model (.uemodel / .psk / .pskx)...", icon="MESH_DATA")
+        col.operator("import_scene.ueviewer_archive", text="Smart Import Archive (.zip / .7z / .rar, or drag & drop)...", icon="PACKAGE")
         col.operator("import_scene.ueviewer_psk", text="Import Model (.psk / .pskx)", icon="MESH_DATA")
         col.operator("import_scene.ueviewer_psa", text="Import Animation (.psa)...", icon="ACTION")
         col.operator("ueviewer.auto_detect_animations", text="⚡ Auto-Detect Folder Animations", icon="ANIM_DATA")
